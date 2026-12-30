@@ -1,0 +1,147 @@
+// ============================================================================
+// Relay Frozen Event & SSE Envelope Contracts (Wave 0 Baseline — v2.0)
+// ============================================================================
+
+import type {
+  Artifact,
+  EventKind,
+  GateReport,
+  InsightsToday,
+  NeedsYouItem,
+  Session,
+  SessionEvent,
+  Task,
+  Train,
+  UsageDelta,
+} from './types.js';
+
+export interface UserEventPayload {
+  text: string;
+  /** The fixed Relay note that went out with this message. */
+  flow?: 'auto' | 'train';
+  /** Written by Relay itself (lane brief, gate repair), not typed by the user. */
+  relay?: boolean;
+}
+
+export interface AssistantEventPayload {
+  text: string;
+  messageId?: string;
+  stopReason?: string | null;
+  model?: string;
+}
+
+export interface ThinkingEventPayload {
+  thinking: string;
+  summary?: string;
+}
+
+export interface ToolUseEventPayload {
+  toolUseId: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+export interface ToolResultEventPayload {
+  toolUseId: string;
+  name?: string;
+  content: string;
+  isError?: boolean;
+}
+
+export interface SubagentEventPayload {
+  agentId?: string;
+  parentToolUseId?: string;
+  agentType?: string;
+  description?: string;
+  state: 'started' | 'progress' | 'completed' | 'failed';
+  summary?: string;
+}
+
+export interface UsageEventPayload {
+  usage: UsageDelta;
+  cacheTtlSec: number;
+  cacheHitRate: number;
+}
+
+export interface GateEventPayload {
+  taskId?: string;
+  report: GateReport;
+}
+
+export interface SystemEventPayload {
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  code?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface NormalizedEvent<TPayload = Record<string, unknown>> {
+  kind: EventKind;
+  parentToolUseId?: string | null;
+  payload: TPayload;
+  createdAt?: number;
+}
+
+export interface TerminalOutputPayload {
+  sessionId: string;
+  data: string;
+  sequence?: number;
+  stream?: 'pty';
+}
+
+export type SseEventType =
+  | 'event'
+  | 'events_replaced'
+  | 'session'
+  | 'session_deleted'
+  | 'task'
+  | 'task_deleted'
+  | 'train'
+  | 'needs_you'
+  | 'artifact'
+  | 'artifact_deleted'
+  | 'usage'
+  | 'terminal'
+  | 'heartbeat';
+
+export type SseEnvelope =
+  | { type: 'event'; data: SessionEvent }
+  | { type: 'events_replaced'; data: { sessionId: string; events: SessionEvent[] } }
+  | { type: 'session'; data: Session }
+  | { type: 'session_deleted'; data: { id: string } }
+  | { type: 'task'; data: Task }
+  | { type: 'task_deleted'; data: { id: string } }
+  | { type: 'train'; data: Train }
+  | { type: 'needs_you'; data: NeedsYouItem }
+  | { type: 'artifact'; data: Artifact }
+  | { type: 'artifact_deleted'; data: { id: number; sessionId: string } }
+  | { type: 'usage'; data: { sessionId: string; delta: UsageDelta; today?: InsightsToday } }
+  | { type: 'terminal'; data: TerminalOutputPayload }
+  | { type: 'heartbeat'; data: { ts: number } };
+
+/**
+ * Payload posted by official Claude Code Hooks to POST /api/hooks/claude.
+ */
+export interface ClaudeHookPayload {
+  hook_event_name:
+    | 'Notification'
+    | 'PermissionRequest'
+    | 'SubagentStart'
+    | 'SubagentStop'
+    | 'Stop'
+    | 'PreToolUse'
+    | 'PostToolUse'
+    | string;
+  session_id?: string;
+  transcript_path?: string;
+  cwd?: string;
+  tool_name?: string;
+  tool_input?: Record<string, unknown>;
+  message?: string;
+  title?: string;
+  notification_type?: string;
+  agent_id?: string;
+  agent_type?: string;
+  stop_hook_active?: boolean;
+  [key: string]: unknown;
+}

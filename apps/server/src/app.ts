@@ -1,0 +1,344 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from '@fastify/cors';
+import Fastify, { type FastifyInstance } from 'fastify';
+import {
+  RELAY_SERVER_HOST,
+  RELAY_SERVER_PORT,
+  type GateReport,
+  type RunnerAdapter,
+  type RunnerMode,
+} from '@relay/shared';
+import { RelayDatabase, type ReconcileResult } from './db/database.js';
+import type { VerificationGateInput } from './gate/index.js';
+import type { CommandRunner, GhExecFn } from './git/index.js';
+import { RouteContext } from './routes/context.js';
+import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerHealthRoutes } from './routes/health.js';
+import { registerHookRoutes } from './routes/hooks.js';
+import { registerInsightsRoutes } from './routes/insights.js';
+import { registerNeedsYouRoutes } from './routes/needs-you.js';
+import { registerProjectRoutes } from './routes/projects.js';
+import { registerRemoteHostRoutes } from './routes/remote-hosts.js';
+import { registerScheduleRoutes } from './routes/schedules.js';
+import { registerSessionRoutes } from './routes/sessions.js';
+import { registerTaskRoutes } from './routes/tasks.js';
+import { registerTrainRoutes } from './routes/trains.js';
+import { ApiSdkRunner } from './runners/api-sdk/index.js';
+import { MockRunner } from './runners/mock.js';
+import { hasValidApiSdkCredentials, RunnerRegistry } from './runners/registry.js';
+import {
+  createRemoteNativeCliRunner,
+  type ExecRemoteCommandOptions,
+} from './runners/remote/index.js';
+import { CronScheduler, TaskOrchestrator } from './scheduler/index.js';
+import { SseHub } from './sse.js';
+
+const ALLOWED_HOSTNAMES = new Set(['127.0.0.1', 'localhost']);
+const ALLOWED_ORIGIN_RE = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+};
+
+export function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.length === 0) return false;
+  // Strip optional :port (IPv4/hostname; reject IPv6 brackets or foreign domains)
+  const colonIdx = trimmed.lastIndexOf(':');
+  const hostname = colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed;
+  return ALLOWED_HOSTNAMES.has(hostname);
+}
+
+export function isAllowedOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return true;
+  return ALLOWED_ORIGIN_RE.test(originHeader.trim());
+}
+
+function resolveWebDistDir(): string | null {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(currentDir, '../../web/dist'),
+    path.resolve(currentDir, '../../../apps/web/dist'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+export interface CreateRelayAppOptions {
+  dbPath?: string;
+  hookToken?: string;
+  runners?: Partial<Record<RunnerMode, RunnerAdapter>>;
+  remoteRunner?: RunnerAdapter;
+  remoteSshOpts?: ExecRemoteCommandOptions;
+  useMockNative?: boolean;
+  /** Automatically register ApiSdkRunner when valid API credentials exist (default: true). */
+  autoRegisterApiSdk?: boolean;
+  seedDefaultProject?: boolean;
+  defaultProjectCwd?: string;
+  env?: NodeJS.ProcessEnv;
+  heartbeatMs?: number;
+  port?: number;
+  logger?: boolean;
+  /** Injectable test hooks for Gate / Git / GitHub CLI. */
+  runGateFn?: (input: VerificationGateInput) => Promise<GateReport>;
+  ghExec?: GhExecFn;
+  gitRunner?: CommandRunner;
+  /** Start croner schedules & reconcile missed windows on boot (default: true). */
+  startCron?: boolean;
+}
+
+export interface RelayAppHandle {
+  app: FastifyInstance;
+  db: RelayDatabase;
+  sse: SseHub;
+  registry: RunnerRegistry;
+  remoteRunner: RunnerAdapter;
+  orchestrator: TaskOrchestrator;
+  cronScheduler: CronScheduler;
+  hookToken: string;
+  reconcileResult: ReconcileResult;
+  close: () => Promise<void>;
+}
+
+export async function createRelayApp(
+  options: CreateRelayAppOptions = {},
+): Promise<RelayAppHandle> {
+  const env = options.env ?? process.env;
+  const port =
+    options.port ??
+    (env.RELAY_PORT ? Number.parseInt(env.RELAY_PORT, 10) || RELAY_SERVER_PORT : RELAY_SERVER_PORT);
+  const hookToken =
+    options.hookToken ?? env.RELAY_HOOK_TOKEN ?? randomBytes(24).toString('hex');
+
+  const db = new RelayDatabase(options.dbPath ?? env.RELAY_DB_PATH);
+  const reconcileResult = db.reconcileOnStartup();
+
+  const shouldSeed = options.seedDefaultProject ?? true;
+  if (shouldSeed && db.listProjects().length === 0) {
+    const defaultCwd =
+      options.defaultProjectCwd ??
+      env.RELAY_DEFAULT_PROJECT_CWD ??
+      '/home/agent/work/relay';
+    db.ensureDefaultProject(defaultCwd);
+  }
+
+  const registry = new RunnerRegistry(env);
+  if (options.runners?.native) {
+    registry.register(options.runners.native);
+  } else if (options.useMockNative !== false) {
+    registry.register(new MockRunner());
+  }
+
+  // Red Line 1: ONLY register ApiSdkRunner when valid official API credentials exist
+  if (options.runners?.api_sdk) {
+    registry.register(options.runners.api_sdk);
+  } else if (options.autoRegisterApiSdk !== false && hasValidApiSdkCredentials(env)) {
+    registry.register(new ApiSdkRunner({ env }));
+  }
+
+  const remoteRunner: RunnerAdapter =
+    options.remoteRunner ??
+    createRemoteNativeCliRunner({
+      sshBinary: options.remoteSshOpts?.sshBinary,
+      controlDir: options.remoteSshOpts?.controlDir,
+      connectTimeoutSec: options.remoteSshOpts?.connectTimeoutSec,
+      controlPersist: options.remoteSshOpts?.controlPersist,
+      execFileFn: options.remoteSshOpts?.execFileFn,
+      reverseTunnel: {
+        remotePort: port,
+        localHost: RELAY_SERVER_HOST,
+        localPort: port,
+      },
+    });
+
+  const sse = new SseHub({
+    heartbeatMs: options.heartbeatMs,
+    isAllowedOrigin,
+  });
+
+  const ctx = new RouteContext({
+    db,
+    sse,
+    registry,
+    hookToken,
+    port,
+    remoteRunner,
+    remoteSshOpts: options.remoteSshOpts,
+    runGateFn: options.runGateFn,
+    ghExec: options.ghExec,
+    gitRunner: options.gitRunner,
+  });
+
+  const orchestrator = new TaskOrchestrator({
+    remoteSshOpts: options.remoteSshOpts,
+    db,
+    sse,
+    registry,
+    createRunnerCallbacks: (session) => ctx.createRunnerCallbacks(session),
+    markSessionActive: (sid) => ctx.markSessionActive(sid),
+    isSessionActive: (sid) => ctx.isSessionActive(sid),
+    getRemoteRunner: () => ctx.remoteRunner,
+    deliver: (session, text, extra) => ctx.deliver(session, text, extra),
+    runGateFn: options.runGateFn,
+    ghExec: options.ghExec,
+    gitRunner: options.gitRunner,
+  });
+
+  const cronScheduler = new CronScheduler({
+    db,
+    registry,
+    orchestrator,
+  });
+
+  ctx.attachScheduler(orchestrator, cronScheduler);
+
+  if (options.startCron !== false) {
+    cronScheduler.syncSchedules();
+    void cronScheduler.reconcileMissedWindows().catch(() => {});
+  }
+
+  const app = Fastify({
+    logger: options.logger ?? false,
+  });
+
+  // Security guard: strictly enforce Host (127.0.0.1 / localhost) and Origin (http://127.0.0.1:* / http://localhost:*)
+  app.addHook('onRequest', async (req, reply) => {
+    if (!isAllowedHost(req.headers.host)) {
+      return reply.code(403).send({ error: 'Forbidden host: only 127.0.0.1 and localhost are allowed' });
+    }
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && !isAllowedOrigin(origin)) {
+      return reply.code(403).send({
+        error: 'Forbidden origin: only http://127.0.0.1:* and http://localhost:* are allowed',
+      });
+    }
+  });
+
+  await app.register(cors, {
+    origin: (origin, cb) => {
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      cb(null, isAllowedOrigin(origin));
+    },
+    methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'X-Relay-Hook-Token'],
+  });
+
+  // Global SSE stream
+  app.get('/api/stream', (req, reply) => {
+    sse.handleStream(req, reply);
+  });
+
+  // REST routes
+  registerAttachmentRoutes(app, ctx);
+  registerHealthRoutes(app, ctx);
+  registerProjectRoutes(app, ctx);
+  registerRemoteHostRoutes(app, ctx);
+  registerSessionRoutes(app, ctx);
+  registerHookRoutes(app, ctx);
+  registerNeedsYouRoutes(app, ctx);
+  registerInsightsRoutes(app, ctx);
+  registerTaskRoutes(app, ctx);
+  registerTrainRoutes(app, ctx);
+  registerScheduleRoutes(app, ctx);
+
+  // Optional static web UI fallback when apps/web/dist exists (never intercepts /api/*)
+  const webDistDir = resolveWebDistDir();
+  app.setNotFoundHandler(async (req, reply) => {
+    const rawUrl = req.url.split('?')[0] ?? '/';
+    if (rawUrl.startsWith('/api/') || rawUrl === '/api' || req.method !== 'GET' || !webDistDir) {
+      return reply.code(404).send({ error: 'Not found', path: rawUrl });
+    }
+
+    const relativePath = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
+    const candidate = path.resolve(webDistDir, relativePath);
+    const distPrefix = webDistDir.endsWith(path.sep) ? webDistDir : `${webDistDir}${path.sep}`;
+
+    let filePath: string | null = null;
+    if (candidate.startsWith(distPrefix) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      filePath = candidate;
+    } else {
+      const indexHtml = path.join(webDistDir, 'index.html');
+      if (fs.existsSync(indexHtml)) {
+        filePath = indexHtml;
+      }
+    }
+
+    if (!filePath) {
+      return reply.code(404).send({ error: 'Not found' });
+    }
+
+    const ext = path.extname(filePath).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
+    reply.header('Content-Type', mime);
+    return reply.send(fs.readFileSync(filePath));
+  });
+
+  let closed = false;
+  const cleanupResources = async () => {
+    if (closed) return;
+    closed = true;
+    ctx.isClosed = true;
+    cronScheduler.stopAll();
+    ctx.cancelAllPendingNeedsYou();
+    const activeIds = ctx.getActiveSessionIds();
+    await registry.disposeAll(activeIds);
+    const maybeDisposeAll = remoteRunner as RunnerAdapter & {
+      disposeAll?: () => Promise<void>;
+    };
+    if (typeof maybeDisposeAll.disposeAll === 'function') {
+      await maybeDisposeAll.disposeAll().catch(() => {});
+    } else {
+      for (const sid of activeIds) {
+        await remoteRunner.dispose(sid).catch(() => {});
+      }
+    }
+    ctx.disposeTerminals();
+    sse.closeAll();
+    db.close();
+  };
+
+  // An open browser tab holds its event stream forever; end those first or the
+  // server waits on them and never reaches the cleanup below.
+  app.addHook('preClose', async () => { sse.closeAll(); });
+  app.addHook('onClose', async () => {
+    await cleanupResources();
+  });
+
+  return {
+    app,
+    db,
+    sse,
+    registry,
+    remoteRunner,
+    orchestrator,
+    cronScheduler,
+    hookToken,
+    reconcileResult,
+    close: async () => {
+      await app.close();
+      await cleanupResources();
+    },
+  };
+}

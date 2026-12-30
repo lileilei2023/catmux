@@ -1,0 +1,556 @@
+// ============================================================================
+// Relay Frozen Domain Types & Constants (Wave 0 Baseline — v2.0)
+// ============================================================================
+
+export const RELAY_SERVER_HOST = '127.0.0.1';
+export const RELAY_SERVER_PORT = 48740;
+export const RELAY_WEB_PORT = 5173;
+
+export const DEFAULT_DAILY_BUDGET_USD = 12;
+export const DEFAULT_TASK_BUDGET_USD = 1.5;
+export const DEFAULT_TASK_MAX_TURNS = 25;
+export const MAX_STRIKE_RETRIES = 1;
+export const MAX_PR_FIX_ATTEMPTS = 2;
+export const DEFAULT_TOOL_TIMEOUT_MS = 180_000;
+
+export const CACHE_TTL_5M_SEC = 300;
+export const CACHE_TTL_1H_SEC = 3600;
+
+// ---- Enumerations ----
+
+export type WorkflowTemplate = 'train' | 'direct_pr' | 'custom';
+export type RunnerMode = 'native' | 'api_sdk';
+
+export type SessionStatus =
+  | 'idle'
+  | 'running'
+  | 'needs_you'
+  | 'done'
+  | 'error'
+  | 'interrupted';
+
+export type EventKind =
+  | 'user'
+  | 'assistant'
+  | 'thinking'
+  | 'tool_use'
+  | 'tool_result'
+  | 'subagent'
+  | 'usage'
+  | 'gate'
+  | 'system';
+
+export type NeedsYouKind = 'permission' | 'question' | 'blocked' | 'review';
+export type NeedsYouStatus = 'pending' | 'resolved' | 'dismissed';
+
+export type ArtifactKind =
+  | 'plan'
+  | 'file_edit'
+  | 'file_create'
+  | 'diff'
+  | 'gate_report'
+  | 'doc'
+  | 'pr';
+
+export type TaskExecMode = 'subagent' | 'worktree';
+
+export type TaskStatus =
+  | 'backlog'
+  | 'ready'
+  | 'running'
+  | 'verifying'
+  | 'repairing'
+  | 'needs_you'
+  | 'frozen'
+  | 'boarded'
+  | 'pr_ready'
+  | 'done'
+  | 'interrupted'
+  | 'blocked_by_dep';
+
+export type TrainStatus = 'open' | 'verifying' | 'pr_open' | 'merged' | 'aborted';
+export type TrainCiStatus = 'unknown' | 'pending' | 'pass' | 'fail';
+export type MissedPolicy = 'skip' | 'run_once';
+
+export type GateCheckId = 'scope' | 'static_anti_gaming' | 'typecheck' | 'test';
+export type GateCheckStatus = 'pass' | 'fail' | 'skipped';
+export type RemoteHostStatus = 'unknown' | 'online' | 'offline' | 'error';
+export type AgentCli = 'claude' | 'codex' | 'agy' | 'custom';
+export type EffortLevel = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type PermissionMode = 'ask' | 'accept_edits' | 'auto' | 'full_access';
+
+export interface AgentPermissionOption {
+  mode: PermissionMode;
+  label: string;
+  description: string;
+  cliHint: string;
+  danger?: boolean;
+}
+
+export const AGENT_PERMISSION_CATALOG: Record<AgentCli, AgentPermissionOption[]> = {
+  claude: [
+    {
+      mode: 'ask',
+      label: '请求批准',
+      description: '文件修改与命令执行均需人工确认',
+      cliHint: '--permission-mode manual',
+    },
+    {
+      mode: 'accept_edits',
+      label: '接受编辑',
+      description: '自动应用工作区文件编辑，Shell 命令仍询问',
+      cliHint: '--permission-mode acceptEdits',
+    },
+    {
+      mode: 'auto',
+      label: '替我批准',
+      description: '安全分类器自动审批常规操作，高风险仍拦截',
+      cliHint: '--permission-mode auto',
+    },
+    {
+      mode: 'full_access',
+      label: '完全访问',
+      description: '跳过所有权限确认与检查（仅建议在隔离环境使用）',
+      cliHint: '--dangerously-skip-permissions',
+      danger: true,
+    },
+  ],
+  codex: [
+    {
+      mode: 'ask',
+      label: '请求批准',
+      description: '工作区沙箱，按需请求人工审批',
+      cliHint: '-a on-request -s workspace-write',
+    },
+    {
+      mode: 'accept_edits',
+      label: '接受编辑',
+      description: '工作区沙箱内自动写入文件与运行命令',
+      cliHint: '-a never -s workspace-write',
+    },
+    {
+      mode: 'auto',
+      label: '替我批准',
+      description: 'Codex 自动审核审批请求并保持工作区沙箱',
+      cliHint: '--approve-for-me',
+    },
+    {
+      mode: 'full_access',
+      label: '完全访问',
+      description: '跳过所有审批提示与沙箱隔离（高风险）',
+      cliHint: '--dangerously-bypass-approvals-and-sandbox',
+      danger: true,
+    },
+  ],
+  agy: [
+    {
+      mode: 'ask',
+      label: '请求批准',
+      description: '启用终端沙箱限制，高风险操作需确认',
+      cliHint: '--sandbox',
+    },
+    {
+      mode: 'accept_edits',
+      label: '接受编辑',
+      description: '自动接受工作区文件修改',
+      cliHint: '--mode accept-edits',
+    },
+    {
+      mode: 'auto',
+      label: '替我批准',
+      description: 'Antigravity 自动审批执行模式',
+      cliHint: '--mode auto',
+    },
+    {
+      mode: 'full_access',
+      label: '完全访问',
+      description: '跳过所有工具权限提示直接执行（高风险）',
+      cliHint: '--dangerously-skip-permissions',
+      danger: true,
+    },
+  ],
+  custom: [
+    {
+      mode: 'ask',
+      label: '请求批准',
+      description: '遵循自定义 CLI 默认权限策略',
+      cliHint: '默认安全模式',
+    },
+    {
+      mode: 'full_access',
+      label: '完全访问',
+      description: '标记完全访问（由自定义命令参数自行控制）',
+      cliHint: '自定义完全访问',
+      danger: true,
+    },
+  ],
+};
+
+export function getPermissionOptionsForAgent(agent: AgentCli = 'claude'): AgentPermissionOption[] {
+  return AGENT_PERMISSION_CATALOG[agent] ?? AGENT_PERMISSION_CATALOG.claude;
+}
+
+export function normalizePermissionModeForAgent(
+  agent: AgentCli = 'claude',
+  mode?: PermissionMode | null,
+): PermissionMode {
+  const options = getPermissionOptionsForAgent(agent);
+  if (mode && options.some((opt) => opt.mode === mode)) {
+    return mode;
+  }
+  if (mode === 'full_access' && options.some((opt) => opt.mode === 'full_access')) {
+    return 'full_access';
+  }
+  return options[0]?.mode ?? 'ask';
+}
+
+export interface AgentModelOption {
+  id: string;
+  label: string;
+  agent: AgentCli;
+  description?: string;
+}
+
+export const AGENT_MODEL_CATALOG: AgentModelOption[] = [
+  // Claude Code
+  { id: 'opus', label: 'Opus 5.6', agent: 'claude', description: '深度架构与复杂推理' },
+  { id: 'fable', label: 'Fable 5.2', agent: 'claude', description: '均衡推理与编码' },
+  { id: 'sonnet', label: 'Sonnet 5.6', agent: 'claude', description: '日常高速全栈开发' },
+  { id: 'haiku', label: 'Haiku 5.5', agent: 'claude', description: '轻量快速问答与检索' },
+  // Codex
+  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', agent: 'codex', description: 'Codex 旗舰编码与代理' },
+  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', agent: 'codex', description: '高性价比主力编码' },
+  { id: 'gpt-5.4', label: 'GPT-5.4', agent: 'codex', description: '通用推理与重构' },
+  { id: 'o3', label: 'o3', agent: 'codex', description: '强逻辑与算法推演' },
+  // Antigravity (agy)
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', agent: 'agy', description: 'Antigravity 旗舰多模态编码' },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', agent: 'agy', description: '均衡高效工程执行' },
+  { id: 'gemini-4-helium', label: 'Gemini 4 Helium', agent: 'agy', description: '轻快高并发响应' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', agent: 'agy', description: '极速轻量任务' },
+  // Custom CLI
+  { id: 'custom-default', label: '自定义命令默认模型', agent: 'custom', description: '使用自定义远端/本地 CLI 默认配置' },
+];
+
+// ---- Core Domain Models ----
+
+export interface RemoteHost {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  identity_file: string | null;
+  proxy_jump: string | null;
+  default_cwd: string | null;
+  claude_bin: string;
+  codex_bin?: string;
+  agy_bin?: string;
+  default_agent?: AgentCli;
+  lease_generation: number;
+  status: RemoteHostStatus;
+  last_seen_at: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ProjectConfig {
+  lintCmd?: string;
+  typecheckCmd?: string;
+  testCmd?: string;
+  allowedBashPrefixes?: string[];
+  trustedPrReviewers?: string[];
+  dailyBudgetUsd?: number;
+  forbiddenPaths?: string[];
+  maxBinaryBytes?: number;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  cwd: string;
+  remote_host_id?: string | null;
+  workflow_template: WorkflowTemplate;
+  default_base_branch: string;
+  pr_target_branch: string;
+  config: ProjectConfig;
+  created_at: number;
+}
+
+export interface Train {
+  id: string;
+  project_id: string;
+  name: string;
+  base_branch: string;
+  branch_name: string;
+  status: TrainStatus;
+  pr_url: string | null;
+  ci_status: TrainCiStatus;
+  fix_attempts: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Session {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  remote_host_id?: string | null;
+  runner_mode: RunnerMode;
+  agent_cli?: AgentCli;
+  model?: string | null;
+  effort?: EffortLevel;
+  fast_mode?: boolean;
+  permission_mode?: PermissionMode;
+  group_name?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  claude_session_id: string | null;
+  parent_session_id: string | null;
+  title: string;
+  cwd: string;
+  status: SessionStatus;
+  active_subagents: number;
+  context_pct: number;
+  cache_ttl_sec: number;
+  last_active_at: number | null;
+  last_cache_hit_rate: number;
+  total_input_tokens: number;
+  total_cache_read: number;
+  total_cache_create: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SessionEvent<TPayload = Record<string, unknown>> {
+  id: number;
+  session_id: string;
+  kind: EventKind;
+  parent_tool_use_id: string | null;
+  payload: TPayload;
+  created_at: number;
+}
+
+export interface NeedsYouItem<
+  TPayload = Record<string, unknown>,
+  TResolution = Record<string, unknown>,
+> {
+  id: string;
+  session_id: string;
+  task_id: string | null;
+  kind: NeedsYouKind;
+  title: string;
+  payload: TPayload;
+  status: NeedsYouStatus;
+  resolution: TResolution | null;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+export interface Artifact<TMeta = Record<string, unknown>> {
+  id: number;
+  session_id: string;
+  task_id: string | null;
+  kind: ArtifactKind;
+  path_or_ref: string;
+  summary: string | null;
+  meta: TMeta;
+  created_at: number;
+}
+
+export interface GateCheckResult {
+  checkId: GateCheckId;
+  label: string;
+  status: GateCheckStatus;
+  durationMs: number;
+  summary: string;
+  file?: string;
+  line?: number;
+  tailError?: string;
+  violations?: string[];
+}
+
+export interface GateReport {
+  passed: boolean;
+  checkedAt: number;
+  checks: GateCheckResult[];
+  compactFailureJson?: string;
+}
+
+/** One requirement split out of a conversation and tracked to verification. */
+export interface FlowItem {
+  id: number;
+  title: string;
+  accept: string[];
+  lane?: string;
+  status: 'todo' | 'done' | 'blocked';
+  verify?: string;
+}
+
+export interface TaskContext {
+  /** Requirements taken from a conversation; Relay boards once all are verified. */
+  items?: FlowItem[];
+  issueNumbers?: number[];
+  template?: WorkflowTemplate;
+  sourceSessionId?: string;
+  remoteHostId: string | null;
+  cwd: string;
+  agent: AgentCli;
+  model?: string | null;
+  effort?: EffortLevel;
+  fast?: boolean;
+  permission?: PermissionMode;
+}
+
+export interface Task {
+  context?: TaskContext;
+  id: string;
+  project_id: string;
+  train_id: string | null;
+  parent_task_id: string | null;
+  github_issue_num: number | null;
+  title: string;
+  description: string;
+  acceptance: string[];
+  depends_on: string[];
+  priority: 1 | 2 | 3;
+  exec_mode: TaskExecMode;
+  runner_mode: RunnerMode;
+  status: TaskStatus;
+  session_id: string | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  base_sha: string | null;
+  candidate_sha: string | null;
+  pr_url: string | null;
+  gate_report: GateReport | null;
+  retry_count: number;
+  budget_usd: number;
+  max_turns: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Schedule {
+  id: string;
+  project_id: string;
+  name: string;
+  cron_expr: string;
+  timezone: string;
+  missed_policy: MissedPolicy;
+  max_tasks_run: number;
+  auto_draft_pr: boolean;
+  enabled: boolean;
+  last_run_at: number | null;
+  next_run_at: number | null;
+  created_at: number;
+}
+
+// ---- Usage, Cache & Insights ----
+
+export interface UsageDelta {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+  outputTokens: number;
+  ephemeral5mTokens?: number;
+  ephemeral1hTokens?: number;
+  costUsd?: number;
+  contextPct?: number;
+  model?: string;
+  isSubagent?: boolean;
+  isRepair?: boolean;
+}
+
+export interface CacheWarmth {
+  ttlSec: number;
+  remainingSec: number;
+  isWarm: boolean;
+  tier: '1h' | '5m' | 'cold';
+  hitRate: number;
+}
+
+export interface InsightsBreakdown {
+  mainSessionTokens: number;
+  subagentTokens: number;
+  repairTokens: number;
+  workbenchDispatchTokens: 0; // Guaranteed 0-Token scheduling invariant
+}
+
+export interface InsightsToday {
+  date: string;
+  estimatedCostUsd: number;
+  dailyBudgetUsd: number;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+  cacheHitRate: number;
+  sessionCount: number;
+  activeSubagents: number;
+  breakdown: InsightsBreakdown;
+}
+
+// ---- Pure 0-Token Deterministic Helpers ----
+
+/**
+ * Derive a concise session title from the first prompt line without any LLM call.
+ */
+export function deriveSessionTitle(prompt: string, maxLen = 48): string {
+  const firstLine = prompt
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstLine) return '新建对话';
+  if (firstLine.length <= maxLen) return firstLine;
+  return `${firstLine.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/**
+ * Compute Prompt Cache warmth status purely from timestamps and TTL.
+ */
+export function computeCacheWarmth(
+  lastActiveAt: number | null,
+  cacheTtlSec: number,
+  lastCacheHitRate = 0,
+  nowMs = Date.now(),
+): CacheWarmth {
+  const safeTtl = cacheTtlSec > 0 ? cacheTtlSec : CACHE_TTL_5M_SEC;
+  if (!lastActiveAt) {
+    return {
+      ttlSec: safeTtl,
+      remainingSec: 0,
+      isWarm: false,
+      tier: 'cold',
+      hitRate: lastCacheHitRate,
+    };
+  }
+  const elapsedSec = Math.max(0, Math.floor((nowMs - lastActiveAt) / 1000));
+  const remainingSec = Math.max(0, safeTtl - elapsedSec);
+  const isWarm = remainingSec > 0;
+  const tier: '1h' | '5m' | 'cold' = !isWarm
+    ? 'cold'
+    : safeTtl >= CACHE_TTL_1H_SEC
+      ? '1h'
+      : '5m';
+  return {
+    ttlSec: safeTtl,
+    remainingSec,
+    isWarm,
+    tier,
+    hitRate: lastCacheHitRate,
+  };
+}
+
+/**
+ * Encode a filesystem cwd to Claude Code's ~/.claude/projects/<encoded> directory name.
+ * Claude Code replaces path separators and non-alphanumeric chars (other than '-') with '-'.
+ */
+export function encodeClaudeProjectDir(cwd: string): string {
+  const normalized = cwd.replace(/\/+$/, '') || '/';
+  return normalized.replace(/[^a-zA-Z0-9-]/g, '-');
+}

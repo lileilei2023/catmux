@@ -1,4 +1,28 @@
+# Dependencies
 node_modules/
-test/artifacts/
-.DS_Store
+
+# Build outputs
+dist/
+dist-types/
+*.tsbuildinfo
+
+# Local runtime & SQLite WAL data
+.relay-data/
+.relay/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Environment & local settings
+.env
+.env.*
+.claude/settings.local.json
+
+# Logs & OS junk
 *.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Catmux
+test/artifacts/
