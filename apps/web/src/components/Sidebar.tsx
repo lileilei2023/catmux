@@ -250,7 +250,7 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="row brand">
-        <RelayLogo size={30} />
+        <RelayLogo size={22} />
         <span className="word">Relay</span>
         <button
           type="button"
@@ -262,7 +262,7 @@ export function Sidebar() {
             setMobileMenuOpen(false);
           }}
         >
-          <Icon name="PanelLeft" size={17} />
+          <Icon name="PanelLeft" size={16} />
         </button>
       </div>
 
@@ -271,14 +271,14 @@ export function Sidebar() {
         className="btn primary new"
         onClick={() => openNewSessionModal(null)}
       >
-        <Icon name="Plus" size={18} />
+        <Icon name="Plus" size={16} />
         新建对话
         <kbd className="push">⌘ N</kbd>
       </button>
 
       <nav className="nav" aria-label="主导航">
         {PAGES.map(([page, label, icon]) => <button key={page} type="button" className={`navitem ${activePage === page ? 'sel' : ''}`} onClick={() => navClick(page)}>
-          <Icon name={icon} size={17} />{label}
+          <Icon name={icon} size={16} />{label}
           {page === 'home' && pendingNeedsYouCount > 0 &&
             <span className="push counter" aria-label={`${pendingNeedsYouCount} 件事需要你`}>{pendingNeedsYouCount}</span>}
         </button>)}
