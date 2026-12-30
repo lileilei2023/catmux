@@ -4,9 +4,9 @@ import { getRunLog } from '../api/flowApi';
 import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
-import { foldLog } from '../utils/runLog';
+import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { runTokens } from '../utils/timeline';
-import { AGENT_META } from './ModelEffortPicker';
+import { AGENT_META, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
@@ -28,7 +28,7 @@ export function RunMeta({ run }: { run: Run }) {
   const tokens = runTokens(run);
   return <span className="small">
     {[
-      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${run.model}` : ''),
+      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${modelName(getModelDisplayLabel(run.agent, run.model))}` : ''),
       run.ended_at && formatDuration(run.ended_at - run.started_at),
       tokens > 0 && `${formatTokens(tokens)} token`,
       run.cost_usd !== null && tokens > 0 && `约 $${run.cost_usd.toFixed(2)}`,
@@ -37,10 +37,26 @@ export function RunMeta({ run }: { run: Run }) {
 }
 
 const POLL_MS = 2000;
+const TASK_CHARS = 220;
+const TASK_LINES = 4;
+
+/** What the subagent was told, apart from what it answered. */
+function TaskBlock({ text, more }: { text: string; more: boolean }) {
+  const { showToast } = useRelay();
+  const [open, setOpen] = useState(false);
+  const long = text.length > TASK_CHARS || text.split('\n').length > TASK_LINES;
+  const label = more ? '补充说明' : '任务说明';
+  return <section className={`runlog-task ${long && !open ? 'is-cut' : ''}`} aria-label={label}>
+    <h4>{label}</h4>
+    <div className="runlog-task-text"><MarkdownBlock text={text} onCopy={showToast} /></div>
+    {long && <button type="button" className="textbtn" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+      {open ? '收起' : '展开全部'}<Icon name={open ? 'ChevronDown' : 'ChevronRight'} size={13} /></button>}
+  </section>;
+}
 
 /** Reads the transcript of a run from the start and keeps reading while it runs. */
 export function RunLog({ runId, live }: { runId: string; live: boolean }) {
-  const { showToast } = useRelay();
+  const { showToast, runs } = useRelay();
   const [entries, setEntries] = useState<RunLogEntry[]>([]);
   const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
   const [error, setError] = useState<string | null>(null);
@@ -93,9 +109,15 @@ export function RunLog({ runId, live }: { runId: string; live: boolean }) {
   useEffect(() => { if (live && follow.current) end.current?.scrollIntoView({ block: 'end' }); }, [entries.length, live]);
 
   const blocks = useMemo(() => foldLog(entries), [entries]);
+  const summary = runs[runId]?.summary;
+  const over = !live && (state === 'done' || error !== null);
   return <div className="runlog">
+    {summary && over && !repeatsLastReply(summary, blocks) && <section className="runlog-result" aria-label="结果">
+      <h4>结果</h4><MarkdownBlock text={summary} onCopy={showToast} /></section>}
     {blocks.map((block, i) => {
       if (block.kind === 'text') return <div key={i} className="answer"><MarkdownBlock text={block.text} onCopy={showToast} /></div>;
+      if (block.kind === 'task') return <TaskBlock key={i} text={block.text} more={block.more} />;
+      if (block.kind === 'note') return <p key={i} className="runlog-note"><span>{block.text}</span></p>;
       if (block.kind === 'output') return <pre key={i} className="runlog-out">{block.text}</pre>;
       return <details key={i} className="runlog-tool">
         <summary>
@@ -130,7 +152,6 @@ export function RunHeader({ run, onBack, back }: { run: Run | undefined; onBack:
       {run.kind !== 'block' && run.session_id && sessions.some(s => s.id === run.session_id) &&
         <button type="button" className="textbtn" onClick={() => openChatAt({ sessionId: run.session_id!, at: run.started_at, toolUseId: run.tool_use_id })}>在对话里看</button>}
     </div>}
-    {run?.summary && <p>{run.summary}</p>}
   </header>;
 }
 

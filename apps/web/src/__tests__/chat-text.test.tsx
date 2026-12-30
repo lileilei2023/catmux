@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@relay/shared';
-import { MarkdownBlock } from '../components/MarkdownBlock';
+import { MarkdownBlock, MarkdownLine } from '../components/MarkdownBlock';
 import { splitRow } from '../utils/markdown';
 import { describeTool, groupSteps, summarizeSteps } from '../utils/steps';
 
@@ -44,6 +44,9 @@ describe('rich text of a reply', () => {
     expect(html('见 https://a.example/x。')).toContain('<a href="https://a.example/x" target="_blank" rel="noopener noreferrer">https://a.example/x</a>。');
     expect(html('[点](javascript:alert(1))')).not.toContain('href');
     expect(html('<img src=x onerror=alert(1)>')).not.toContain('<img');
+  });
+  it('puts one line into a button, marks kept and links as text', () => {
+    expect(renderToStaticMarkup(<MarkdownLine text="## **好** `a` [文档](https://a.example)" />)).toBe('<strong>好</strong> <code>a</code> <span>文档</span>');
   });
   it('is quick with text made to be slow', () => {
     const t = performance.now();

@@ -11,6 +11,7 @@ import { DiffBlock, GateCheckCard } from './Inspector';
 import { Icon } from './Icon';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { NeedCard, StuckLane } from './NeedCard';
+import { MarkdownLine } from './MarkdownBlock';
 import { RUN_STATUS, RunMeta, runTitle } from './RunView';
 import { needScope } from '../utils/home';
 
@@ -154,7 +155,7 @@ function Row({ row }: { row: TimelineRow }) {
       <span className="tl-main">
         <span className="tl-title"><b>{isSubtask(run) ? run.title || '子任务' : runTitle(run)}</b>
           <span className="small">{[isSubtask(run) && '子任务', status.label, !isSubtask(run) && run.ended_at && run.ended_at - run.started_at >= 1000 && formatDuration(run.ended_at - run.started_at)].filter(Boolean).join(' · ')}</span></span>
-        {run.summary && <span className="tl-note">{run.summary}</span>}
+        {run.summary && <span className="tl-note"><MarkdownLine text={run.summary} /></span>}
         {isSubtask(run) && <RunMeta run={run} />}
       </span>
       <time>{formatWhen(row.at)}</time>

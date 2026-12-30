@@ -11,17 +11,17 @@ interface MarkdownBlockProps {
 
 const inline = (text: string) => nodes(parseInline(text));
 
-function nodes(list: Inline[]): ReactNode[] {
+function nodes(list: Inline[], links = true): ReactNode[] {
   return list.map((n, i) => {
     switch (n.type) {
       case 'text': return n.text;
       case 'code': return <code key={i}>{n.text}</code>;
-      case 'strong': return <strong key={i}>{nodes(n.children)}</strong>;
-      case 'em': return <em key={i}>{nodes(n.children)}</em>;
-      case 'del': return <del key={i}>{nodes(n.children)}</del>;
-      case 'link': return n.href
+      case 'strong': return <strong key={i}>{nodes(n.children, links)}</strong>;
+      case 'em': return <em key={i}>{nodes(n.children, links)}</em>;
+      case 'del': return <del key={i}>{nodes(n.children, links)}</del>;
+      case 'link': return n.href && links
         ? <a key={i} href={n.href} target="_blank" rel="noopener noreferrer">{nodes(n.children)}</a>
-        : <span key={i}>{nodes(n.children)}</span>;
+        : <span key={i}>{nodes(n.children, links)}</span>;
     }
   });
 }
@@ -89,3 +89,8 @@ export const MarkdownBlock = memo(function MarkdownBlock({ text, onCopy }: Markd
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   return <div className="md">{render(blocks, onCopy)}</div>;
 });
+
+/** One line of Markdown inside a button or a row, where a link of its own cannot be. */
+export function MarkdownLine({ text }: { text: string }) {
+  return <>{nodes(parseInline(text.replace(/^\s*(?:#{1,6}|>|[-*+])\s+/, '')), false)}</>;
+}

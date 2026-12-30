@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Run, SseEnvelope } from '@relay/shared';
 import { createRelayApp, type RelayAppHandle } from '../app.js';
 import { RouteContext } from '../routes/context.js';
+import { claudeEntries } from '../runners/run-log.js';
 import { SubagentTracker } from '../runners/subagents.js';
 import { ClaudeTranscriptParser } from '../runners/transcript-parser.js';
 
@@ -300,6 +301,20 @@ it('finds the lane by the worktree in the brief, else by the only lane at work',
   ]);
 });
 
+it('never shows the tags and summaries Claude Code writes as user messages', () => {
+  const said = (content: string, extra: object = {}) => claudeEntries({ type: 'user', message: { role: 'user', content }, ...extra }).map(({ kind, text }) => [kind, text]);
+  expect(said('fix how <command-name> is parsed <system-reminder>secret rules</system-reminder>')).toEqual([['task', 'fix how <command-name> is parsed']]);
+  expect(said('This session is being continued from a previous conversation that ran out of context. RAW', { isCompactSummary: true })).toEqual([['note', '上下文已压缩，之前的过程只留下摘要']]);
+  expect(said('<command-name>/compact</command-name>\n  <command-message>compact</command-message>\n  <command-args>keep it</command-args>')).toEqual([['note', '运行了 /compact keep it']]);
+  expect(said('<command-message>review</command-message>')).toEqual([['note', '运行了 review']]);
+  expect(said('<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m</local-command-stdout>')).toEqual([]);
+  expect(said('<local-command-stdout>two files</local-command-stdout>')).toEqual([['output', 'two files']]);
+  expect(said('<local-command-caveat>Caveat: x</local-command-caveat>')).toEqual([]);
+  expect(said('<task-notification>\n<task-id>a</task-id>\n<summary>Agent done</summary>\n</task-notification>')).toEqual([['note', 'Agent done']]);
+  expect(said('[Request interrupted by user]')).toEqual([['note', '被中断']]);
+  expect(said('<system-reminder>only this</system-reminder>')).toEqual([]);
+});
+
 it('serves the log of a run by byte offset', async () => {
   const { session } = chat();
   main(session.id).launch('tu1');
@@ -311,7 +326,7 @@ it('serves the log of a run by byte offset', async () => {
   const [run] = runs(session.id);
   const get = async (after: number | string) => handle.app.inject({ url: `/api/runs/${run.id}/log?after=${after}` });
   const first = (await get(0)).json();
-  expect(first.entries).toMatchObject([{ kind: 'text', text: '任务：去做这件事' }, { kind: 'tool', name: 'Bash', text: 'ls -la' }]);
+  expect(first.entries).toMatchObject([{ kind: 'task', text: '去做这件事' }, { kind: 'tool', name: 'Bash', text: 'ls -la' }]);
   expect(first).toMatchObject({ done: false, next: readFileSync(agentFile('a1')).length });
   write('a1', { id: 'm2', at: 2, text: '好了' });
   meta('a1', 'tu1', { finished: true });

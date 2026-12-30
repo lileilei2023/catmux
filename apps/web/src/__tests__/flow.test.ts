@@ -8,7 +8,7 @@ import { COLUMN_KINDS, addBlock, canAdd, moveBlock } from '../utils/pipeline';
 import { contextUse, limitView, limitsOf } from '../utils/limits';
 import { buildProjectTree, projectBadge } from '../utils/projects';
 import { groupSteps, joinSubagents } from '../utils/steps';
-import { foldLog } from '../utils/runLog';
+import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { buildTimeline } from '../utils/timeline';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
@@ -165,6 +165,20 @@ describe('process and changes', () => {
     ])).toEqual([
       { kind: 'text', text: 'hi' }, { kind: 'tool', name: 'Read', text: 'a', result: 'A' }, { kind: 'tool', name: 'Bash', text: 'b', result: 'B' }, { kind: 'output', text: '1\n2\nlost' },
     ]);
+  });
+  it('keeps the task apart from the reply and knows a later instruction', () => {
+    expect(foldLog([{ kind: 'task', text: 'do' }, { kind: 'note', text: '上下文已压缩' }, { kind: 'task', text: 'also' }, { kind: 'text', text: 'done' }])).toEqual([
+      { kind: 'task', text: 'do', more: false }, { kind: 'note', text: '上下文已压缩' }, { kind: 'task', text: 'also', more: true }, { kind: 'text', text: 'done' }]);
+  });
+  it('sees a summary that the last reply says already, cut short and without its marks', () => {
+    const log = foldLog([{ kind: 'text', text: 'first look' }, { kind: 'text', text: '# Result\n\nI **read** `both` pages. The rest\nfollows.' }, { kind: 'tool', name: 'Bash', text: 'ls' }]);
+    expect(repeatsLastReply('I read both pages. The…', log)).toBe(true);
+    expect(repeatsLastReply('first look', log)).toBe(false);
+    expect(repeatsLastReply('stopped', [])).toBe(false);
+  });
+  it('calls models by their names', () => {
+    expect(['claude-haiku-5-5', 'claude-opus-4-1-20250805', 'claude-sonnet-5', 'claude-3-5-sonnet-20241022', 'us.anthropic.claude-opus-5-6-v1:0', 'claude-opus-5-6[1m]', 'gpt-6.3-astra', 'Opus 5.6', 'my-model'].map(modelName))
+      .toEqual(['Haiku 5.5', 'Opus 4.1', 'Sonnet 5', 'Sonnet 3.5', 'Opus 5.6', 'Opus 5.6 (1M)', 'GPT-6.3 Astra', 'Opus 5.6', 'my-model']);
   });
   it('splits a diff into files, whatever happened to them', () => {
     const files = parseDiff([

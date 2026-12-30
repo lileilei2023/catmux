@@ -441,6 +441,12 @@ main {
   white-space: pre;
 }
 
+.md-codeblock .kw { color: #f0d5c8; }
+.md-codeblock .str { color: #9bd7b5; }
+.md-codeblock .fn { color: #86bcff; }
+.md-codeblock .cm { color: #a09e96; }
+.md-codeblock .typ { color: #facb91; }
+
 /* Steps between two pieces of text, on one line */
 .stepgroup { margin: 4px 0 14px; }
 .stepgroup-head { max-width: 100%; min-width: 0; justify-content: flex-start; gap: 8px; margin-left: -8px; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: var(--muted); }
@@ -2632,13 +2638,42 @@ label.field > * {
 .tl-title { display: flex; flex-wrap: wrap; gap: 0 9px; align-items: baseline; }
 .tl-title b { font-weight: 550; }
 .tl-note { color: #5f5c53; font-size: 13px; }
-.runlog { margin-top: 20px; min-width: 0; }
+.runlog { margin-top: 14px; min-width: 0; }
 .insbody .runlog { margin-top: 0; }
 .runlog-tool { margin: 2px 0; }
 .runlog-tool summary { display: flex; align-items: center; gap: 8px; padding: 5px 8px; margin: 0 -8px; border-radius: 8px; font-size: 13px; min-width: 0; }
 .runlog-tool summary:hover { background: #f1efe6; }
 .runlog-out { max-height: 420px; overflow: auto; margin: 4px 0 10px; padding: 10px 13px; border-radius: 9px; background: #f3f1e8; color: #4f4d46; font-size: 12px; line-height: 1.65; }
-.runlog .answer { margin: 12px 0; }
+.runlog .answer { margin: 10px 0; }
+.runlog-task, .runlog-result { margin: 0 0 12px; padding: 8px 12px 9px; border: 1px solid var(--line); border-radius: 10px; background: white; }
+.runlog > * + .runlog-task { margin-top: 12px; }
+.runlog-result { border-color: #f0d5c8; background: #fffdfa; }
+.runlog-task > h4, .runlog-result > h4 { margin-bottom: 3px; font-size: 12px; font-weight: 550; color: var(--muted); }
+.runlog-task .textbtn { margin: 3px 0 -3px -6px; gap: 3px; }
+.runlog-task.is-cut .runlog-task-text { max-height: 86px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 55%, transparent); mask-image: linear-gradient(#000 55%, transparent); }
+.runlog-task .md { color: #4f4d46; }
+.runlog-note { display: flex; align-items: center; gap: 10px; margin: 12px 0; font-size: 12px; color: var(--soft); }
+.runlog-note > span { min-width: 0; overflow-wrap: anywhere; text-align: center; }
+.runlog-note::before, .runlog-note::after { content: ''; flex: 1; min-width: 12px; height: 1px; background: var(--line); }
+/* Replies of a subtask: one scale for text, headings, code and tables, small enough for the side panel. */
+.runlog .md { font-size: 13.5px; line-height: 1.68; overflow-wrap: anywhere; }
+.runlog .md h1 { font-size: 16px; }
+.runlog .md h2 { font-size: 15px; }
+.runlog .md h3 { font-size: 14px; }
+.runlog .md h4, .runlog .md h5, .runlog .md h6 { font-size: 13.5px; }
+.runlog .md p, .runlog .md ul, .runlog .md ol { margin-bottom: 8px; }
+.runlog .md-codeblock pre { padding: 9px 12px; font-size: 12px; line-height: 1.6; }
+.runlog .md-table table { font-size: 12.5px; line-height: 1.55; }
+.runlog .md-table th, .runlog .md-table td { padding: 5px 10px; overflow-wrap: break-word; }
+.insbody .runlog .md, .runlog-task .md { font-size: 13px; line-height: 1.62; }
+.insbody .runlog .md h1 { font-size: 15px; }
+.insbody .runlog .md h2 { font-size: 14px; }
+.insbody .runlog .md h3, .insbody .runlog .md h4 { font-size: 13px; }
+.insbody .runlog .md :is(h1, h2, h3, h4) { margin: 12px 0 5px; }
+.insbody .runlog .md > :first-child { margin-top: 0; }
+.runlog .md > :last-child { margin-bottom: 0; }
+.runlog .md-table code { overflow-wrap: break-word; }
+.insbody .runlog .answer :not(pre) > code { background: #eae8dc; }
 .diff-files { display: flex; flex-direction: column; gap: 8px; }
 .diff-files summary { padding: 7px 9px; border-radius: 8px; background: #f5f4ed; }
 .diff-files .differ { height: auto; max-height: 56vh; min-height: 0; margin-top: 6px; }

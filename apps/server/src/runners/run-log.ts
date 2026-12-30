@@ -42,6 +42,30 @@ function blockText(content: unknown): string {
   return content.map((c) => (isRecord(c) ? str(c.text) || (c.type === 'image' ? '[图片]' : '') : str(c))).filter(Boolean).join('\n');
 }
 
+const COMPACTED = 'This session is being continued from a previous conversation';
+
+/**
+ * What came in as a user message: the task and later instructions, but also
+ * what Claude Code writes there itself. The latter becomes a short note, never
+ * its raw tags or the text of a summary.
+ */
+function incoming(raw: string, record: Json): RunLogEntry[] {
+  const text = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  const inside = (tag: string) => text.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1].trim() ?? '';
+  const note = (line: string): RunLogEntry[] => [{ kind: 'note', text: cut(line.replace(/\s+/g, ' '), INPUT_LIMIT) }];
+  if (record.isCompactSummary === true || text.startsWith(COMPACTED)) return note('上下文已压缩，之前的过程只留下摘要');
+  if (/^<command-(name|message|args)>/.test(text)) return note(`运行了 ${`${inside('command-name') || inside('command-message')} ${inside('command-args')}`.trim()}`);
+  if (/^<task-notification>/.test(text)) return note(inside('summary') || '收到一条后台任务通知');
+  if (/^<local-command-caveat>/.test(text)) return [];
+  const output = text.match(/^<((?:local-command|bash)-(?:stdout|stderr|input))>/);
+  if (output) {
+    const said = text.replace(/<\/?(?:local-command|bash)-(?:stdout|stderr|input)>/g, '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trim();
+    return said && !/^Compacted\b/.test(said) ? [{ kind: 'output', text: cut(said, RESULT_LIMIT) }] : [];
+  }
+  if (/^\[Request interrupted by user/.test(text)) return note('被中断');
+  return text ? [{ kind: 'task', text: cut(text, TEXT_LIMIT) }] : [];
+}
+
 export function claudeEntries(record: Json): RunLogEntry[] {
   const message = record.message;
   if (!isRecord(message) || record.isMeta === true || (record.type !== 'assistant' && record.type !== 'user')) return [];
@@ -50,8 +74,8 @@ export function claudeEntries(record: Json): RunLogEntry[] {
   if (!Array.isArray(content)) return [];
   return content.filter(isRecord).flatMap((block): RunLogEntry[] => {
     if (block.type === 'text' && str(block.text).trim()) {
-      const text = record.type === 'user' ? `任务：${cut(str(block.text), RESULT_LIMIT)}` : cut(str(block.text), TEXT_LIMIT);
-      return [{ kind: 'text', text, at }];
+      return record.type === 'user' ? incoming(str(block.text), record).map((entry) => ({ ...entry, at }))
+        : [{ kind: 'text', text: cut(str(block.text), TEXT_LIMIT), at }];
     }
     if (block.type === 'tool_use') return [{ kind: 'tool', name: str(block.name), text: inputLine(block.input), at }];
     if (block.type === 'tool_result') return [{ kind: 'result', text: cut(blockText(block.content), RESULT_LIMIT), at }];
