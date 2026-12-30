@@ -98,6 +98,22 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     for (let i = 0; i < 2; i += 1) expect((await createWorktree(other, 'task-002', 'main')).branchName).toBe('relay-task-002');
     expect(execFileSync('git', ['branch', '--list', 'relay'], { cwd: other, encoding: 'utf8' })).toContain('relay');
 
+    const cleaned = await safeCleanWorktree(other, path.join(other, '.relay/worktrees/task-002'), 'relay-task-002', 'main');
+    expect(cleaned).toMatchObject({ removedWorktree: true, deletedBranch: true });
+    expect(execFileSync('git', ['branch', '--list', 'relay*'], { cwd: other, encoding: 'utf8' }).trim()).toBe('relay');
+
+    // Only the remote has it: pushing relay/<id> would fail there.
+    const shared = await initTempRepo('main');
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/relay', 'main'], { cwd: shared });
+    expect((await createWorktree(shared, 'task-003', 'main')).branchName).toBe('relay-task-003');
+
+    // A lane from before keeps its branch, also when its folder has to be made again.
+    const old = await initTempRepo('main');
+    const before = await createWorktree(old, 'task-004', 'main');
+    fs.rmSync(before.worktreePath, { recursive: true });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/relay', 'main'], { cwd: old });
+    expect((await createWorktree(old, 'task-004', 'main')).branchName).toBe('relay/task-004');
+
     // Safe idempotent reuse of existing task worktree
     const reused = await createWorktree(repoDir, 'task-001', base.ref);
     expect(reused.worktreePath).toBe(wt.worktreePath);
