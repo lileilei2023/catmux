@@ -298,7 +298,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       agyBinary: this.options.agyBinary,
       customBinary: this.options.customBinary,
     });
-    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg(this.options) : null;
+    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode }) : null;
     if (settings) invocation.args.push('--settings', settings);
     return invocation;
   }

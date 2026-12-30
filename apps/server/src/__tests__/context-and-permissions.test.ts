@@ -26,6 +26,7 @@ import {
   ApiSdkRunner,
   type ApiSdkQueryFn,
 } from '../runners/api-sdk/index.js';
+import { claudeSettingsArg } from '../runners/claude-settings.js';
 import { buildNativeAgentInvocation } from '../runners/native/index.js';
 import { buildRemoteAgentCliCommand } from '../runners/remote/index.js';
 
@@ -1227,6 +1228,23 @@ describe('BE-Core — 4: Models', () => {
     expect(stub.starts).toHaveLength(2);
     expect(stub.starts[1]).toMatchObject({ claudeSessionId: claudeId, model: 'sonnet', effort: 'high' });
     expect(stub.messages.map((m) => m.text)).toEqual(['also this', 'next turn']);
+  });
+
+  it('does not cut off a turn that waits for an answer', async () => {
+    const { stub, id, claudeId, call, setStatus } = await openChat();
+    setStatus('needs_you');
+    expect((await call('PATCH', { model: 'sonnet' })).statusCode).toBe(200);
+    expect(stub.disposes).toEqual([]);
+    setStatus('idle');
+    await call('POST', { text: 'next turn' });
+    expect(stub.disposes).toEqual([id]);
+    expect(stub.starts[1]).toMatchObject({ claudeSessionId: claudeId, model: 'sonnet' });
+  });
+
+  it('passes fast mode to Claude at start, on or off', () => {
+    expect(JSON.parse(claudeSettingsArg({ fastMode: true })!)).toEqual({ fastMode: true });
+    expect(JSON.parse(claudeSettingsArg({ fastMode: false, statusLine: true })!)).toMatchObject({ fastMode: false, statusLine: {} });
+    expect(claudeSettingsArg({})).toBeNull();
   });
 
   it('changes nothing when a choice is refused', async () => {

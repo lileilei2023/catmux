@@ -449,7 +449,7 @@ export function WorkbenchPage() {
           `推理力度${getEffortLabel(updated.effort)}`,
           ...(updated.fast_mode ? ['快速'] : []),
         ].join(' · ');
-        showToast(updated.status === 'running' || updated.active_subagents > 0
+        showToast(updated.status === 'running' || updated.status === 'needs_you' || updated.active_subagents > 0
           ? `已切换为「${label}」；当前回合不受影响，下一回合生效`
           : `已切换为「${label}」，下一条消息起生效`);
       }
@@ -476,11 +476,6 @@ export function WorkbenchPage() {
     }
     const patch = modelPatch(sessionPicker, next);
     if (Object.keys(patch).length === 0) return;
-    if (activeSession.status === 'needs_you') {
-      // The CLI restarts for this, which would drop the turn that waits for the answer.
-      showToast('这一回合正在等你回答，回答后再切换模型');
-      return;
-    }
     const agent = AGENT_META[next.agentCli].label;
     const said = eventsBySession[activeSession.id]?.some((e) => e.kind === 'user') ?? true;
     if (activeSession.runner_mode === 'native' && next.agentCli !== 'claude' && !activeSession.claude_session_id && said) {
