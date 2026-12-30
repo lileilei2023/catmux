@@ -27,7 +27,7 @@ import {
   buildSshBaseArgs,
   closeControlMaster,
   createRemoteNativeCliRunner,
-  installRemoteClaudeHooks,
+  removeRemoteClaudeHooks,
   probeRemoteHost,
   resolveControlPath,
   resolveRemoteClaudeTranscriptPath,
@@ -799,7 +799,7 @@ done
     );
   });
 
-  it('installs remote Claude hooks idempotently while preserving existing settings & custom hooks', async () => {
+  it('removes the hooks of earlier versions from a remote project and keeps the rest', async () => {
     const projectDir = makeTempDir('relay-remote-hooks-');
     const controlDir = makeTempDir('relay-remote-hooks-cm-');
     const host = makeHost();
@@ -818,6 +818,7 @@ done
               {
                 hooks: [{ type: 'command', command: 'echo user-custom-stop-hook' }],
               },
+              { hooks: [{ type: 'command', command: "curl -H 'X-Relay-Hook-Token: old' http://127.0.0.1:48740" }] },
             ],
           },
         },
@@ -828,10 +829,10 @@ done
     );
 
     // Mock SSH execFileFn by executing the remote POSIX shell command locally via /bin/sh -c
-    const localShExecFile: ExecFileFn = (_file, args) =>
+    const localShExecFile: ExecFileFn = (_file, args, options) =>
       new Promise((resolve, reject) => {
         const remoteCmd = args[args.length - 1] ?? '';
-        nodeExecFile('/bin/sh', ['-c', remoteCmd], { encoding: 'buffer' }, (err, stdout, stderr) => {
+        const child = nodeExecFile('/bin/sh', ['-c', remoteCmd], { encoding: 'buffer' }, (err, stdout, stderr) => {
           if (err) {
             const e = err as Error & { stdout?: Buffer; stderr?: Buffer };
             e.stdout = stdout;
@@ -841,48 +842,17 @@ done
           }
           resolve({ stdout, stderr, exitCode: 0 });
         });
+        child.stdin?.end(options.stdin ?? '');
       });
 
-    // Install twice with updated token to verify strict idempotency
-    const r1 = await installRemoteClaudeHooks(
-      host,
-      projectDir,
-      { hookUrl: 'http://127.0.0.1:48740/api/hooks/claude', hookToken: 'tok-v1' },
-      { controlDir, execFileFn: localShExecFile },
-    );
-    expect(r1.updated).toBe(true);
-    expect(r1.filePath).toBe(settingsPath);
-
-    const r2 = await installRemoteClaudeHooks(
-      host,
-      projectDir,
-      { hookUrl: 'http://127.0.0.1:48740/api/hooks/claude', hookToken: 'tok-v2' },
-      { controlDir, execFileFn: localShExecFile },
-    );
-    expect(r2.updated).toBe(true);
-
-    const finalSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
-      permissions: { allow: string[] };
-      hooks: Record<string, Array<{ hooks: Array<{ type: string; command: string }> }>>;
-    };
-
-    // Existing settings preserved
-    expect(finalSettings.permissions.allow).toEqual(['Bash(git status:*)']);
-
-    // Custom Stop hook preserved alongside exactly 1 Relay Stop hook with updated tok-v2
-    const stopCommands = finalSettings.hooks.Stop.flatMap((g) => g.hooks.map((h) => h.command));
-    expect(stopCommands).toContain('echo user-custom-stop-hook');
-    const relayStopHooks = stopCommands.filter((c) => c.includes('X-Relay-Hook-Token:'));
-    expect(relayStopHooks).toHaveLength(1);
-    expect(relayStopHooks[0]).toContain('X-Relay-Hook-Token: tok-v2');
-    expect(relayStopHooks[0]).not.toContain('tok-v1');
-    expect(relayStopHooks[0]).toContain("--noproxy '*'");
-
-    // All 5 official Relay hook events installed
-    for (const ev of ['Notification', 'PermissionRequest', 'SubagentStart', 'SubagentStop', 'Stop']) {
-      expect(finalSettings.hooks[ev]).toBeDefined();
-      expect(finalSettings.hooks[ev].length).toBeGreaterThanOrEqual(1);
-    }
+    const opts = { controlDir, execFileFn: localShExecFile };
+    expect(await removeRemoteClaudeHooks(host, projectDir, opts)).toEqual({ filePath: settingsPath, removed: true });
+    expect(JSON.parse(fs.readFileSync(settingsPath, 'utf8'))).toEqual({
+      permissions: { allow: ['Bash(git status:*)'] },
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo user-custom-stop-hook' }] }] },
+    });
+    expect((await removeRemoteClaudeHooks(host, projectDir, opts)).removed).toBe(false);
+    expect((await removeRemoteClaudeHooks(host, `${projectDir}/nowhere`, opts)).removed).toBe(false);
   });
 });
 

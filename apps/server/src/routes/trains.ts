@@ -1,4 +1,4 @@
-import { projectRunner, remoteGate, baseFor } from '../git/remote.js';
+import { projectRunner, baseFor } from '../git/remote.js';
 import type { CommandRunner } from '../git/exec.js';
 import fs from 'node:fs';
 import type { FastifyInstance } from 'fastify';
@@ -10,15 +10,9 @@ import type {
   SyncTrainPrResult,
   TrainsListResponse,
 } from '@relay/shared';
-import { runVerificationGate } from '../gate/index.js';
-import {
-  boardTrainCarriage,
-  commitCandidate,
-  createTrainBranch,
-  execGit,
-  publishTrainPr,
-  syncPrSignals,
-} from '../git/index.js';
+import { createTrainBranch, execGit, syncPrSignals } from '../git/index.js';
+import { recordTrainPullRequest, syncPullRequest } from '../scheduler/blocks/publish.js';
+import { refreshPullRequest } from '../scheduler/finish.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
@@ -126,95 +120,32 @@ export function registerTrainRoutes(app: FastifyInstance, ctx: RouteContext): vo
         return;
       }
 
-      const runner = projectRunner(project, ctx);
-      // Commit uncommitted candidate edits if present before trial rebase
-      let candidateSha = task.candidate_sha;
-      if (await isGitDirectory(task.worktree_path, runner)) {
-        const commitRes = await commitCandidate(
-          task.worktree_path,
-          `relay(${task.id}): ${task.title}`,
-          { runner },
-        );
-        candidateSha = commitRes.sha;
+      if (!ctx.engine.takesLanes(train)) {
+        reply.code(409).send({ error: '这趟班车已经出发，请换一趟' });
+        return;
       }
-
-      const gateFn: typeof runVerificationGate = runner?.remote ? input => remoteGate(runner, input) : ctx.runGateFn ?? runVerificationGate;
-      const boardRes = await boardTrainCarriage({
-        projectCwd: project.cwd,
-        trainBranch: train.branch_name,
-        taskWorktreePath: task.worktree_path,
-        taskBranch: task.branch_name,
-        runGateFn: (wtPath, baseSha) =>
-          gateFn({
-            worktreePath: wtPath,
-            baseSha,
-            config: project.config,
-          }),
-        runner,
-      });
-
-      if (boardRes.ok) {
-        const updatedTask = ctx.db.updateTask(task.id, {
-          train_id: train.id,
-          status: 'boarded',
-          candidate_sha: boardRes.newTrainSha ?? candidateSha,
-          gate_report: boardRes.gateReport ?? task.gate_report,
-          worktree_path: null,
-        })!;
-        ctx.sse.broadcast({ type: 'task', data: updatedTask });
-        const freshTrain = ctx.db.getTrain(train.id) ?? train;
-        ctx.sse.broadcast({ type: 'train', data: freshTrain });
-
+      const { engine } = ctx;
+      engine.setTask(task.id, { train_id: train.id });
+      const lane = engine.adopt(ctx.db.getTask(task.id)!, 'develop');
+      if (!engine.boards(lane)) {
+        reply.code(409).send({ error: '这条 lane 的流水线不上车' });
+        return;
+      }
+      try {
+        const result = await ctx.orchestrator.verifyAndAdvanceTask(task.id, { allowRepair: false });
+        const ok = result.outcome === 'boarded';
         return {
-          ok: true,
-          ejected: false,
-          train: freshTrain,
-          task: updatedTask,
-          gateReport: boardRes.gateReport,
+          ok, ejected: !ok, train: ctx.db.getTrain(train.id) ?? train, task: result.task, gateReport: result.gateReport ?? undefined,
+          ...(ok ? {} : { reason: String(result.needsYou?.payload.detail ?? '') }),
         };
+      } catch (err) {
+        reply.code(err instanceof TaskAdmissionError ? err.statusCode : 400).send({ error: err instanceof Error ? err.message : '上车失败' });
+        return;
       }
-
-      // Ejected: freeze intact & block downstream dependencies
-      const frozenTask = ctx.db.updateTask(task.id, {
-        train_id: train.id,
-        status: 'frozen',
-        candidate_sha: candidateSha,
-        gate_report: boardRes.gateReport ?? task.gate_report,
-      })!;
-      ctx.sse.broadcast({ type: 'task', data: frozenTask });
-
-      const blockedTaskIds = ctx.orchestrator.propagateDependencyBlock(task.id, project.id);
-      const needsYou = ctx.db.createNeedsYou({
-        session_id: task.session_id ?? `task:${task.id}`,
-        task_id: task.id,
-        kind: 'blocked',
-        title: `班车试合甩挂冻结：${task.title}`,
-        payload: {
-          reason: boardRes.reason ?? 'train_ejected',
-          detail: boardRes.detail,
-          trainId: train.id,
-          trainBranch: train.branch_name,
-          worktreePath: frozenTask.worktree_path,
-          branchName: frozenTask.branch_name,
-          candidateSha: frozenTask.candidate_sha,
-          gateReport: boardRes.gateReport,
-          blockedTaskIds,
-        },
-      });
-      ctx.sse.broadcast({ type: 'needs_you', data: needsYou });
-
-      return {
-        ok: false,
-        ejected: true,
-        train: ctx.db.getTrain(train.id) ?? train,
-        task: frozenTask,
-        gateReport: boardRes.gateReport,
-        reason: boardRes.detail || boardRes.reason,
-      };
     },
   );
 
-  app.post<{ Params: { id: string }; Body?: { skipPush?: boolean } }>(
+  app.post<{ Params: { id: string } }>(
     '/api/trains/:id/publish-pr',
     async (req, reply): Promise<PublishTrainPrResult | undefined> => {
       const train = ctx.db.getTrain(req.params.id);
@@ -222,44 +153,26 @@ export function registerTrainRoutes(app: FastifyInstance, ctx: RouteContext): vo
         reply.code(404).send({ error: 'Train not found' });
         return;
       }
-      const project = ctx.db.getProject(train.project_id);
-      if (!project) {
-        reply.code(404).send({ error: 'Project not found' });
-        return;
-      }
-
-      const boardedTasks = ctx.db
-        .listTasks({ projectId: project.id, trainId: train.id })
-        .filter((t) => t.status === 'boarded');
-
+      const { engine } = ctx;
+      const lanes = engine.aboard(train);
       try {
-        const prOut = await publishTrainPr({
-          projectCwd: project.cwd,
-          train,
-          boardedTasks,
-          ghExec: ctx.ghExec,
-          runner: projectRunner(project, ctx),
-          skipPush: req.body?.skipPush,
-        });
-
-        const updatedTrain =
-          ctx.db.updateTrain(train.id, {
-            status: 'pr_open',
-            pr_url: prOut.prUrl,
-          }) ?? train;
-        ctx.sse.broadcast({ type: 'train', data: updatedTrain });
-
+        const project = engine.project(train.project_id);
+        const known = engine.trainPullRequest(train)?.remote_number;
+        const pr = await recordTrainPullRequest(engine, project, train);
+        const remote = await syncPullRequest(engine, project, pr, { draft: true });
+        const error = ctx.db.flow.getPullRequest(pr.id)?.sync_error;
+        if (!remote && error) {
+          reply.code(400).send({ error });
+          return;
+        }
+        // Without GitHub the record stays here and the train leaves with "depart".
+        const updated = remote && train.status === 'open' ? engine.setTrain(train.id, { status: 'pr_open' }) : ctx.db.getTrain(train.id)!;
         return {
-          train: updatedTrain,
-          prUrl: prOut.prUrl,
-          alreadyExisted: prOut.alreadyExisted,
-          boardedTaskIds: prOut.boardedTaskIds,
-          closedIssues: prOut.closedIssues,
+          train: updated, prUrl: remote?.url ?? '', alreadyExisted: Boolean(known), boardedTaskIds: lanes.map((x) => x.id),
+          closedIssues: [...pr.body.matchAll(/^Closes #(\d+)$/gm)].map((m) => Number(m[1])),
         };
       } catch (err) {
-        reply.code(400).send({
-          error: err instanceof Error ? err.message : 'Failed to publish Release Train PR',
-        });
+        reply.code(400).send({ error: err instanceof Error ? err.message : 'Failed to publish Release Train PR' });
         return;
       }
     },
@@ -294,9 +207,11 @@ export function registerTrainRoutes(app: FastifyInstance, ctx: RouteContext): vo
             ...(signals.prUrl ? { pr_url: signals.prUrl } : {}),
           }) ?? train;
         ctx.sse.broadcast({ type: 'train', data: updatedTrain });
+        const pr = ctx.engine.trainPullRequest(train);
+        if (pr) await refreshPullRequest(ctx.engine, project, pr);
 
         return {
-          train: updatedTrain,
+          train: ctx.db.getTrain(train.id) ?? updatedTrain,
           ciStatus: signals.ciStatus,
           trustedComments: signals.trustedComments,
           ignoredUntrustedCount: signals.ignoredUntrustedCount,

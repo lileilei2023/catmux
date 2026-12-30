@@ -1,0 +1,91 @@
+// Requirements, lanes, trains, pull requests, runs and pipelines.
+import type {
+  CommandSuggestions,
+  Departure,
+  HomeEntry,
+  ImportIssuesRequest,
+  Item,
+  ItemDetail,
+  NeedsYouItem,
+  Pipeline,
+  PipelineDraft,
+  PullRequest,
+  Run,
+  RunLogResponse,
+  Task,
+  ToolStatus,
+  Train,
+} from '@relay/shared';
+import { requestJson } from './request';
+
+const id = encodeURIComponent;
+const send = <T,>(method: string, url: string, body: unknown = {}) =>
+  requestJson<T>(url, { method, body: JSON.stringify(body) });
+
+// ---- Requirements ----
+
+export const getHome = () => requestJson<{ entries: HomeEntry[] }>('/api/home').then(r => r.entries);
+export const getItem = (itemId: string) => requestJson<ItemDetail>(`/api/items/${id(itemId)}`);
+export const markItemSeen = (itemId: string) => send<Item>('POST', `/api/items/${id(itemId)}/seen`);
+export const updateItem = (itemId: string, patch: { title?: string; accept?: string[]; status?: 'cancelled' | 'todo' }) =>
+  send<Item>('PATCH', `/api/items/${id(itemId)}`, patch);
+export const createItem = (project_id: string, title: string, accept: string[] = []) =>
+  send<Item>('POST', '/api/items', { project_id, title, accept });
+export const startItems = (ids: string[], session_id?: string) =>
+  send<{ session_id?: string; sessionId?: string; session?: { id: string } }>('POST', '/api/items/start', { ids, session_id });
+
+export async function importIssues(req: ImportIssuesRequest): Promise<{ imported: number; skipped: number }> {
+  const res = await send<{ items?: Task[]; skippedExisting?: number }>('POST', '/api/tasks/import-issues', req);
+  return { imported: res.items?.length ?? 0, skipped: res.skippedExisting ?? 0 };
+}
+
+/** Picks an entry of a menu Claude shows in its terminal. */
+export const answerMenu = (needId: string, index: number) =>
+  send<NeedsYouItem>('POST', `/api/needs-you/${id(needId)}/resolve`, { answer: String(index), resolution: { decision: 'answer', answer: String(index) } });
+
+// ---- Lanes and trains ----
+
+export const skipReview = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/skip-review`);
+export const retryLane = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/retry`);
+export const listTrains = () => requestJson<{ items: Train[] }>('/api/trains').then(r => r.items ?? []);
+export const getDeparture = (trainId: string) => requestJson<Departure>(`/api/trains/${id(trainId)}/departure`);
+/** `release` answers "did it go out?" when the outcome of a release is not known. */
+export const depart = (trainId: string, release?: 'done' | 'again') =>
+  send<Train>('POST', `/api/trains/${id(trainId)}/depart`, release ? { release } : {});
+
+
+// ---- Pull requests and runs ----
+
+export const getPullRequest = (prId: string) =>
+  requestJson<{ pull_request: PullRequest; diff: string }>(`/api/pull-requests/${id(prId)}`);
+export const syncPullRequest = (prId: string) => send<PullRequest>('POST', `/api/pull-requests/${id(prId)}/sync`);
+/** Sends CI failures and trusted comments back to the chat the work came from. */
+export const fixPullRequest = (prId: string) =>
+  send<{ triggered: boolean; reason?: string; message?: string }>('POST', `/api/pull-requests/${id(prId)}/fix`);
+export const getRunLog = (runId: string, after: number) =>
+  requestJson<RunLogResponse>(`/api/runs/${id(runId)}/log?after=${after}`);
+export const listSessionRuns = (sessionId: string) =>
+  requestJson<{ runs: Run[] }>(`/api/runs?sessionId=${id(sessionId)}`).then(r => r.runs);
+
+// ---- Pipelines, commands and tools ----
+
+export const listPipelines = (projectId: string) =>
+  requestJson<{ pipelines: Pipeline[] }>(`/api/pipelines?projectId=${id(projectId)}`).then(r => r.pipelines);
+export const createPipeline = (project_id: string, draft: PipelineDraft) =>
+  send<Pipeline>('POST', '/api/pipelines', { project_id, ...draft });
+export const savePipeline = (pipelineId: string, draft: PipelineDraft) =>
+  send<Pipeline>('PUT', `/api/pipelines/${id(pipelineId)}`, draft);
+export const deletePipeline = (pipelineId: string) =>
+  requestJson<unknown>(`/api/pipelines/${id(pipelineId)}`, { method: 'DELETE' });
+export const getSuggestedCommands = (projectId: string) =>
+  requestJson<CommandSuggestions>(`/api/projects/${id(projectId)}/suggested-commands`);
+export const getTools = (hostId: string | null, refresh: boolean) =>
+  requestJson<{ tools: ToolStatus[]; checked_at: number }>(`/api/tools?${new URLSearchParams({ ...(hostId ? { hostId } : {}), ...(refresh ? { refresh: '1' } : {}) })}`);
+
+// ---- Tasks waiting for a schedule ----
+
+export const listTasks = (projectId: string) =>
+  requestJson<{ items: Task[] }>(`/api/tasks?projectId=${id(projectId)}`).then(r => r.items ?? []);
+/** Only an API key may work unattended, so what a schedule picks up is marked for it. */
+export const queueForSchedule = (project_id: string, title: string) =>
+  send<unknown>('POST', '/api/tasks', { project_id, title, description: '', runner_mode: 'api_sdk', status: 'ready' });

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AssistantEventPayload,
   NeedsYouItem,
+  Run,
   Session,
   SessionEvent,
   SubagentEventPayload,
@@ -13,41 +14,23 @@ import type {
 } from '@relay/shared';
 import { FileTypeBadge, Icon } from './Icon';
 import { AGENT_META, AgentIcon } from './ModelEffortPicker';
-import { FrozenCard } from './FrozenCard';
-import { PermissionCard } from './PermissionCard';
+import { NeedCard } from './NeedCard';
+import { SubagentList, type SubagentCall } from './SubagentList';
+import { useFork, useRollback } from './useChatActions';
+import { departs } from '../utils/home';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { useRelay } from '../store/RelayContext';
 import { MessageText } from './Attachments';
 import { flowNote } from '@relay/shared';
-import { basename, copyToClipboard, formatClockTime, highlightCodeLine } from '../utils/format';
-import { describeTool, groupSteps, summarizeSteps, type Results } from '../utils/steps';
+import { basename, copyToClipboard, formatClockTime, formatWhen, highlightCodeLine } from '../utils/format';
+import { describeTool, groupSteps, joinSubagents, summarizeSteps, type Results } from '../utils/steps';
 
 interface ChatFeedProps {
   session: Session;
   events: SessionEvent[];
   pendingNeedsYou: NeedsYouItem[];
-}
-
-function deriveStepIndex(session: Session, events: SessionEvent[]): number {
-  if (session.status === 'done') return 4;
-  const hasGate = events.some((e) => e.kind === 'gate');
-  if (hasGate) return 3;
-  const hasEdit = events.some((e) => {
-    if (e.kind !== 'tool_use') return false;
-    const p = e.payload as Partial<ToolUseEventPayload>;
-    return p.name === 'Edit' || p.name === 'Write' || p.name === 'MultiEdit' || p.name === 'NotebookEdit';
-  });
-  const hasBashTest = events.some((e) => {
-    if (e.kind !== 'tool_use') return false;
-    const p = e.payload as Partial<ToolUseEventPayload>;
-    const cmd = typeof p.input?.command === 'string' ? p.input.command : '';
-    return p.name === 'Bash' && /(test|vitest|pytest|tsc|lint|build)/i.test(cmd);
-  });
-  if (hasBashTest) return 2;
-  if (hasEdit) return 1;
-  return 0;
 }
 
 function toolIconFor(name: string): IconName {
@@ -147,138 +130,6 @@ function EditCodePreview({
   );
 }
 
-function SubagentFold({
-  parentToolUse,
-  parentResult,
-  childEvents,
-  activeSubagents,
-  onCopy,
-}: {
-  parentToolUse?: ToolUseEventPayload;
-  parentResult?: ToolResultEventPayload;
-  childEvents: SessionEvent[];
-  activeSubagents: number;
-  onCopy: (msg: string) => void;
-}) {
-  const latestSubMeta = [...childEvents]
-    .reverse()
-    .find((e) => e.kind === 'subagent')
-    ?.payload as Partial<SubagentEventPayload> | undefined;
-
-  const title =
-    (typeof parentToolUse?.input?.description === 'string' && parentToolUse.input.description) ||
-    latestSubMeta?.description ||
-    '子代理侧链执行';
-  const agentType =
-    (typeof parentToolUse?.input?.subagent_type === 'string' && parentToolUse.input.subagent_type) ||
-    latestSubMeta?.agentType ||
-    'Subagent';
-
-  const isCompleted =
-    Boolean(parentResult) ||
-    latestSubMeta?.state === 'completed' ||
-    latestSubMeta?.state === 'failed';
-  const isFailed = Boolean(parentResult?.isError) || latestSubMeta?.state === 'failed';
-
-  const childToolCount = childEvents.filter((e) => e.kind === 'tool_use').length;
-
-  return (
-    <details className="subagent-fold" open={!isCompleted && activeSubagents > 0}>
-      <summary>
-        <span className={`node ${isFailed ? 'err' : isCompleted ? 'agent' : 'active'}`}>
-          <Icon
-            name={isFailed ? 'CircleX' : isCompleted ? 'Workflow' : 'LoaderCircle'}
-            size={16}
-            className={!isCompleted ? 'spin' : ''}
-          />
-        </span>
-        <span className="cut">
-          子代理 · {title}
-        </span>
-        <span className="tag blue" style={{ fontSize: 11, padding: '1px 6px' }}>
-          {agentType}
-        </span>
-        <span className="dim small push">
-          {!isCompleted
-            ? `运行中${activeSubagents > 0 ? ` · ${activeSubagents} 活跃` : ''}`
-            : isFailed
-              ? '失败'
-              : `已完成 · ${childToolCount} 次工具调用`}
-        </span>
-        <Icon name="ChevronRight" size={14} className="chev dim" />
-      </summary>
-
-      <div className="subagent-children">
-        {childEvents.map((ev) => {
-          if (ev.kind === 'subagent') {
-            const sp = ev.payload as Partial<SubagentEventPayload>;
-            return (
-              <div key={ev.id} className="subagent-step small">
-                <b style={{ color: '#c6613f' }}>
-                  {sp.state === 'started'
-                    ? '子代理已启动'
-                    : sp.state === 'completed'
-                      ? '子代理已完成'
-                      : sp.state === 'failed'
-                        ? '子代理执行失败'
-                        : '子代理进度'}
-                </b>
-                {sp.summary || sp.description ? ` — ${sp.summary || sp.description}` : ''}
-              </div>
-            );
-          }
-          if (ev.kind === 'tool_use') {
-            const tu = ev.payload as Partial<ToolUseEventPayload>;
-            return (
-              <div key={ev.id} className="subagent-step">
-                <span className="mono blue">{tu.name || 'Tool'}</span>{' '}
-                <span className="small">{describeTool(tu.name || '', tu.input ?? {})}</span>
-              </div>
-            );
-          }
-          if (ev.kind === 'tool_result') {
-            const tr = ev.payload as Partial<ToolResultEventPayload>;
-            return (
-              <div key={ev.id} className="subagent-step">
-                <pre className="logtext" style={{ marginLeft: 0, maxHeight: 140, overflow: 'auto' }}>
-                  {tr.content || '(空输出)'}
-                </pre>
-              </div>
-            );
-          }
-          if (ev.kind === 'assistant') {
-            const ap = ev.payload as Partial<AssistantEventPayload>;
-            return (
-              <div key={ev.id} className="subagent-step">
-                <MarkdownBlock text={ap.text || ''} onCopy={onCopy} />
-              </div>
-            );
-          }
-          if (ev.kind === 'thinking') {
-            const tp = ev.payload as Partial<ThinkingEventPayload>;
-            return (
-              <div key={ev.id} className="subagent-step small">
-                思考：{tp.summary || (tp.thinking || '').slice(0, 120)}
-              </div>
-            );
-          }
-          return null;
-        })}
-        {parentResult?.content && (
-          <div className="subagent-step">
-            <div className="small" style={{ marginBottom: 4 }}>
-              子代理汇总返回
-            </div>
-            <pre className="logtext" style={{ marginLeft: 0 }}>
-              {parentResult.content}
-            </pre>
-          </div>
-        )}
-      </div>
-    </details>
-  );
-}
-
 /** Everything between two pieces of text on one line; open it for the single steps. */
 function StepGroup({ steps, results, live, children }: { steps: SessionEvent[]; results: Results; live: boolean; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
@@ -298,182 +149,39 @@ function StepGroup({ steps, results, live, children }: { steps: SessionEvent[]; 
   );
 }
 
-function InlineNeedsYouCard({
-  item,
-  isNative,
-}: {
-  item: NeedsYouItem;
-  isNative: boolean;
+function MessageActions({ at, onCopy, onFork, onRedo, busy }: {
+  at: number;
+  onCopy: () => void;
+  onFork: () => void;
+  /** Takes the message and everything after it back, to write it anew. */
+  onRedo?: () => void;
+  busy?: boolean;
 }) {
-  const { resolveNeedsYou, selectSession, setTerminalOpen, setInspectorTab, setInspectorHidden } = useRelay();
-
-  if (item.kind === 'permission') {
-    return (
-      <PermissionCard
-        item={item}
-        onResolve={(id, decision) => resolveNeedsYou(id, { decision })}
-        onOpenSession={(sid) => selectSession(sid, true)}
-        onOpenTerminal={isNative ? () => setTerminalOpen(true) : undefined}
-      />
-    );
-  }
-
-  if (item.kind === 'blocked') {
-    return (
-      <FrozenCard
-        item={item}
-        onRetry={() => void resolveNeedsYou(item.id, { decision: 'retry' })}
-        onOpenInspectorVerify={() => {
-          setInspectorHidden(false);
-          setInspectorTab('tests');
-        }}
-        onOpenTerminal={() => setTerminalOpen(true)}
-      />
-    );
-  }
-
-  return <InlineQuestionOrReviewCard item={item} />;
-}
-
-function InlineQuestionOrReviewCard({ item }: { item: NeedsYouItem }) {
-  const { resolveNeedsYou, setInspectorTab, setInspectorHidden } = useRelay();
-  const payload = item.payload as Record<string, unknown>;
-  const options = Array.isArray(payload.options)
-    ? payload.options.filter((x): x is string => typeof x === 'string')
-    : [];
-  const [selectedOpt, setSelectedOpt] = useState<string>(options[0] ?? '');
-  const [customAnswer, setCustomAnswer] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-
-  const isReview = item.kind === 'review';
-  const cardTone = isReview ? 'ok' : '';
-  const cardIcon: IconName = isReview ? 'CircleCheck' : 'MessageCircleQuestion';
-  const iconTone = isReview ? 'green' : 'blue';
-
-  const handleResolve = async (
-    decision: 'answer' | 'accept' | 'dismiss',
-    answer?: string,
-  ) => {
-    setSubmitting(true);
-    try {
-      await resolveNeedsYou(item.id, { decision, answer });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const cmd = typeof payload.command === 'string' ? payload.command : null;
-  const cwd = typeof payload.cwd === 'string' ? payload.cwd : null;
-  const reason =
-    typeof payload.reason === 'string'
-      ? payload.reason
-      : typeof payload.question === 'string'
-        ? payload.question
-        : typeof payload.summary === 'string'
-          ? payload.summary
-          : '当前会话等待你的决策后才能继续执行。';
-
-  return (
-    <div className={`card ${cardTone}`}>
-      <h3>
-        <Icon name={cardIcon} size={18} className={iconTone} />
-        {item.title}
-      </h3>
-      <p>{reason}</p>
-
-      {(cmd || cwd) && (
-        <pre>
-          {cmd ? `$ ${cmd}` : ''}
-          {cmd && cwd ? '\n' : ''}
-          {cwd ? cwd : ''}
-        </pre>
-      )}
-
-      {item.kind === 'question' && (
-        <div style={{ marginBottom: 12 }}>
-          {options.map((opt) => (
-            <label key={opt} className="option">
-              <input
-                type="radio"
-                name={`ans-${item.id}`}
-                checked={selectedOpt === opt}
-                onChange={() => setSelectedOpt(opt)}
-              />
-              <span>{opt}</span>
-            </label>
-          ))}
-          <input
-            type="text"
-            style={{ marginTop: 8 }}
-            placeholder={options.length > 0 ? '或输入补充说明…' : '输入你的回复…'}
-            value={customAnswer}
-            onChange={(e) => setCustomAnswer(e.target.value)}
-          />
-        </div>
-      )}
-
-      <div className="row">
-        {item.kind === 'question' && (
-          <>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={submitting || (!customAnswer.trim() && !selectedOpt)}
-              onClick={() => void handleResolve('answer', customAnswer.trim() || selectedOpt)}
-            >
-              <Icon name="ArrowUp" size={15} />
-              确认并继续
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={submitting}
-              onClick={() => void handleResolve('dismiss')}
-            >
-              忽略
-            </button>
-          </>
-        )}
-
-        {item.kind === 'review' && (
-          <>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={submitting}
-              onClick={() => void handleResolve('accept')}
-            >
-              <Icon name="CheckCheck" size={15} />
-              确认已验收
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setInspectorHidden(false);
-                setInspectorTab('diff');
-              }}
-            >
-              查看变更 Diff
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
+  return <div className="msg-actions">
+    <button type="button" className="icon" aria-label="复制" title="复制" onClick={onCopy}><Icon name="Copy" size={14} /></button>
+    {onRedo && <button type="button" className="icon" aria-label="撤回重发" disabled={busy}
+      title={busy ? '先中断当前回合，再撤回' : '撤回这条和后面的回复，改好再发'} onClick={onRedo}><Icon name="Undo2" size={14} /></button>}
+    <button type="button" className="icon" aria-label="从这里分叉" title="从这里分叉出一个新对话" onClick={onFork}><Icon name="GitFork" size={14} /></button>
+    <time title={new Date(at).toLocaleString()}>{formatWhen(at)}</time>
+  </div>;
 }
 
 export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
   const {
     showToast,
     openFilePreview,
-    forkSession,
-    rollbackSession,
     revertSessionFile,
     insertIntoComposer,
     openPromptDialog,
     setTerminalOpen,
+    runs,
+    chatAnchor,
+    clearChatAnchor,
   } = useRelay();
+  const runByTool = useMemo(
+    () => new Map(Object.values(runs).filter(run => run.session_id === session.id && run.tool_use_id).map(run => [run.tool_use_id!, run])),
+    [runs, session.id],
+  );
   const feedRef = useRef<HTMLDivElement | null>(null);
   const [away, setAway] = useState(false);
   useEffect(() => { setAway(false); }, [session.id]);
@@ -483,43 +191,14 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
   const agentLabel = AGENT_META[agentCli]?.label ?? 'Claude Code';
   const isNativeNonClaude = session.runner_mode === 'native' && agentCli !== 'claude';
 
-  const handleForkFromEvent = async (eventId: number) => {
-    const res = await forkSession(session.id, { from_event_id: eventId });
-    if (res?.cacheExpiredWarning) {
-      openPromptDialog({
-        mode: 'confirm',
-        title: '父会话缓存已冷却',
-        description:
-          res.message ||
-          '父会话 Prompt Cache 已过期，继续从此检查点 Fork 将重新计费缓存创建。是否仍要分叉？',
-        confirmLabel: '仍要 Fork',
-        onConfirm: async () => {
-          await forkSession(session.id, { from_event_id: eventId, confirmColdFork: true });
-        },
-      });
-    }
-  };
+  const fork = useFork();
+  const handleForkFromEvent = (eventId: number) => fork(session.id, eventId);
 
-  const handleRollbackToEvent = (eventId: number, title: string, description: string) => {
-    openPromptDialog({
-      mode: 'confirm',
-      title,
-      description,
-      checkboxLabel: '同时还原工作区未提交的 Git 修改（git checkout -- .）',
-      checkboxDefault: false,
-      confirmLabel: '确认回滚',
-      danger: true,
-      onConfirm: async (_v, revertGit) => {
-        const res = await rollbackSession(session.id, {
-          to_event_id: eventId,
-          revert_git: revertGit,
-        });
-        if (res?.restoredPrompt) {
-          insertIntoComposer(res.restoredPrompt, 'replace');
-        }
-      },
-    });
-  };
+  const askRollback = useRollback();
+  const handleRollbackToEvent = (eventId: number, title: string, description: string) =>
+    askRollback(session, { to_event_id: eventId }, title, description);
+  const running = session.status === 'running';
+  const copyMessage = async (text: string) => showToast(await copyToClipboard(text) ? '已复制' : '复制失败');
 
   // Pair tool_result by toolUseId, and group child events by parent_tool_use_id
   const { topEvents, resultByToolId, childrenByParentId } = useMemo(() => {
@@ -568,9 +247,14 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     if (!feedRef.current || away) return;
     feedRef.current.scrollTop = feedRef.current.scrollHeight;
   }, [events.length, pendingNeedsYou.length, session.id, away]);
-
-  const stepIndex = deriveStepIndex(session, events);
-  const steps = ['理解', '实现', '验证', '交付'];
+  // Cards and pictures get their height later; stay at the end while the user is there.
+  useEffect(() => {
+    const feed = feedRef.current;
+    if (!feed?.firstElementChild || away) return;
+    const grow = new ResizeObserver(() => { feed.scrollTop = feed.scrollHeight; });
+    grow.observe(feed.firstElementChild);
+    return () => grow.disconnect();
+  }, [session.id, away]);
 
   const lastAssistantHeaderEventId = useMemo(() => {
     let speaker: 'user' | 'assistant' | null = null;
@@ -590,6 +274,18 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     return lastId;
   }, [topEvents]);
 
+  /** The last text of each turn carries the buttons; the ones in between keep the context menu. */
+  const turnEnds = useMemo(() => {
+    const ends = new Set<number>();
+    let last: number | null = null;
+    for (const ev of topEvents) {
+      if (ev.kind === 'assistant') last = ev.id;
+      else if (ev.kind === 'user') { if (last) ends.add(last); last = null; }
+    }
+    if (last && !running) ends.add(last);
+    return ends;
+  }, [topEvents, running]);
+
   const connectionNotices = topEvents.filter(ev => ev.kind === 'system' && (
     ev.payload.code === 'remote_native_abort' || ev.payload.code === 'remote_ssh_disconnected' ||
     String(ev.payload.message ?? '').startsWith('remote ssh session exited')
@@ -597,10 +293,28 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
   const lastMessage = [...topEvents].reverse().find(item => item.kind === 'user' || item.kind === 'assistant');
   const historical = new Set(connectionNotices.filter(ev => ev.id < (lastMessage?.id ?? 0)).map(ev => ev.id));
 
-  const blocks = groupSteps(topEvents.filter(ev => !historical.has(ev.id)), ev => {
+  const isSubagent = (ev: SessionEvent) => {
     const tu = ev.payload as Partial<ToolUseEventPayload>;
-    return tu.name === 'Agent' || tu.name === 'Task' || childrenByParentId.has(tu.toolUseId ?? '');
-  });
+    return ev.kind === 'tool_use' && (tu.name === 'Agent' || tu.name === 'Task' || childrenByParentId.has(tu.toolUseId ?? ''));
+  };
+  const blocks = joinSubagents(groupSteps(topEvents.filter(ev => !historical.has(ev.id)), isSubagent), isSubagent);
+
+  // Coming from a requirement or a subtask: show the place it is about, not the end of the chat.
+  useEffect(() => {
+    if (!chatAnchor || chatAnchor.sessionId !== session.id || !topEvents.length) return;
+    const exact = chatAnchor.toolUseId ? topEvents.find(ev => ev.kind === 'tool_use' && ev.payload.toolUseId === chatAnchor.toolUseId) : undefined;
+    const target = exact ?? [...topEvents].reverse().find(ev => ev.created_at <= chatAnchor.at) ?? topEvents[0];
+    const nodes = [...feedRef.current?.querySelectorAll<HTMLElement>('[data-ev]') ?? []];
+    const node = nodes.filter(n => Number(n.dataset.ev) <= target.id).pop() ?? nodes[0];
+    clearChatAnchor();
+    if (!node) return;
+    setAway(true);
+    window.requestAnimationFrame(() => {
+      node.scrollIntoView({ block: 'center' });
+      node.classList.add('is-anchor');
+      window.setTimeout(() => node.classList.remove('is-anchor'), 2400);
+    });
+  }, [chatAnchor, session.id, topEvents, clearChatAnchor]);
 
   let lastSpeaker: 'user' | 'assistant' | null = null;
 
@@ -619,7 +333,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
         {session.active_subagents > 0 && ev.id === lastAssistantHeaderEventId && (
           <span className="tag blue" style={{ fontSize: 11, padding: '1px 7px' }}>
             <Icon name="Workflow" size={12} />
-            {session.active_subagents} 个子代理活跃
+            {session.active_subagents} 个子任务
           </span>
         )}
       </div>
@@ -631,9 +345,10 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
       lastSpeaker = 'user';
       const p = ev.payload as Partial<UserEventPayload>;
       const text = p.text || '';
+      const redo = () => handleRollbackToEvent(ev.id, '撤回重发？', '撤回这条消息和它后面的全部回复，原文放回输入框。');
       return (
+        <div key={ev.id} className="msg msg-user">
         <div
-          key={ev.id}
           className={`user ${p.relay ? 'from-relay' : ''}`}
           onContextMenu={(e) => {
             const items: ContextMenuEntry[] = [
@@ -641,10 +356,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
                 id: 'copy-user',
                 label: '复制消息',
                 icon: 'Copy',
-                onSelect: async () => {
-                  const ok = await copyToClipboard(text);
-                  showToast(ok ? '已复制消息' : '复制失败');
-                },
+                onSelect: () => copyMessage(text),
               },
               {
                 id: 'reedit-user',
@@ -658,21 +370,17 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               { type: 'separator', id: 'sep-u' },
               {
                 id: 'fork-user',
-                label: '从此处分叉新会话 (Fork)',
+                label: '从这里分叉',
                 icon: 'CopyPlus',
                 onSelect: () => handleForkFromEvent(ev.id),
               },
               {
                 id: 'rollback-user',
-                label: '回滚到此轮之前（撤回本轮及后续）',
+                label: '撤回重发',
                 icon: 'Undo2',
                 danger: true,
-                onSelect: () =>
-                  handleRollbackToEvent(
-                    ev.id,
-                    '回滚到此轮之前',
-                    '将撤回本条用户消息及其后续全部回复，并将原指令填回输入框。',
-                  ),
+                disabled: running,
+                onSelect: redo,
               },
             ];
             openMenu(e, items);
@@ -682,6 +390,11 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             ? <details><summary>Relay 自动发送：{text.split('\n')[0]}</summary>{text}</details>
             : <MessageText text={text} />}
           {p.flow && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
+        </div>
+        <MessageActions at={ev.created_at} busy={running}
+          onCopy={() => void copyMessage(text)}
+          onFork={() => void handleForkFromEvent(ev.id)}
+          onRedo={p.relay ? undefined : redo} />
         </div>
       );
     }
@@ -715,7 +428,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
       const p = ev.payload as Partial<AssistantEventPayload>;
       const mdText = p.text || '';
       return (
-        <div key={ev.id}>
+        <div key={ev.id} className="msg">
           {header}
           <div
             className="answer"
@@ -733,20 +446,20 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
                 { type: 'separator', id: 'sep-a' },
                 {
                   id: 'fork-assistant',
-                  label: '从此处分叉新会话 (Fork)',
+                  label: '从这里分叉',
                   icon: 'CopyPlus',
                   onSelect: () => handleForkFromEvent(ev.id),
                 },
                 {
                   id: 'rollback-assistant',
-                  label: '回滚此回复之后的内容',
+                  label: '撤回这条之后的内容',
                   icon: 'Undo2',
                   danger: true,
                   onSelect: () =>
                     handleRollbackToEvent(
                       ev.id,
-                      '回滚此回复之后的内容',
-                      '将保留此条回复，移除此后产生的全部消息与工具调用。',
+                      '撤回这条之后的内容？',
+                      '这条回复会留下，之后的消息都撤回。',
                     ),
                 },
               ];
@@ -755,6 +468,8 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
           >
             <MarkdownBlock text={mdText} onCopy={showToast} />
           </div>
+          {turnEnds.has(ev.id) && <MessageActions at={ev.created_at}
+            onCopy={() => void copyMessage(mdText)} onFork={() => void handleForkFromEvent(ev.id)} />}
         </div>
       );
     }
@@ -770,25 +485,6 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
         >,
       };
       const result = tu.toolUseId ? resultByToolId.get(tu.toolUseId) : undefined;
-      const childEvents = tu.toolUseId ? childrenByParentId.get(tu.toolUseId) : undefined;
-      const isSubagentCall =
-        tu.name === 'Agent' || tu.name === 'Task' || (childEvents && childEvents.length > 0);
-
-      if (isSubagentCall) {
-        return (
-          <div key={ev.id}>
-            {header}
-            <SubagentFold
-              parentToolUse={tu}
-              parentResult={result}
-              childEvents={childEvents ?? []}
-              activeSubagents={session.active_subagents}
-              onCopy={showToast}
-            />
-          </div>
-        );
-      }
-
       const isFileEdit =
         tu.name === 'Edit' || tu.name === 'Write' || tu.name === 'MultiEdit';
       const targetSummary = describeTool(tu.name, tu.input ?? {});
@@ -954,20 +650,6 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
 
   return (
     <>
-      {session.task_id && <div className="steps row" aria-label="任务阶段">
-        {steps.map((label, idx) => (
-          <div key={label} className="row" style={{ flex: idx === 0 ? 'none' : 1, gap: 10 }}>
-            {idx > 0 && <span className={`line ${idx <= stepIndex ? 'done' : ''}`} />}
-            <span
-              className={`step ${idx < stepIndex ? 'past' : idx === stepIndex ? 'now' : ''}`}
-            >
-              <i>{idx < stepIndex ? <Icon name="Check" size={12} /> : idx + 1}</i>
-              {label}
-            </span>
-          </div>
-        ))}
-      </div>}
-
       <div className="feed" ref={feedRef} onScroll={e => {
         const el = e.currentTarget;
         setAway(el.scrollHeight - el.scrollTop - el.clientHeight > 90);
@@ -1009,11 +691,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               </div>
               <h3>对话已就绪</h3>
               <p className="small">
-                在下方输入你的开发需求，Relay 将通过{' '}
-                {session.runner_mode === 'native'
-                  ? `原生 ${agentLabel} CLI（订阅安全 · 引擎 A）`
-                  : 'Claude Agent SDK（API Key · 引擎 B）'}{' '}
-                实时同步对话、子代理与文件变更。
+                在下面说要改什么。
               </p>
             </div>
           )}
@@ -1027,10 +705,20 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             </details>
           )}
           {blocks.map((block, blockIndex) => {
-            if (block.length === 1) return renderEvent(block[0]);
+            if (isSubagent(block[0])) return (
+              <div key={block[0].id} data-ev={block[0].id}>
+                {headerFor(block[0])}
+                <SubagentList calls={block.map((ev): SubagentCall => {
+                  const use = ev.payload as Partial<ToolUseEventPayload>;
+                  const id = use.toolUseId ?? String(ev.id);
+                  return { id, use, result: resultByToolId.get(id), children: childrenByParentId.get(id) ?? [], run: runByTool.get(id) };
+                })} />
+              </div>
+            );
+            if (block.length === 1) return <div key={block[0].id} data-ev={block[0].id}>{renderEvent(block[0])}</div>;
             const header = headerFor(block.find(ev => ev.kind !== 'system') ?? block[0]);
             return (
-              <div key={`steps-${block[0].id}`}>
+              <div key={`steps-${block[0].id}`} data-ev={block[0].id}>
                 {header}
                 <StepGroup steps={block} results={resultByToolId}
                   live={session.status === 'running' && blockIndex === blocks.length - 1}>
@@ -1040,14 +728,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             );
           })}
 
-          {orphanSubagentIds.map((pid) => (
-            <SubagentFold
-              key={pid}
-              childEvents={childrenByParentId.get(pid) ?? []}
-              activeSubagents={session.active_subagents}
-              onCopy={showToast}
-            />
-          ))}
+          {orphanSubagentIds.length > 0 && <SubagentList calls={orphanSubagentIds.map(id => ({ id, children: childrenByParentId.get(id) ?? [], run: runByTool.get(id) }))} />}
 
           {session.status === 'running' && (
             <div className="row livebar">
@@ -1059,18 +740,14 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               </span>
               <span className="blue cut">
                 {session.active_subagents > 0
-                  ? `${agentLabel} 运行中 · ${session.active_subagents} 个子代理协同工作`
-                  : `${agentLabel} 正在思考与执行…`}
+                  ? `进行中，${session.active_subagents} 个子任务一起做`
+                  : '进行中…'}
               </span>
             </div>
           )}
 
           {pendingNeedsYou.map((item) => (
-            <InlineNeedsYouCard
-              key={item.id}
-              item={item}
-              isNative={session.runner_mode === 'native'}
-            />
+            <div key={item.id} className={`card ${departs(item) ? '' : item.kind === 'blocked' ? 'err' : item.kind === 'permission' ? 'warn' : ''}`}><NeedCard need={item} inChat /></div>
           ))}
         </div>
       </div>

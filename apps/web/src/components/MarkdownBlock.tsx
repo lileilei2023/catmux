@@ -2,7 +2,7 @@ import { memo, useMemo, type ReactNode } from 'react';
 import { parseFlowBody } from '@relay/shared';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 import { parseInline, parseMarkdown, type Block, type Inline } from '../utils/markdown';
-import { FlowBlockCard } from './FlowPanel';
+import { FlowBlockCard } from './FlowBlockCard';
 
 interface MarkdownBlockProps {
   text: string;

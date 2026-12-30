@@ -26,6 +26,7 @@ export class SseHub {
   private nextClientId = 1;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private totalDroppedFrames = 0;
+  private readonly listeners = new Set<(envelope: SseEnvelope) => void>();
 
   constructor(options?: SseHubOptions) {
     this.heartbeatMs = options?.heartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS;
@@ -98,7 +99,13 @@ export class SseHub {
     return cleanup;
   }
 
+  /** Lets the server's own parts follow what happens, whether or not a browser is open. */
+  public listen(listener: (envelope: SseEnvelope) => void): void {
+    this.listeners.add(listener);
+  }
+
   public broadcast(envelope: SseEnvelope): void {
+    for (const listener of this.listeners) listener(envelope);
     if (this.clients.size === 0) return;
     const frame = this.formatFrame(envelope);
     for (const client of Array.from(this.clients)) {
@@ -107,6 +114,7 @@ export class SseHub {
   }
 
   public closeAll(): void {
+    this.listeners.clear();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;

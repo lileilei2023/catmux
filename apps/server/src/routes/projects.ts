@@ -1,11 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import {
-  RELAY_SERVER_HOST,
   type CreateProjectRequest,
   type ProjectsListResponse,
   type UpdateProjectRequest,
 } from '@relay/shared';
-import { installProjectClaudeHooks } from '../runners/native/index.js';
+import { removeProjectClaudeHooks } from '../runners/native/index.js';
+import { removeRemoteClaudeHooks } from '../runners/remote/index.js';
 import type { RouteContext } from './context.js';
 
 export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -55,7 +55,13 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
   app.patch<{ Params: { id: string }; Body: UpdateProjectRequest }>(
     '/api/projects/:id',
     async (req, reply) => {
-      const updated = ctx.db.updateProject(req.params.id, req.body ?? {});
+      const body = req.body ?? {};
+      if (body.pipeline_id) {
+        const chosen = ctx.db.flow.getPipeline(body.pipeline_id);
+        if (!chosen || (chosen.project_id && chosen.project_id !== req.params.id)) return reply.code(400).send({ error: '这条流水线不存在或属于别的项目' });
+      }
+      // Choosing one of the old templates replaces an earlier choice of pipeline.
+      const updated = ctx.db.updateProject(req.params.id, body.workflow_template && body.pipeline_id === undefined ? { ...body, pipeline_id: null } : body);
       if (!updated) {
         return reply.code(404).send({ error: 'Project not found' });
       }
@@ -72,15 +78,7 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
     const sessions = ctx.db.listSessions({ projectId: project.id });
     for (const session of sessions) {
       ctx.cancelPendingNeedsYouForSession(session.id, 'Project deleted');
-      const runner = ctx.getRunnerForSession(session);
-      if (runner && ctx.isSessionActive(session.id)) {
-        try {
-          await runner.dispose(session.id);
-        } catch {
-          // ensure cascade cleanup continues even if runner dispose fails
-        }
-      }
-      ctx.markSessionInactive(session.id);
+      await ctx.endCliSoon(session);
       ctx.clearTerminalBuffer(session.id);
     }
 
@@ -96,39 +94,23 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
     return reply.code(200).send({ ok: true, id: project.id, deletedSessionIds });
   });
 
-  app.post<{ Params: { id: string } }>(
-    '/api/projects/:id/install-hooks',
-    async (req, reply) => {
-      const project = ctx.db.getProject(req.params.id);
-      if (!project) {
-        return reply.code(404).send({ error: 'Project not found' });
-      }
-      if (project.remote_host_id) {
-        return reply.code(400).send({
-          error:
-            '该项目绑定了远端 SSH 主机，请调用 POST /api/remote-hosts/:id/install-hooks 安装远端 Claude Hooks。',
-          remoteHostId: project.remote_host_id,
-        });
-      }
+  // Hooks now come with every start (`claude --settings`); nothing is written into the project.
+  app.post<{ Params: { id: string } }>('/api/projects/:id/install-hooks', async (req, reply) => {
+    const project = ctx.db.getProject(req.params.id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    return { ok: true, projectId: project.id, updated: false, message: '不用安装：提醒会随每次启动自动带上，不再写入项目文件。' };
+  });
 
-      const hookUrl = `http://${RELAY_SERVER_HOST}:${ctx.port}/api/hooks/claude`;
-      try {
-        const res = installProjectClaudeHooks(project.cwd, {
-          hookUrl,
-          hookToken: ctx.hookToken,
-        });
-        return reply.code(200).send({
-          ok: true,
-          projectId: project.id,
-          filePath: res.filePath,
-          path: res.filePath,
-          updated: res.updated,
-        });
-      } catch (err) {
-        return reply.code(500).send({
-          error: err instanceof Error ? err.message : 'Failed to install project Claude hooks',
-        });
-      }
-    },
-  );
+  /** Removes the hooks that earlier versions wrote into the project's settings. */
+  app.delete<{ Params: { id: string } }>('/api/projects/:id/hooks', async (req, reply) => {
+    const project = ctx.db.getProject(req.params.id);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const host = project.remote_host_id ? ctx.db.getRemoteHost(project.remote_host_id) : null;
+    try {
+      const res = host ? await removeRemoteClaudeHooks(host, project.cwd, ctx.remoteSshOpts) : removeProjectClaudeHooks(project.cwd);
+      return { ok: true, projectId: project.id, path: res.filePath, removed: res.removed };
+    } catch (err) {
+      return reply.code(502).send({ error: err instanceof Error ? err.message : '清理失败' });
+    }
+  });
 }

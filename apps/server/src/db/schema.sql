@@ -106,6 +106,15 @@ CREATE TABLE IF NOT EXISTS needs_you (
 );
 CREATE INDEX IF NOT EXISTS idx_needs_you_status ON needs_you(status, created_at);
 
+-- Messages not yet handed to the CLI on the executor.
+CREATE TABLE IF NOT EXISTS outbox (
+  seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  id                  TEXT NOT NULL UNIQUE,
+  session_id          TEXT NOT NULL,
+  text                TEXT NOT NULL,
+  created_at          INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS artifacts (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id          TEXT NOT NULL,
@@ -161,3 +170,94 @@ CREATE TABLE IF NOT EXISTS schedules (
   next_run_at         INTEGER,
   created_at          INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pipelines (
+  id                  TEXT PRIMARY KEY,
+  project_id          TEXT,
+  name                TEXT NOT NULL,
+  description         TEXT NOT NULL DEFAULT '',
+  lane_json           TEXT NOT NULL,
+  train_json          TEXT NOT NULL,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS items (
+  id                  TEXT PRIMARY KEY,
+  number              INTEGER NOT NULL,
+  project_id          TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  accept_json         TEXT NOT NULL DEFAULT '[]',
+  session_id          TEXT,
+  task_id             TEXT,
+  train_id            TEXT,
+  status              TEXT NOT NULL,
+  note                TEXT,
+  verify              TEXT,
+  commit_sha          TEXT,
+  seen_at             INTEGER NOT NULL DEFAULT 0,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  closed_at           INTEGER,
+  UNIQUE(project_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_items_task ON items(task_id);
+
+CREATE TABLE IF NOT EXISTS pull_requests (
+  id                  TEXT PRIMARY KEY,
+  number              INTEGER NOT NULL,
+  project_id          TEXT NOT NULL,
+  kind                TEXT NOT NULL,
+  task_id             TEXT,
+  train_id            TEXT,
+  title               TEXT NOT NULL,
+  body                TEXT NOT NULL DEFAULT '',
+  head_branch         TEXT NOT NULL,
+  base_branch         TEXT NOT NULL,
+  state               TEXT NOT NULL DEFAULT 'open',
+  head_sha            TEXT,
+  merge_sha           TEXT,
+  pushed_sha          TEXT,
+  remote_url          TEXT,
+  remote_number       INTEGER,
+  sync_error          TEXT,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  merged_at           INTEGER,
+  UNIQUE(project_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id                  TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL,
+  session_id          TEXT,
+  task_id             TEXT,
+  train_id            TEXT,
+  kind                TEXT NOT NULL,
+  block               TEXT,
+  agent               TEXT,
+  model               TEXT,
+  title               TEXT NOT NULL,
+  status              TEXT NOT NULL,
+  summary             TEXT,
+  log_ref             TEXT,
+  tool_use_id         TEXT,
+  external_id         TEXT,
+  input_tokens        INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  requests            INTEGER NOT NULL DEFAULT 0,
+  cost_usd            REAL,
+  started_at          INTEGER NOT NULL,
+  ended_at            INTEGER
+);
+-- Newest known limits of the account behind a CLI. host_id is '' for this machine.
+CREATE TABLE IF NOT EXISTS agent_limits (
+  host_id             TEXT NOT NULL,
+  agent               TEXT NOT NULL,
+  data_json           TEXT NOT NULL,
+  PRIMARY KEY (host_id, agent)
+);
+CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at);

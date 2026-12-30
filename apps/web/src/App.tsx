@@ -1,38 +1,24 @@
-import { DEFAULT_DAILY_BUDGET_USD } from '@relay/shared';
 import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { Modals } from './components/Modals';
-import { WorkbenchPage } from './pages/WorkbenchPage';
-import { InboxPage } from './pages/InboxPage';
-import { InsightsPage } from './pages/InsightsPage';
-import { RunnersPage } from './pages/RunnersPage';
-import { PoolPage } from './pages/PoolPage';
+import { ItemDetail } from './components/ItemDetail';
+import { RunPage } from './components/RunView';
 import { AutomationPage } from './pages/AutomationPage';
-import { RelayProvider, useRelay } from './store/RelayContext';
+import { HomePage } from './pages/HomePage';
+import { SettingsPage } from './pages/SettingsPage';
+import { WorkbenchPage } from './pages/WorkbenchPage';
+import { RelayProvider, useRelay, type PageKey } from './store/RelayContext';
+
+const PAGES: Record<PageKey, { name: string; Page: () => JSX.Element | null }> = {
+  work: { name: '工作台', Page: WorkbenchPage },
+  home: { name: '主页', Page: HomePage },
+  schedule: { name: '自动化', Page: AutomationPage },
+  settings: { name: '设置', Page: SettingsPage },
+};
 
 function RelayShell() {
-  const {
-    activePage,
-    activeProject,
-    projects,
-    health,
-    insights,
-    useMock,
-    sidebarFolded,
-    mobileMenuOpen,
-    setMobileMenuOpen,
-    setBudgetModalOpen,
-    updateProjectInStore,
-    selectSession,
-    showToast,
-    toast,
-  } = useRelay();
-
-  const dailyBudgetUsd =
-    insights?.dailyBudgetUsd ??
-    activeProject?.config.dailyBudgetUsd ??
-    DEFAULT_DAILY_BUDGET_USD;
-  const dailySpentUsd = insights?.estimatedCostUsd ?? 0;
+  const { activePage, openItemId, openRunId, closeRun, sidebarFolded, mobileMenuOpen, setMobileMenuOpen, toast } = useRelay();
+  const { name, Page } = PAGES[activePage];
 
   return (
     <>
@@ -47,31 +33,9 @@ function RelayShell() {
           }}
         >
           <Topbar />
-          {activePage === 'work' && <WorkbenchPage />}
-          {activePage === 'inbox' && <InboxPage />}
-          {activePage === 'insight' && <InsightsPage />}
-          {activePage === 'runners' && <RunnersPage />}
-          {activePage === 'pool' && (
-            <PoolPage
-              project={activeProject}
-              projects={projects}
-              useMock={useMock}
-              onProjectUpdated={updateProjectInStore}
-              onOpenSession={(sid) => selectSession(sid, true)}
-              onNotify={showToast}
-            />
-          )}
-          {activePage === 'schedule' && (
-            <AutomationPage
-              project={activeProject}
-              runners={health?.runners ?? []}
-              dailyBudgetUsd={dailyBudgetUsd}
-              dailySpentUsd={dailySpentUsd}
-              useMock={useMock}
-              onOpenBudgetModal={() => setBudgetModalOpen(true)}
-              onNotify={showToast}
-            />
-          )}
+          {openRunId ? <RunPage runId={openRunId} onBack={closeRun} back={openItemId ? '返回事项' : name} />
+            : openItemId ? <ItemDetail itemId={openItemId} back={name} />
+              : <Page />}
         </main>
       </div>
 

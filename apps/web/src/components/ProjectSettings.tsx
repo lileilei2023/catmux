@@ -1,0 +1,123 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import { pipelineIdForTemplate, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
+import { getSuggestedCommands, listPipelines } from '../api/flowApi';
+import { errorText } from '../api/request';
+import { useRelay } from '../store/RelayContext';
+import { Icon } from './Icon';
+
+const COMMANDS: Array<{ key: keyof CommandSuggestions; label: string; hint: string }> = [
+  { key: 'setupCmd', label: '安装', hint: '每个新工作树里先跑，例如 npm ci' },
+  { key: 'lintCmd', label: '检查：代码规范', hint: '不填就不检查' },
+  { key: 'typecheckCmd', label: '检查：类型', hint: '不填就不检查' },
+  { key: 'testCmd', label: '检查：测试', hint: '不填就不检查' },
+  { key: 'releaseCmd', label: '发布', hint: '合并后运行；不填就只合并' },
+];
+
+function commandsOf(project: Project): Record<keyof CommandSuggestions, string> {
+  const c = project.config;
+  return { setupCmd: c.setupCmd ?? '', lintCmd: c.lintCmd ?? '', typecheckCmd: c.typecheckCmd ?? '', testCmd: c.testCmd ?? '', releaseCmd: c.releaseCmd ?? '' };
+}
+
+function Form({ project }: { project: Project }) {
+  const { remoteHosts, updateProject, openSettings, pipelinesVersion } = useRelay();
+  const reviewed = Boolean(project.config.commandsReviewed);
+  const [name, setName] = useState(project.name);
+  const [hostId, setHostId] = useState(project.remote_host_id ?? '');
+  const [base, setBase] = useState(project.default_base_branch);
+  const [target, setTarget] = useState(project.pr_target_branch);
+  const [pipelineId, setPipelineId] = useState(project.pipeline_id ?? pipelineIdForTemplate(project.workflow_template));
+  const [commands, setCommands] = useState(() => commandsOf(project));
+  const [lanes, setLanes] = useState(String(project.config.maxLanes ?? 3));
+  const [prefixes, setPrefixes] = useState((project.config.allowedBashPrefixes ?? []).join(', '));
+  const [pipelines, setPipelines] = useState<Pipeline[]>([]);
+  const [looked, setLooked] = useState<'looking' | 'found' | 'none' | { error: string }>('looking');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => { listPipelines(project.id).then(setPipelines, () => {}); }, [project.id, pipelinesVersion]);
+  // The first time, commands found in the project are filled in and wait for a look.
+  useEffect(() => {
+    if (reviewed) return;
+    let stale = false;
+    getSuggestedCommands(project.id).then(found => {
+      if (stale) return;
+      setCommands(prev => Object.fromEntries(COMMANDS.map(({ key }) => [key, prev[key] || found[key] || ''])) as typeof prev);
+      setLooked(COMMANDS.some(({ key }) => found[key]) ? 'found' : 'none');
+    }, err => { if (!stale) setLooked({ error: errorText(err) }); });
+    return () => { stale = true; };
+  }, [project.id, reviewed]);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!name.trim() || saving) return;
+    setSaving(true);
+    await updateProject(project.id, {
+      name: name.trim(), remote_host_id: hostId || null, pipeline_id: pipelineId,
+      default_base_branch: base.trim() || 'main', pr_target_branch: target.trim() || base.trim() || 'main',
+      config: {
+        ...project.config,
+        ...Object.fromEntries(COMMANDS.map(({ key }) => [key, commands[key].trim()])),
+        maxLanes: Math.min(8, Math.max(1, Math.round(Number(lanes)) || 3)),
+        allowedBashPrefixes: prefixes.split(/[\n,，]/).map(x => x.trim()).filter(Boolean),
+        commandsReviewed: true,
+      },
+    });
+    setSaving(false);
+  }
+  const unchecked = !commands.lintCmd.trim() && !commands.typecheckCmd.trim() && !commands.testCmd.trim();
+
+  return <form className="settings-form" onSubmit={e => void save(e)}>
+    {!reviewed && <div className="notice">
+      {looked === 'looking' ? <span className="row"><Icon name="LoaderCircle" size={14} className="spin" />正在从项目文件里找命令…</span>
+        : looked === 'found' ? <><b>请看一眼下面的命令</b><span>是从项目文件里找到的，改好后保存就算确认，以后不再问。</span></>
+        : looked === 'none' ? <><b>没找到现成的命令</b><span>填上检查和发布命令再保存；没有就留空保存。</span></>
+        : <><b>没能自动找到命令</b><span>{looked.error}。可以自己填。</span></>}
+    </div>}
+    <section>
+      <h3>命令</h3>
+      {COMMANDS.map(({ key, label, hint }) => <label key={key} className="field">{label}
+        <input type="text" className="mono" spellCheck={false} value={commands[key]} placeholder={hint}
+          onChange={e => setCommands(prev => ({ ...prev, [key]: e.target.value }))} /></label>)}
+      {unchecked && looked !== 'looking' && <p className="small orange">没有检查命令，改动会标成「未检查」。</p>}
+    </section>
+    <section>
+      <h3>怎么走</h3>
+      <label className="field">流水线
+        <select value={pipelineId} onChange={e => setPipelineId(e.target.value)}>
+          {!pipelines.some(p => p.id === pipelineId) && <option value={pipelineId}>{pipelines.length ? '（已删除，请重选）' : '读取中…'}</option>}
+          {pipelines.map(p => <option key={p.id} value={p.id}>{p.name}{p.description ? `：${p.description}` : ''}</option>)}
+        </select></label>
+      <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
+      <label className="field">最多同时几条 lane
+        <input type="number" min={1} max={8} value={lanes} onChange={e => setLanes(e.target.value)} /></label>
+    </section>
+    <section>
+      <h3>项目</h3>
+      <label className="field">名称<input type="text" value={name} onChange={e => setName(e.target.value)} /></label>
+      <label className="field">仓库路径<input type="text" className="mono" value={project.cwd} readOnly /></label>
+      <label className="field">在哪台机器上
+        <select value={hostId} onChange={e => setHostId(e.target.value)}>
+          <option value="">本机</option>
+          {remoteHosts.map(h => <option key={h.id} value={h.id}>{h.name}（{h.username}@{h.host}）</option>)}
+        </select></label>
+      <div className="grid">
+        <label className="field">主干分支<input type="text" className="mono" value={base} onChange={e => setBase(e.target.value)} /></label>
+        <label className="field">PR 合进哪个分支<input type="text" className="mono" value={target} onChange={e => setTarget(e.target.value)} /></label>
+      </div>
+      <label className="field">不用问就能跑的命令开头
+        <input type="text" className="mono" spellCheck={false} value={prefixes} placeholder="例如 npm test, git status" onChange={e => setPrefixes(e.target.value)} /></label>
+    </section>
+    <div className="settings-save"><button type="submit" className="btn primary" disabled={saving || !name.trim()}>
+      {saving ? '保存中…' : reviewed ? '保存' : '确认并保存'}</button></div>
+  </form>;
+}
+
+export function ProjectSettings() {
+  const { activeProject, projects, selectProject, setProjectModalOpen } = useRelay();
+  if (!activeProject) return <div className="empty-state"><h3>先添加一个项目</h3>
+    <button type="button" className="btn primary" onClick={() => setProjectModalOpen(true)}>添加项目</button></div>;
+  return <>
+    {projects.length > 1 && <label className="field settings-which">项目
+      <select value={activeProject.id} onChange={e => selectProject(e.target.value)}>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+    <Form key={activeProject.id} project={activeProject} />
+  </>;
+}

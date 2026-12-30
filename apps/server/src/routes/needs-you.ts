@@ -1,11 +1,24 @@
 import type { FastifyInstance } from 'fastify';
 import type {
+  NeedsYouItem,
   NeedsYouKind,
   NeedsYouListResponse,
   NeedsYouStatus,
   ResolveNeedsYouRequest,
+  Session,
 } from '@relay/shared';
+import { isAsked, MenuError } from '../runners/menu-watcher.js';
+import { depart } from '../scheduler/finish.js';
 import type { RouteContext } from './context.js';
+
+async function answerInTerminal(ctx: RouteContext, item: NeedsYouItem, session: Session, choice: { index: number } | { allow: boolean }): Promise<void> {
+  // After a restart an idle chat is not attached until someone needs it.
+  if (!ctx.isSessionActive(session.id)) await ctx.reattach(session);
+  if (!ctx.isSessionActive(session.id)) throw new MenuError('这个对话已经不在运行，不用再答复了。可以忽略这一条。');
+  if (await ctx.menus.answer(item, choice)) return;
+  // A menu Relay cannot read, or none at all: only a plain yes or no is possible, and only while Claude asks.
+  if ('allow' in choice) await ctx.getRunnerForSession(session)!.answerPermission!(session.id, choice.allow);
+}
 
 export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext): void {
   app.get<{
@@ -24,17 +37,35 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
     return { items, pendingCount };
   });
 
-  app.post<{ Params: { id: string }; Body: ResolveNeedsYouRequest }>(
+  app.post<{ Params: { id: string }; Body: Partial<ResolveNeedsYouRequest> }>(
     '/api/needs-you/:id/resolve',
     async (req, reply) => {
-      const body = req.body;
-      if (!body || !body.resolution || typeof body.resolution.decision !== 'string') {
+      const body = { ...req.body } as ResolveNeedsYouRequest;
+      if (typeof body.answer === 'string') body.resolution = { decision: 'answer', answer: body.answer };
+      if (!body.resolution || typeof body.resolution.decision !== 'string') {
         return reply.code(400).send({ error: 'resolution.decision is required' });
       }
 
       const existing = ctx.db.getNeedsYou(req.params.id);
       if (!existing) {
         return reply.code(404).send({ error: 'NeedsYou item not found' });
+      }
+
+      // Settled in the terminal in the meantime: typing now would go into the next message.
+      if (existing.status !== 'pending' && isAsked(existing)) return reply.code(200).send(existing);
+
+      let wroteNativeTerminal = false;
+      const asking = isAsked(existing) ? ctx.db.getSession(existing.session_id) : null;
+      const answered = asking?.runner_mode === 'native' && Boolean(ctx.getRunnerForSession(asking)?.answerPermission);
+      if (answered) {
+        // Answer first: a request that could not be answered stays open.
+        const { decision, answer } = body.resolution;
+        try {
+          if (decision === 'dismiss') ctx.menus.ignore(existing);
+          else await answerInTerminal(ctx, existing, asking!, decision === 'answer' ? { index: Number(answer) } : { allow: decision !== 'deny' });
+        } catch (err) {
+          return reply.code(err instanceof MenuError ? 409 : 503).send({ error: err instanceof Error ? err.message : '没能把答复送到终端' });
+        }
       }
 
       const targetStatus = body.status ?? 'resolved';
@@ -52,21 +83,22 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
       if (
         existing.kind === 'blocked' &&
         body.resolution.decision === 'retry' &&
-        existing.task_id
+        (existing.task_id || typeof existing.payload.trainId === 'string')
       ) {
         try {
-          const started = await ctx.orchestrator.startTask(existing.task_id);
-          retriedTask = started.task;
+          if (!existing.task_id) await depart(ctx.engine, String(existing.payload.trainId));
+          else retriedTask = ctx.db.getTask(existing.task_id)?.block_index != null
+            ? await ctx.engine.retryLane(existing.task_id)
+            : (await ctx.orchestrator.startTask(existing.task_id)).task;
         } catch (err) {
           retryError = err instanceof Error ? err.message : String(err);
         }
       }
 
-      let wroteNativeTerminal = false;
       const session = ctx.db.getSession(updated.session_id);
-      if (session && session.runner_mode === 'native' && ctx.isSessionActive(session.id)) {
+      if (!answered && session && session.runner_mode === 'native' && ctx.isSessionActive(session.id)) {
         const runner = ctx.getRunnerForSession(session);
-        if (runner?.writeTerminal) {
+        if (runner?.writeTerminal && !runner.answerPermission) {
           try {
             if (existing.kind === 'permission') {
               if (
@@ -96,7 +128,8 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
         }
       }
 
-      if (
+      if (answered) ctx.releaseAnswer(existing.session_id);
+      else if (
         session &&
         session.status === 'needs_you' &&
         ctx.db.countPendingNeedsYou(session.id) === 0

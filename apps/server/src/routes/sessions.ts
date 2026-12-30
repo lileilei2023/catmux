@@ -17,6 +17,7 @@ import {
   type EffortLevel,
   type EventsQueryResponse,
   type FlowMode,
+  type GitState,
   type ForkSessionRequest,
   type PermissionMode,
   type ReadFileResponse,
@@ -30,6 +31,7 @@ import {
   type SendMessageRequest,
   type Session,
   type SessionDiffResponse,
+  type SessionEvent,
   type SessionsListResponse,
   type SessionStatus,
   type TerminalInputRequest,
@@ -51,6 +53,8 @@ import {
   shellQuote,
   shellQuoteRemotePath,
 } from '../runners/remote/index.js';
+import { shellExec } from '../runners/tmux.js';
+import { cutPoint, userPrompts, type CutResult } from '../runners/transcript-cut.js';
 import type { RouteContext } from './context.js';
 
 export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
@@ -299,6 +303,8 @@ function normalizeRemoteWorkspacePath(
   return normalized;
 }
 
+const branchLabel = (state: GitState) => state.branch ?? (state.detached ? 'HEAD' : undefined);
+
 async function computeSessionDiff(
   source: Session,
   ctx: RouteContext,
@@ -316,15 +322,7 @@ async function computeSessionDiff(
     }
 
     const quotedCwd = shellQuoteRemotePath(session.cwd);
-    const branchRes = await execRemoteCommand(
-      remoteHost,
-      `cd ${quotedCwd} && git rev-parse --abbrev-ref HEAD`,
-      ctx.remoteSshOpts,
-    );
-    const branch =
-      branchRes.exitCode === 0 && branchRes.stdout.trim().length > 0
-        ? branchRes.stdout.trim()
-        : undefined;
+    const branch = branchLabel(await ctx.git.read(source));
 
     let diffRes = await execRemoteCommand(
       remoteHost,
@@ -386,12 +384,7 @@ async function computeSessionDiff(
     };
   }
 
-  const branchRes = await execGit(
-    session.cwd,
-    ['rev-parse', '--abbrev-ref', 'HEAD'],
-    { runner: ctx.gitRunner },
-  );
-  const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : undefined;
+  const branch = branchLabel(await ctx.git.read(source));
 
   const task = session.task_id ? ctx.db.getTask(session.task_id) : null;
   const headCheck = await execGit(
@@ -431,6 +424,30 @@ function parseNumericId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const parsed = Number.parseInt(raw, 10);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+const httpStatus = (err: unknown, fallback: number): number => (err as { statusCode?: number } | null)?.statusCode ?? fallback;
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+function saveCut(ctx: RouteContext, sessionId: string, cut: CutResult): void {
+  ctx.db.updateSession(sessionId, { claude_session_id: cut.claudeSessionId });
+  // Everything in the new file is already in the chat.
+  ctx.db.saveTranscriptOffset(sessionId, cut.offset);
+}
+
+/**
+ * Puts uncommitted changes of a lane's worktree away in a git stash, new files
+ * included. Returns its commit, or null when there was nothing to put away.
+ */
+async function stashChanges(ctx: RouteContext, session: Session, cwd: string): Promise<string | null> {
+  const host = session.remote_host_id ? ctx.db.getRemoteHost(session.remote_host_id) : null;
+  const res = await shellExec(host, ctx.remoteSshOpts)(`cd ${shellQuoteRemotePath(cwd)} || exit 1
+B=$(git rev-parse -q --verify refs/stash)
+git stash push -q -u -m ${shellQuote(`Relay 回滚前的改动：${session.title.slice(0, 60)}`)} || exit 1
+A=$(git rev-parse -q --verify refs/stash)
+[ "$A" = "$B" ] || echo "stash:$A"`, { timeoutMs: 60_000 });
+  if (res.exitCode !== 0) throw new Error(`没能把改动存进 stash，没有还原代码：${res.stderr.trim().slice(0, 300)}`);
+  return /^stash:([0-9a-f]+)/m.exec(res.stdout)?.[1] ?? null;
 }
 
 function flowMode(value: unknown): FlowMode | undefined {
@@ -547,6 +564,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
 
     // Red Line 4: Cold-cache Fork protection
     let forkFromClaudeSessionId: string | undefined;
+    let forked: CutResult | null = null;
+    let forkParent: Session | null = null;
     if (body.parent_session_id) {
       const parent = ctx.db.getSession(body.parent_session_id);
       if (!parent) {
@@ -570,11 +589,14 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         };
         return reply.code(200).send(warning);
       }
-      forkFromClaudeSessionId =
-        parent.claude_session_id && parent.last_active_at !== null
-          ? parent.claude_session_id
-          : undefined;
+      if (parent.claude_session_id && parent.last_active_at !== null) {
+        if (runnerMode === 'native' && agentCli === 'claude' && (parent.agent_cli ?? 'claude') === 'claude') forkParent = parent;
+        else forkFromClaudeSessionId = parent.claude_session_id;
+      }
     }
+
+    const missing = await ctx.missingCli({ runner_mode: runnerMode, remote_host_id: remoteHost?.id ?? null }, agentCli);
+    if (missing) return reply.code(409).send({ error: missing, code: 'CLI_MISSING' });
 
     // Red Line 2: 0-Token deterministic title derivation
     const title =
@@ -588,7 +610,19 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
           ? remoteHost.default_cwd || project.cwd
           : project.cwd || remoteHost?.default_cwd || project.cwd;
 
-    const session = ctx.db.createSession({
+    if (forkParent) {
+      if ((forkParent.remote_host_id ?? null) !== (remoteHost?.id ?? null)) {
+        return reply.code(409).send({ error: '新对话和原对话不在同一台执行机上，不能接着原来的内容' });
+      }
+      try {
+        const cut = await ctx.cutConversation(forkParent, [], null, cwd);
+        if (cut !== 'unchanged') forked = cut;
+      } catch (err) {
+        return reply.code(httpStatus(err, 502)).send({ error: errorText(err) });
+      }
+    }
+
+    let session = ctx.db.createSession({
       project_id: project.id,
       task_id: body.task_id ?? null,
       remote_host_id: remoteHost?.id ?? null,
@@ -607,6 +641,11 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       status: 'idle',
       cache_ttl_sec: runnerMode === 'native' ? CACHE_TTL_1H_SEC : CACHE_TTL_5M_SEC,
     });
+
+    if (forked) {
+      saveCut(ctx, session.id, forked);
+      session = ctx.db.getSession(session.id)!;
+    }
 
     const flow = flowMode(body.flow);
     const blocked = flow === 'train' ? ctx.flow.blocker(session) : null;
@@ -638,7 +677,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
           fastMode,
           permissionMode:
             body.permission_mode !== undefined ? normalizedPermissionMode : undefined,
-          claudeSessionId: body.claude_session_id,
+          claudeSessionId: session.claude_session_id ?? undefined,
           forkFromClaudeSessionId,
           prompt: body.prompt === undefined ? undefined : out.text,
           cols: body.cols,
@@ -814,7 +853,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         patch.fast_mode = body.fast_mode;
       }
 
-      const updated = ctx.db.updateSession(existing.id, patch);
+      let updated = ctx.db.updateSession(existing.id, patch);
       if (!updated) {
         return reply.code(404).send({ error: 'Session not found' });
       }
@@ -839,19 +878,18 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
             effort: updated.effort,
             fastMode: updated.fast_mode,
           });
-        } else if (
-          updated.runner_mode === 'native' &&
-          patch.permission_mode !== undefined &&
-          patch.permission_mode !== existing.permission_mode &&
-          updated.status !== 'running'
-        ) {
-          try {
-            await runner.dispose(updated.id);
-          } catch {
-            // ignore dispose errors on idle PTY
-          }
-          ctx.markSessionInactive(updated.id);
         }
+      }
+
+      if (updated.archived && !existing.archived) {
+        ctx.cancelPendingNeedsYouForSession(updated.id, 'Session archived');
+        await ctx.endCliSoon(updated);
+        if (updated.status === 'running' || updated.status === 'needs_you') {
+          updated = ctx.db.updateSession(updated.id, { status: 'idle', active_subagents: 0 }) ?? updated;
+        }
+      } else if (updated.runner_mode === 'native' &&
+          (['agent_cli', 'model', 'effort', 'fast_mode', 'permission_mode'] as const).some((key) => updated![key] !== existing[key])) {
+        await ctx.applySettings(updated);
       }
 
       ctx.sse.broadcast({ type: 'session', data: updated });
@@ -866,15 +904,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     }
 
     ctx.cancelPendingNeedsYouForSession(session.id, 'Session deleted');
-    const runner = ctx.getRunnerForSession(session);
-    if (runner && ctx.isSessionActive(session.id)) {
-      try {
-        await runner.dispose(session.id);
-      } catch {
-        // continue cascade cleanup even if runner dispose errors
-      }
-    }
-    ctx.markSessionInactive(session.id);
+    await ctx.endCliSoon(session);
     ctx.clearTerminalBuffer(session.id);
 
     ctx.db.deleteSessionCascade(session.id);
@@ -987,6 +1017,26 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         agentCli,
         body.permission_mode ?? parent.permission_mode,
       );
+      const missing = await ctx.missingCli(parent, agentCli);
+      if (missing) return reply.code(409).send({ error: missing, code: 'CLI_MISSING' });
+
+      // The copy of Claude's record and the copied events end at the same point.
+      const parentEvents = ctx.db.listEvents(parent.id, { limit: 10000 });
+      const from = body.from_event_id === undefined ? null : parentEvents.find((e) => e.id === body.from_event_id);
+      if (from === undefined) return reply.code(404).send({ error: `Event not found in session: ${body.from_event_id}` });
+      const at = from ? cutPoint(parentEvents, from) : null;
+      const hasContext = Boolean(parent.claude_session_id && parent.last_active_at !== null);
+      const copies = hasContext && agentCli === 'claude' && (parent.agent_cli ?? 'claude') === 'claude';
+      let cut: CutResult | null = null;
+      if (copies) {
+        try {
+          const made = await ctx.cutConversation(parent, parentEvents, at);
+          cut = made === 'unchanged' ? await ctx.cutConversation(parent, parentEvents, null) as CutResult : made;
+        } catch (err) {
+          return reply.code(httpStatus(err, 502)).send({ error: errorText(err) });
+        }
+      }
+      const forkFrom = hasContext && !copies && agentCli === parent.agent_cli ? (parent.claude_session_id ?? undefined) : undefined;
       const title =
         typeof body.title === 'string' && body.title.trim().length > 0
           ? body.title.trim()
@@ -998,7 +1048,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
             : null
           : (parent.group_name ?? null);
 
-      const child = ctx.db.createSession({
+      let child = ctx.db.createSession({
         project_id: parent.project_id,
         task_id: null,
         remote_host_id: parent.remote_host_id ?? null,
@@ -1016,8 +1066,12 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         cache_ttl_sec: parent.runner_mode === 'native' ? CACHE_TTL_1H_SEC : CACHE_TTL_5M_SEC,
       });
 
-      const clonedCount = ctx.db.cloneSessionEvents(parent.id, child.id, body.from_event_id);
-      const canForkParentCli = Boolean(parent.claude_session_id && parent.last_active_at !== null);
+      const clonedCount = ctx.db.cloneSessionEvents(parent.id, child.id, at?.kind === 'user' ? at.id - 1 : from?.id);
+      if (cut) {
+        saveCut(ctx, child.id, cut);
+        child = ctx.db.getSession(child.id)!;
+      }
+      const canForkParentCli = Boolean(cut?.claudeSessionId || forkFrom);
       const forkSysEvent = ctx.db.appendEvent({
         session_id: child.id,
         kind: 'system',
@@ -1050,9 +1104,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
             effort,
             fastMode,
             permissionMode,
-            forkFromClaudeSessionId: canForkParentCli
-              ? (parent.claude_session_id ?? undefined)
-              : undefined,
+            claudeSessionId: child.claude_session_id ?? undefined,
+            forkFromClaudeSessionId: forkFrom,
           },
           callbacks,
         );
@@ -1077,7 +1130,10 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
           : ctx.db.getSession(child.id)) ?? child;
       ctx.sse.broadcast({ type: 'session', data: updated });
 
-      const response: CreateSessionResponse = { session: updated };
+      const response: CreateSessionResponse = {
+        session: updated,
+        ...(from && at === from && from.kind === 'user' ? { restoredPrompt: String(from.payload.text) } : {}),
+      };
       return reply.code(201).send(response);
     },
   );
@@ -1109,142 +1165,95 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         }
       }
 
-      ctx.cancelPendingNeedsYouForSession(session.id, 'Session rolled back');
-      const runner = ctx.getRunnerForSession(session);
-      if (runner && ctx.isSessionActive(session.id)) {
-        try {
-          await runner.abort(session.id);
-        } catch {
-          // continue to dispose even if abort errors
-        }
-        try {
-          await runner.dispose(session.id);
-        } catch {
-          // continue cleanup even if dispose errors
-        }
-      }
-      ctx.markSessionInactive(session.id);
-
       const allEvents = ctx.db.listEvents(session.id, { limit: 10000 });
-      let removedEventsCount = 0;
-      let restoredPrompt: string | null = null;
-
+      let target: SessionEvent | undefined;
       if (body.to_event_id !== undefined) {
-        const target = allEvents.find((ev) => ev.id === body.to_event_id);
+        target = allEvents.find((ev) => ev.id === body.to_event_id);
         if (!target) {
           return reply
             .code(404)
             .send({ error: `Event not found in session: ${body.to_event_id}` });
         }
-        if (target.kind === 'user') {
-          restoredPrompt = typeof target.payload?.text === 'string' ? target.payload.text : '';
-          removedEventsCount = ctx.db.deleteEventsFrom(session.id, target.id);
-        } else {
-          removedEventsCount = ctx.db.deleteEventsAfter(session.id, target.id);
-        }
       } else {
-        const steps = body.steps ?? 1;
-        const userEvents = allEvents.filter((ev) => ev.kind === 'user');
-        if (userEvents.length > 0) {
-          const targetIdx = Math.max(0, userEvents.length - steps);
-          const targetUserEv = userEvents[targetIdx]!;
-          restoredPrompt =
-            typeof targetUserEv.payload?.text === 'string' ? targetUserEv.payload.text : '';
-          removedEventsCount = ctx.db.deleteEventsFrom(session.id, targetUserEv.id);
-        }
+        const prompts = userPrompts(allEvents);
+        target = prompts[Math.max(0, prompts.length - (body.steps ?? 1))];
       }
 
-      if (removedEventsCount === 0 && body.revert_git !== true) {
-        const updated =
-          ctx.db.updateSession(session.id, {
-            status: 'idle',
-            active_subagents: 0,
-            claude_session_id: null,
-          }) ?? session;
-        const events = ctx.db.listEvents(session.id, { limit: 10000 });
-        ctx.sse.broadcast({ type: 'session', data: updated });
-        const response: RollbackSessionResponse = {
-          ok: true,
-          session: updated,
-          removedEventsCount: 0,
-          revertedGit: false,
-          restoredPrompt: null,
-          events,
-        };
-        return reply.code(200).send(response);
-      }
-
-      let revertedGit = false;
+      const project = ctx.db.getProject(session.project_id);
       const workCwd = ctx.withWorkRoot(session).cwd;
-      if (body.revert_git === true) {
-        if (session.remote_host_id) {
-          const remoteHost = ctx.db.getRemoteHost(session.remote_host_id);
-          if (remoteHost) {
-            const quotedCwd = shellQuoteRemotePath(workCwd);
-            const checkoutRes = await execRemoteCommand(
-              remoteHost,
-              `cd ${quotedCwd} && git checkout -- .`,
-              ctx.remoteSshOpts,
-            );
-            if (checkoutRes.exitCode === 0) {
-              revertedGit = true;
-            }
-          }
-        } else if (fs.existsSync(workCwd)) {
-          const insideRes = await execGit(
-            workCwd,
-            ['rev-parse', '--is-inside-work-tree'],
-            { runner: ctx.gitRunner },
-          );
-          if (insideRes.exitCode === 0 && insideRes.stdout.trim() === 'true') {
-            const checkoutRes = await execGit(workCwd, ['checkout', '--', '.'], {
-              runner: ctx.gitRunner,
-            });
-            const cleanRes = await execGit(workCwd, ['clean', '-f'], {
-              runner: ctx.gitRunner,
-            });
-            if (checkoutRes.exitCode === 0 && cleanRes.exitCode === 0) {
-              revertedGit = true;
-            }
-          }
+      if (body.revert_git === true && (workCwd === session.cwd || workCwd === project?.cwd)) {
+        return reply.code(409).send({
+          error: '这个对话直接在主目录里工作，那里可能有你自己的改动，所以不能还原代码。请取消勾选后只回滚对话。',
+          code: 'MAIN_CHECKOUT',
+        });
+      }
+
+      // Everything that can fail comes before the first change.
+      const at = target ? cutPoint(allEvents, target) : null;
+      let cut: CutResult | 'unchanged' = 'unchanged';
+      if (target) {
+        try {
+          cut = await ctx.cutConversation(session, allEvents, at);
+        } catch (err) {
+          return reply.code(httpStatus(err, 502)).send({ error: errorText(err) });
         }
       }
 
-      ctx.db.appendEvent({
-        session_id: session.id,
-        kind: 'system',
-        payload: {
-          level: 'info',
-          code: 'SESSION_ROLLBACK',
-          message: `已回滚 ${removedEventsCount} 条事件${revertedGit ? '并还原工作区未提交变更' : ''}`,
-          meta: {
-            removedEventsCount,
-            revertedGit,
-            toEventId: body.to_event_id ?? null,
-            steps: body.to_event_id !== undefined ? null : (body.steps ?? 1),
+      ctx.cancelPendingNeedsYouForSession(session.id, 'Session rolled back');
+      if (target || body.revert_git === true) {
+        await ctx.endCli(session);
+        await ctx.subagents.leave(session);
+      }
+      let stash: string | null = null;
+      if (body.revert_git === true) {
+        try {
+          stash = await stashChanges(ctx, session, workCwd);
+          ctx.git.changed(session);
+        } catch (err) {
+          return reply.code(409).send({ error: errorText(err) });
+        }
+      }
+
+      const removedEventsCount = !target ? 0
+        : at?.kind === 'user' ? ctx.db.deleteEventsFrom(session.id, at.id) : ctx.db.deleteEventsAfter(session.id, target.id);
+      const restoredPrompt = target && at === target && target.kind === 'user' ? String(target.payload.text) : null;
+      if (cut !== 'unchanged') saveCut(ctx, session.id, cut);
+
+      if (removedEventsCount > 0 || body.revert_git === true) {
+        ctx.db.appendEvent({
+          session_id: session.id,
+          kind: 'system',
+          payload: {
+            level: 'info',
+            code: 'SESSION_ROLLBACK',
+            message: `已回滚 ${removedEventsCount} 条事件${body.revert_git !== true ? ''
+              : stash ? `，并还原了工作树。原来的改动存在 stash ${stash.slice(0, 10)}，在工作树里运行 git stash apply ${stash.slice(0, 10)} 可以找回`
+                : '。工作树里没有未提交的改动，代码没有变'}`,
+            meta: {
+              removedEventsCount,
+              revertedGit: body.revert_git === true,
+              stash,
+              toEventId: body.to_event_id ?? null,
+              steps: body.to_event_id !== undefined ? null : (body.steps ?? 1),
+            },
           },
-        },
-      });
+        });
+      }
 
-      const updated =
-        ctx.db.updateSession(session.id, {
-          status: 'idle',
-          active_subagents: 0,
-          claude_session_id: null,
-        }) ?? session;
+      const updated = ctx.db.updateSession(session.id, target || body.revert_git === true
+        ? { status: 'idle', active_subagents: 0 } : {}) ?? session;
       const events = ctx.db.listEvents(session.id, { limit: 10000 });
-
-      ctx.sse.broadcast({
-        type: 'events_replaced',
-        data: { sessionId: session.id, events },
-      });
+      if (removedEventsCount > 0 || body.revert_git === true) {
+        ctx.sse.broadcast({ type: 'events_replaced', data: { sessionId: session.id, events } });
+      }
       ctx.sse.broadcast({ type: 'session', data: updated });
 
       const response: RollbackSessionResponse = {
         ok: true,
         session: updated,
         removedEventsCount,
-        revertedGit,
+        revertedGit: body.revert_git === true,
+        stash,
         restoredPrompt,
         events,
       };
@@ -1517,7 +1526,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
             error: res.stderr.trim() || `Failed to revert remote file: ${relPath}`,
           });
         }
-        const diff = await computeSessionDiff(session, ctx);
+        ctx.git.forget(source!);
+        const diff = await computeSessionDiff(source!, ctx);
         const response: RevertFileResponse = {
           ok: true,
           path: relPath,
@@ -1589,7 +1599,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         fs.unlinkSync(fullPath);
       }
 
-      const diff = await computeSessionDiff(session, ctx);
+      ctx.git.forget(source!);
+      const diff = await computeSessionDiff(source!, ctx);
       const response: RevertFileResponse = {
         ok: true,
         path: relPath,

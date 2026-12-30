@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RELAY_SERVER_HOST, RELAY_SERVER_PORT } from '@relay/shared';
@@ -7,16 +6,16 @@ import { ApiSdkRunner } from './runners/api-sdk/index.js';
 import {
   NativeCliObserverRunner,
   createNativeCliObserverRunner,
-  generateClaudeHooksConfig,
-  installProjectClaudeHooks,
-  uninstallProjectClaudeHooks,
+  removeProjectClaudeHooks,
 } from './runners/native/index.js';
 import {
   RemoteNativeCliRunner,
   createRemoteNativeCliRunner,
-  installRemoteClaudeHooks,
   probeRemoteHost,
+  removeRemoteClaudeHooks,
 } from './runners/remote/index.js';
+import { HookRoute, loadHookToken } from './runners/hook-route.js';
+import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
 import {
   CronScheduler,
   TaskAdmissionError,
@@ -36,15 +35,13 @@ export { ApiSdkRunner };
 export {
   NativeCliObserverRunner,
   createNativeCliObserverRunner,
-  generateClaudeHooksConfig,
-  installProjectClaudeHooks,
-  uninstallProjectClaudeHooks,
+  removeProjectClaudeHooks,
 };
 export {
   RemoteNativeCliRunner,
   createRemoteNativeCliRunner,
-  installRemoteClaudeHooks,
   probeRemoteHost,
+  removeRemoteClaudeHooks,
 };
 export {
   TaskOrchestrator,
@@ -65,18 +62,16 @@ export async function startServer(
     (env.RELAY_PORT
       ? Number.parseInt(env.RELAY_PORT, 10) || RELAY_SERVER_PORT
       : RELAY_SERVER_PORT);
-  const hookToken =
-    options.hookToken ?? env.RELAY_HOOK_TOKEN ?? randomBytes(24).toString('hex');
-  const hookUrl = `http://${RELAY_SERVER_HOST}:${port}/api/hooks/claude`;
+  const hookToken = options.hookToken ?? loadHookToken(options.dbPath, env);
 
   const useMock = options.useMockNative === true || env.RELAY_USE_MOCK_RUNNER === '1';
   const runners = { ...options.runners };
   if (!runners.native && !useMock) {
     runners.native = createNativeCliObserverRunner({
-      autoInstallHooks:
-        env.RELAY_AUTO_INSTALL_HOOKS === '1'
-          ? { hookUrl, hookToken }
-          : undefined,
+      claudeProjectsRoot: options.claudeProjectsRoot,
+      tmux: tmuxOptionsFromEnv(env),
+      hooks: new HookRoute({ token: hookToken, port, stateDir: relayStateDir(env) }),
+      statusLine: true,
     });
   }
 

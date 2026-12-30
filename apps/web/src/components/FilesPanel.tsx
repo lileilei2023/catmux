@@ -18,7 +18,7 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
   /** Changes when the chat moves between the main checkout and a worktree. */
   workspace?: string | null;
 }) {
-  const { showToast, insertIntoComposer, setFilePreview, useMock } = useRelay();
+  const { showToast, insertIntoComposer, setFilePreview } = useRelay();
   const { menu, openMenu, closeMenu } = useContextMenu();
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -44,9 +44,9 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
     setListings({});
     setOpen({});
     setSelected('');
-    if (!useMock) void load('').then(apply => { if (!stale) apply(); });
+    void load('').then(apply => { if (!stale) apply(); });
     return () => { stale = true; };
-  }, [load, workspace, useMock]);
+  }, [load, workspace]);
 
   async function toggle(dir: string) {
     const next = !open[dir];
@@ -103,7 +103,6 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
     });
   }
 
-  if (useMock) return <div className="box"><p>演示模式没有真实目录。</p></div>;
   return <>
     <div className="row files-head">
       {searching

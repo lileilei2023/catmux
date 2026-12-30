@@ -1,38 +1,30 @@
 // ============================================================================
-// Conversation intake: requirements dictated in a chat -> plan -> lanes -> train
+// Conversation intake: requirements dictated in a chat -> plan -> lanes
 //
 // No separate orchestrator session. The conversation's own agent splits the
-// requirements and runs lanes with its native subagents; Relay only parses two
+// requirements and runs lanes with its native subagents; Relay only parses
 // fenced blocks out of its replies (pure code, no extra model call).
 //
 // These texts travel inside user messages, never in the system prompt, and the
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
-import type { FlowItem, Task } from './types.js';
+import type { FlowItem } from './types.js';
 
-/** auto: only when the message asks for changes. train: the user chose the train. */
+/** auto: only when the message asks for changes. train: the user chose to build. */
 export type FlowMode = 'auto' | 'train';
 
-const PLAN_FORMAT = [
+const PLAN_RULES = [
+  '先读必要的代码，把提到的每项需求都拆出来，不遗漏、不合并；关键信息不足先提问。然后在回复末尾输出下面的代码块并结束本轮，先不要改文件。Relay 会建好独立工作树，再把路径发给你。',
   '```relay-plan',
-  '{"items":[{"title":"需求标题","accept":["可检查的验收标准"],"lane":"A"}]}',
+  '{"items":[{"title":"需求标题","accept":["可检查的验收标准"],"lane":"A","files":["要改的文件"]}]}',
   '```',
-  'lane 是你自己的并行分组：会改同一批文件、或有先后依赖的需求放同一条 lane。',
+  '会改同一批文件、或有先后依赖的需求放同一条 lane；能一起做就不要分。',
 ].join('\n');
 
 const NOTES: Record<FlowMode, string> = {
-  auto: [
-    'Relay 工作台说明（固定文本，不是用户写的）：',
-    '如果这条或之后的消息只是提问、分析或闲聊，照常处理，忽略本说明。',
-    '如果用户要求动手改代码（一项或多项需求都算），先读必要的代码，把提到的每项需求都拆出来，不要遗漏或合并掉；关键信息不足时先提问。然后在回复末尾输出下面的代码块并结束本轮，此时先不要改文件。Relay 会登记需求、安排发布班车、建好独立工作树，再把路径发给你。',
-    PLAN_FORMAT,
-  ].join('\n'),
-  train: [
-    'Relay 工作台说明（固定文本，不是用户写的）：',
-    '用户已指定这条消息走发布班车。先读必要的代码，把提到的每项需求都拆出来，不要遗漏或合并掉；关键信息不足时先提问。然后在回复末尾输出下面的代码块并结束本轮，此时先不要改文件。Relay 会登记需求、安排发布班车、建好独立工作树，再把路径发给你。',
-    PLAN_FORMAT,
-  ].join('\n'),
+  auto: `Relay 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${PLAN_RULES}`,
+  train: `Relay 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${PLAN_RULES}`,
 };
 
 export function flowNote(mode: FlowMode): string {
@@ -60,6 +52,8 @@ export interface PlannedItem {
   title: string;
   accept: string[];
   lane?: string;
+  /** Files the lane expects to change, relative to the repository. */
+  files?: string[];
 }
 
 export interface ReportedItem {
@@ -70,118 +64,211 @@ export interface ReportedItem {
 
 export type FlowBlock =
   | { kind: 'plan'; items: PlannedItem[] }
-  | { kind: 'report'; items: ReportedItem[] };
+  | { kind: 'report'; items: ReportedItem[]; lane?: string };
+
+export interface ReviewIssue { file: string; line?: number; problem: string }
+export interface ReviewResult { lane?: string; issues: ReviewIssue[] }
 
 const MAX_ITEMS = 50;
 const BLOCK_RE = /^```relay-(plan|report)[ \t]*\r?\n([\s\S]*?)^```[ \t]*$/gm;
+const REVIEW_RE = /^```relay-review[ \t]*\r?\n([\s\S]*?)^```[ \t]*$/gm;
 
 function clean(value: unknown, max: number): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
 }
 
-export function parseFlowBody(kind: string, body: string): FlowBlock | null {
-  let raw: unknown;
+function cleanList(value: unknown, maxLength: number, maxCount: number): string[] {
+  return (Array.isArray(value) ? value : [value]).map((x) => clean(x, maxLength)).filter(Boolean).slice(0, maxCount);
+}
+
+function parseJson(body: string): Record<string, unknown> | null {
   try {
-    raw = JSON.parse(body);
+    const raw: unknown = JSON.parse(body);
+    return raw && typeof raw === 'object' ? raw as Record<string, unknown> : null;
   } catch {
     return null;
   }
-  const list = (raw as { items?: unknown } | null)?.items;
+}
+
+export function parseFlowBody(kind: string, body: string): FlowBlock | null {
+  const raw = parseJson(body);
+  const list = raw?.items;
   if (!Array.isArray(list) || !list.length || list.length > MAX_ITEMS) return null;
   const rows = list.filter((x): x is Record<string, unknown> => !!x && typeof x === 'object');
   if (kind === 'plan') {
-    const items = rows.map((x) => ({
-      title: clean(x.title, 200),
-      accept: (Array.isArray(x.accept) ? x.accept : [x.accept])
-        .map((a) => clean(a, 400)).filter(Boolean).slice(0, 20),
-      lane: clean(x.lane, 20) || undefined,
-    })).filter((x) => x.title);
+    const items = rows.map((x): PlannedItem => {
+      const files = cleanList(x.files, 300, 30);
+      return {
+        title: clean(x.title, 200),
+        accept: cleanList(x.accept, 400, 20),
+        lane: clean(x.lane, 20) || undefined,
+        ...(files.length ? { files } : {}),
+      };
+    }).filter((x) => x.title);
     // A malformed entry must not silently drop one of the user's requirements.
     return items.length === list.length ? { kind: 'plan', items } : null;
   }
   const items = rows.flatMap((x): ReportedItem[] => {
-    const id = Number(x.id);
+    const id = Number(typeof x.id === 'string' ? x.id.replace(/^#/, '') : x.id);
     if (!Number.isInteger(id) || id < 1) return [];
     return [{ id, status: x.status === 'done' ? 'done' : 'blocked', verify: clean(x.verify, 1000) }];
   });
-  return items.length ? { kind: 'report', items } : null;
+  const lane = clean(raw?.lane, 20).replace(/^lane\s+/i, '');
+  return items.length ? { kind: 'report', items, ...(lane ? { lane } : {}) } : null;
+}
+
+/** Every valid block in a reply; lanes may be reported one by one. */
+export function parseFlowBlocks(text: string): FlowBlock[] {
+  return [...text.matchAll(BLOCK_RE)].flatMap((m) => parseFlowBody(m[1], m[2]) ?? []);
 }
 
 /** The last valid block in a reply. */
 export function parseFlowBlock(text: string): FlowBlock | null {
-  let found: FlowBlock | null = null;
-  for (const match of text.matchAll(BLOCK_RE)) {
-    found = parseFlowBody(match[1], match[2]) ?? found;
-  }
-  return found;
+  return parseFlowBlocks(text).at(-1) ?? null;
 }
 
-export function addPlannedItems(existing: FlowItem[], planned: PlannedItem[]): FlowItem[] {
-  const next = existing.reduce((max, x) => Math.max(max, x.id), 0) + 1;
-  return [...existing, ...planned.map((x, i): FlowItem => ({ ...x, id: next + i, status: 'todo' }))];
-}
-
-/** Done needs evidence; a claim without any verification stays open. */
-export function applyReport(items: FlowItem[], report: ReportedItem[]): FlowItem[] {
-  return items.map((item) => {
-    const hit = report.find((r) => r.id === item.id);
-    if (!hit) return item;
-    const status = hit.status === 'blocked' ? 'blocked' : hit.verify ? 'done' : 'todo';
-    return { ...item, status, verify: hit.verify || undefined };
+/** null when the reviewer gave no readable verdict, which is not the same as "no issues". */
+export function parseReview(text: string): ReviewResult | null {
+  const body = [...text.matchAll(REVIEW_RE)].at(-1)?.[1];
+  const raw = body === undefined ? null : parseJson(body);
+  if (!Array.isArray(raw?.issues)) return null;
+  const issues = raw.issues.slice(0, 20).map((x: Record<string, unknown> | null): ReviewIssue => {
+    const line = Number(x?.line);
+    return { file: clean(x?.file, 300), problem: clean(x?.problem, 600), ...(Number.isInteger(line) && line > 0 ? { line } : {}) };
   });
+  const lane = clean(raw.lane, 20);
+  return issues.every((x) => x.problem) ? { issues, ...(lane ? { lane } : {}) } : null;
 }
+
+export interface PlannedLane { key: string; files: string[]; items: PlannedItem[] }
+
+/** Groups by the agent's own lane names; what exceeds `max` joins the closest lane. */
+export function planLanes(planned: PlannedItem[], max: number): PlannedLane[] {
+  const lanes: PlannedLane[] = [];
+  for (const item of planned) {
+    const key = item.lane?.replace(/^lane\s+/i, '') || planned[0].lane || 'A';
+    let lane = lanes.find((x) => x.key === key);
+    if (!lane && lanes.length < Math.max(1, max)) lanes.push(lane = { key, files: [], items: [] });
+    lane ??= lanes
+      .map((x) => ({ x, shared: x.files.filter((f) => item.files?.includes(f)).length }))
+      .sort((a, b) => b.shared - a.shared || a.x.items.length - b.x.items.length)[0].x;
+    lane.items.push(item);
+    lane.files = [...new Set([...lane.files, ...item.files ?? []])];
+  }
+  return lanes;
+}
+
+// ---- Messages Relay writes into the chat ----
+
+export interface LaneBrief {
+  key: string;
+  worktree: string;
+  branch: string | null;
+  files: string[];
+  /** The agent cannot commit from its sandbox; Relay does it. */
+  noCommit?: boolean;
+  /** Extra context that is not a requirement of its own. */
+  detail?: string;
+  items: Array<{ number: number; title: string; accept: string[]; note?: string | null }>;
+}
+
+const LANE_RULES = [
+  '只改这个工作树里的文件，不要改主目录，也不要推送、合并或发布。',
+  '每项都要做完并实际验证（跑测试、构建或直接操作一遍），不要跳过测试或删断言。',
+].join('\n');
+const COMMIT_RULE = '每项单独提交，提交信息最后一行写 `Relay-Item: <编号>`。';
+const NO_COMMIT_RULE = '不用提交，Relay 会替你提交。';
+
+const REPORT_RULES = [
+  '```relay-report',
+  '{"lane":"A","items":[{"id":1,"status":"done","verify":"运行了什么、结果如何"}]}',
+  '```',
+  'id 是需求编号，这条 lane 的每一项都要出现；做不了的写 "status":"blocked"，在 verify 里说明卡在哪、需要什么。',
+].join('\n');
+
+function laneSection(lane: LaneBrief): string {
+  return [
+    `工作树：${lane.worktree}`,
+    ...(lane.branch ? [`分支：${lane.branch}`] : []),
+    ...(lane.files.length ? [`要改的文件：${lane.files.join('、')}`] : []),
+    ...lane.items.flatMap((x) => [`#${x.number} ${x.title}`, ...x.accept.map((a) => `   - 验收：${a}`)]),
+    ...(lane.detail ? [lane.detail] : []),
+    LANE_RULES + (lane.noCommit ? NO_COMMIT_RULE : COMMIT_RULE),
+  ].join('\n');
+}
+
+/** Sent once the worktrees exist. One lane is built by the chat itself, several by subagents. */
+export function buildLanesPrompt(lanes: LaneBrief[]): string {
+  const count = lanes.reduce((n, x) => n + x.items.length, 0);
+  if (lanes.length === 1) {
+    return [`Relay 已登记 ${count} 项需求，现在开始做（lane ${lanes[0].key}）。`, '', laneSection(lanes[0]), '',
+      '全部做完后输出：', REPORT_RULES].join('\n');
+  }
+  return [
+    `Relay 已登记 ${count} 项需求，分成 ${lanes.length} 条 lane，现在开始做。`,
+    '每条 lane 用一个后台子代理同时做，子代理描述以「lane 名」开头，把它那一段原样给它，不用自己先读代码。',
+    '',
+    ...lanes.flatMap((x) => [`=== lane ${x.key} ===`, laneSection(x), '做完只回复每项的编号、结果和验证方式，几句话即可，不贴代码和过程。', '']),
+    '哪条 lane 先做完，就先为它输出一个代码块，不用等其他 lane：', REPORT_RULES,
+  ].join('\n');
+}
+
+const REPEAT_REPORT = '然后重新输出这条 lane 的 relay-report（包含全部条目）。';
+
+/** A lane that still has open requirements: missing evidence, commit, or an interrupted turn. */
+export function buildLaneContinuePrompt(lane: LaneBrief): string {
+  return [
+    `lane ${lane.key} 还没完成，请继续：`,
+    ...lane.items.map((x) => `#${x.number} ${x.title}${x.note ? `：${x.note}` : ''}`),
+    `工作树：${lane.worktree}`,
+    REPEAT_REPORT,
+  ].join('\n');
+}
+
+/** Everything a fix needs: what failed, in which files, and where. */
+export function buildFixPrompt(lane: Pick<LaneBrief, 'key' | 'worktree' | 'noCommit'>, problem: string): string {
+  return [`lane ${lane.key} ${problem}`, `工作树：${lane.worktree}`,
+    `${lane.noCommit ? '修好（不用提交）' : '修好并提交'}，不要跳过测试或删断言，${REPEAT_REPORT}再次失败会停下来等人处理。`].join('\n');
+}
+
+export const REVIEW_FORMAT = [
+  '只读，不要改文件，不要做大范围试验。最后输出：',
+  '```relay-review',
+  '{"lane":"A","issues":[{"file":"src/a.ts","line":1,"problem":"问题和原因"}]}',
+  '```',
+  '没有问题就让 issues 为空数组。',
+].join('\n');
+
+const REVIEW_SCOPE = [
+  '最多 3 个问题，只列正常使用就会遇到的：没满足验收标准、结果算错、报错或崩溃、弄坏现有功能、安全漏洞。',
+  '不要列风格、可选的改进、需求没提的功能，以及现实里几乎不会出现的极端输入。',
+].join('\n');
+
+/** With `earlier`, the second look only settles those points: a reviewer who starts over always finds something. */
+export function buildReviewPrompt(lane: Pick<LaneBrief, 'key' | 'items'>, change: string, earlier: ReviewIssue[] = []): string {
+  return [`审查 lane ${lane.key} 的改动。`, '需求和验收标准：',
+    ...lane.items.flatMap((x) => [`#${x.number} ${x.title}`, ...x.accept.map((a) => `   - ${a}`)]),
+    change,
+    ...(earlier.length
+      ? ['上次审查提出了下面的问题，作者已经处理。只核对它们，外加这次修改有没有弄坏别的；其他一律不列：',
+        ...earlier.map((x) => `- ${x.file}${x.line ? `:${x.line}` : ''} ${x.problem}`)]
+      : [REVIEW_SCOPE]),
+    REVIEW_FORMAT].join('\n');
+}
+
+// ---- Requirements kept inside a task, from before they had their own table ----
 
 export function unfinishedItems(items: FlowItem[]): FlowItem[] {
   return items.filter((x) => x.status !== 'done');
 }
 
-const REPORT_RULES = [
-  '全部处理完后，在回复末尾输出：',
-  '```relay-report',
-  '{"items":[{"id":1,"status":"done","verify":"运行了什么、结果如何"},{"id":2,"status":"blocked","verify":"卡在哪里、需要什么"}]}',
-  '```',
-  '每一项都要出现。Relay 会据此运行门禁并自动上车；有遗漏、blocked 或没写验证结果的，不会上车。',
-].join('\n');
-
-function itemLines(items: FlowItem[]): string {
-  return items.map((x) => [
-    `${x.id}. ${x.title}${x.lane ? `（lane ${x.lane}）` : ''}`,
-    ...x.accept.map((a) => `   - 验收：${a}`),
-  ].join('\n')).join('\n');
-}
-
-/** Sent once the worktree exists; also the brief when a task starts from the pool. */
-export function buildFlowPrompt(
-  task: Pick<Task, 'worktree_path' | 'branch_name'>,
-  items: FlowItem[],
-  trainName?: string | null,
-): string {
-  return [
-    `Relay 已登记 ${items.length} 项需求${trainName ? `，搭乘「${trainName}」` : ''}，现在开始实现。`,
-    '',
-    `工作树：${task.worktree_path ?? '当前目录'}`,
-    ...(task.branch_name ? [`分支：${task.branch_name}`] : []),
-    '所有改动只写在这个工作树里，不要改主目录，也不要自行推送、合并或发布。',
-    '',
-    itemLines(items),
-    '',
-    '互不冲突的 lane 用你自己的子代理并行，各改各的文件；只有一条 lane 就直接做，不必开子代理。',
-    '每一项都要做完并实际验证（跑测试、构建或直接操作一遍）。不要跳过测试或删除断言。',
-    REPORT_RULES,
-  ].join('\n');
-}
-
 export function buildContinuePrompt(items: FlowItem[]): string {
   return [
     '以下需求还没有完成或没有验证结果，请继续：',
-    itemLines(unfinishedItems(items)),
-    '',
-    REPORT_RULES,
+    ...unfinishedItems(items).map((x) => `#${x.id} ${x.title}`),
+    '', '全部做完后输出：', REPORT_RULES,
   ].join('\n');
 }
-
-export const REPAIR_REPORT_NOTE =
-  '修好后重新输出 relay-report 代码块（包含全部条目），Relay 会再跑一次门禁；再次失败会冻结现场。';
 
 // ---- Attachments ----
 

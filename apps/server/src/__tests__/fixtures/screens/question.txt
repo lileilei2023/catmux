@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Pro
+ ▝▝   ▝▝   /home/me/demo
+
+
+
+❯ 先用 AskUserQuestion 只问我一个问题：文件名用 a.md 还是 b.md（两个选项）。我答完后不用调查，直接用 ExitPlanMode
+  提交计划：新建该文件，内容 hi。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Planning:
+  /home/me/.claude/plans/plan-1.md
+
+  Ask · 文件名
+
+  文件名用 a.md 还是 b.md？
+  ❯ 1. a.md
+       新建 a.md，内容 hi
+    2. b.md
+       新建 b.md，内容 hi
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

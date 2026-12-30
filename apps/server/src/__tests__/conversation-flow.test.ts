@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import {
-  applyReport, messageKey, parseFlowBlock, splitAttachments, stripFlowNote, withFlowNote,
+  messageKey, parseFlowBlock, parseFlowBlocks, parseReview, planLanes, splitAttachments, stripFlowNote, withFlowNote,
   type RunnerAdapter, type RunnerCallbacks, type StartSessionInput,
 } from '@relay/shared';
 import { createRelayApp } from '../app.js';
@@ -44,7 +44,7 @@ class ScriptedRunner implements RunnerAdapter {
 }
 
 const plan = (...titles: string[]) => '拆好了。\n\n```relay-plan\n' +
-  JSON.stringify({ items: titles.map((title, i) => ({ title, accept: ['能用'], lane: 'AB'[i % 2] })) }) + '\n```';
+  JSON.stringify({ items: titles.map((title) => ({ title, accept: ['能用'], lane: 'A' })) }) + '\n```';
 const report = (...items: object[]) => '做完了。\n\n```relay-report\n' + JSON.stringify({ items }) + '\n```';
 
 async function setup(config = {}) {
@@ -94,16 +94,17 @@ it('splits a dictated message, builds in the same chat and boards once every ite
     expect((await get('tree')).items.map((f: { name: string }) => f.name)).toContain('new.txt');
     expect((await get('file?path=' + encodeURIComponent(join(t.cwd, 'a.txt')))).content).toBe('a\n');
 
-    // An item without evidence, or left out, keeps the whole task off the train.
+    // An item without evidence, or left out, is asked for once more.
     t.runner.say(report({ id: 1, status: 'done', verify: '看过页面' }, { id: 2, status: 'done', verify: '' }));
-    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('1/2'));
-    expect(t.task().status).toBe('running');
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3));
+    expect(t.runner.sent[2]).toContain('#2 加文件栏');
+    expect(t.task().status).toBe('repairing');
 
-    t.runner.say(report({ id: 2, status: 'done', verify: 'npm test 通过' }));
+    t.runner.say(report({ id: 1, status: 'done', verify: '看过页面' }, { id: 2, status: 'done', verify: 'npm test 通过' }));
     await vi.waitFor(() => expect(t.task().status).toBe('boarded'));
     await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'));
     // The gate had no commands to run; the message must not claim it did.
-    expect(t.notes(session.id).at(-1)).toContain('未配置命令而跳过');
+    expect(t.notes(session.id).at(-1)).toContain('未配置检查命令');
     const train = t.handle.db.listTrains(t.project.id)[0];
     expect(t.git('show', `${train.branch_name}:new.txt`)).toBe('done');
     expect(existsSync(running.worktree_path!)).toBe(false);
@@ -136,33 +137,31 @@ it('sends one gate failure back to the chat, then freezes', async () => {
     expect(t.runner.sent[2]).toContain('relay-report');
     t.runner.say(finished);
     await vi.waitFor(() => expect(t.task().status).toBe('frozen'));
-    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('没有上车'));
+    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('停下了'));
     expect(existsSync(t.task().worktree_path!)).toBe(true);
     expect(t.runner.sent).toHaveLength(3);
   } finally { await t.done(); }
 }, 20000);
 
-it('keeps requirements in the pool when the project is busy, and refuses an empty worktree', async () => {
+it('refuses a hand check of an empty worktree, and takes work of one lane into another chat turn', async () => {
   const t = await setup();
   try {
-    const first = await t.chat('一');
+    const session = await t.chat('一');
     t.runner.say(plan('一'));
     await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2));
-    t.runner.say(report({ id: 1, status: 'done', verify: '其实没改' }));
-    await vi.waitFor(() => expect(t.notes(first.id).at(-1)).toContain('还没有改动'));
+    t.runner.say('还在看');
+    expect((await t.post(`/api/tasks/${t.task().id}/verify`)).json().code).toBe('EMPTY_CANDIDATE');
     expect(t.task().status).toBe('running');
 
-    const second = await t.chat('二');
-    t.runner.say(plan('二', '三'));
-    await vi.waitFor(() => expect(t.notes(second.id).at(-1)).toContain('2 项需求已存入需求池'));
-    const waiting = t.handle.db.listTasks({ projectId: t.project.id }).find(x => x.status === 'backlog')!;
-    expect(waiting.context?.items).toHaveLength(2);
-
-    // Once the first is paused, the pool resumes the second in its own chat.
-    await t.handle.app.inject({ method: 'PATCH', url: `/api/tasks/${t.handle.db.getSession(first.id)!.task_id}`, payload: { status: 'interrupted' } });
-    const started = (await t.post(`/api/tasks/${waiting.id}/start`)).json();
-    expect(started.session.id).toBe(second.id);
-    expect(t.runner.sent.at(-1)).toContain('三');
+    // Said while the lane is still being built: it joins that lane.
+    t.runner.say(plan('二'));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3));
+    expect(t.runner.sent[2]).toContain('#2 二');
+    expect(t.runner.sent[2]).not.toContain('#1 一');
+    expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1);
+    writeFileSync(join(t.task().worktree_path!, 'x.txt'), 'x\n');
+    t.runner.say(report({ id: 1, status: 'done', verify: '跑过' }, { id: 2, status: 'done', verify: '跑过' }));
+    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'));
   } finally { await t.done(); }
 }, 20000);
 
@@ -182,8 +181,15 @@ it('leaves commands, other workflows and other agents alone', async () => {
 it('parses blocks strictly and ties pictures to their marks', () => {
   expect(parseFlowBlock('```relay-plan\n{"items":[{"title":"a"},{"title":""}]}\n```')).toBeNull();
   expect(parseFlowBlock('说明 `relay-plan` 是什么')).toBeNull();
-  const items = [{ id: 1, title: 'a', accept: [], status: 'todo' as const }];
-  expect(applyReport(items, [{ id: 1, status: 'blocked', verify: '缺权限' }])[0].status).toBe('blocked');
+  const two = parseFlowBlocks('```relay-report\n{"lane":"lane A","items":[{"id":"#1","status":"done","verify":"ok"}]}\n```\n中间\n```relay-report\n{"items":[{"id":2,"status":"stuck"}]}\n```');
+  expect(two).toEqual([{ kind: 'report', lane: 'A', items: [{ id: 1, status: 'done', verify: 'ok' }] }, { kind: 'report', items: [{ id: 2, status: 'blocked', verify: '' }] }]);
+  expect(parseReview('```relay-review\n{"issues":[]}\n```')).toEqual({ issues: [] });
+  // Something unreadable is not a clean review.
+  expect(parseReview('没有问题')).toBeNull();
+  const p = (title: string, lane?: string, files?: string[]) => ({ title, accept: [], lane, files });
+  expect(planLanes([p('a'), p('b')], 3).map((x) => x.items.length)).toEqual([2]);
+  const lanes = planLanes([p('a', 'A', ['x']), p('b', 'B', ['y']), p('c', 'C', ['z', 'y']), p('d', 'D')], 2);
+  expect(lanes.map((x) => [x.key, x.items.map((i) => i.title)])).toEqual([['A', ['a', 'd']], ['B', ['b', 'c']]]);
   expect(stripFlowNote(withFlowNote('正文\n第二行', 'auto'))).toBe('正文\n第二行');
   expect(messageKey('<pasted_content id="5">\na b\n</pasted_content id="5">')).toBe(messageKey('a\nb'));
 

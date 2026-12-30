@@ -21,11 +21,9 @@ import {
   RELAY_CLAUDE_HOOK_EVENTS,
   createHookBridgeState,
   createNativeCliObserverRunner,
-  generateClaudeHooksConfig,
   handleClaudeHookEvent,
-  installProjectClaudeHooks,
   resolvePtyHelperInvocation,
-  uninstallProjectClaudeHooks,
+  removeProjectClaudeHooks,
 } from '../runners/native/index.js';
 
 const tempDirs: string[] = [];
@@ -408,92 +406,31 @@ describe('Lane 1B — Test 2: Read-Only JSONL Incremental Observer (0-Token)', (
 });
 
 describe('Lane 1B — Test 3: Official Claude Hooks Bridge', () => {
-  it('generates proxy-safe curl hooks, idempotently installs/uninstalls settings.local.json preserving user config', () => {
+  it('takes the hooks of earlier versions out of settings.local.json and leaves the rest as it was', () => {
     const projectDir = makeTempDir('relay-hooks-proj-');
-    const hookUrl = 'http://127.0.0.1:48740/api/hooks/claude';
-    const token1 = 'tok_initial_123';
-    const token2 = 'tok_rotated_456';
-
-    const config = generateClaudeHooksConfig({ hookUrl, hookToken: token1 });
-    for (const eventName of RELAY_CLAUDE_HOOK_EVENTS) {
-      const groups = config.hooks[eventName];
-      expect(groups).toHaveLength(1);
-      const cmd = groups[0].hooks[0].command;
-      expect(cmd).toContain("curl --noproxy '*' --max-time 5");
-      expect(cmd).toContain(`X-Relay-Hook-Token: ${token1}`);
-      expect(cmd).toContain('--data-binary @-');
-      expect(cmd).toContain(hookUrl);
-      expect(cmd).toContain('|| true');
-    }
-
-    // Seed existing user settings.local.json with custom settings and custom hooks
-    const claudeDir = path.join(projectDir, '.claude');
-    const settingsPath = path.join(claudeDir, 'settings.local.json');
-    fs.mkdirSync(claudeDir, { recursive: true });
-    fs.writeFileSync(
-      settingsPath,
-      JSON.stringify(
-        {
-          permissions: { allow: ['Read'] },
-          env: { CUSTOM_FLAG: '1' },
-          hooks: {
-            PreToolUse: [
-              {
-                matcher: 'Bash',
-                hooks: [{ type: 'command', command: 'echo user-pretool' }],
-              },
-            ],
-            Stop: [
-              {
-                hooks: [{ type: 'command', command: 'echo user-custom-stop' }],
-              },
-            ],
-          },
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
-
-    // Install twice (with rotated token) -> must be idempotent and keep user hooks/keys intact
-    installProjectClaudeHooks(projectDir, { hookUrl, hookToken: token1 });
-    installProjectClaudeHooks(projectDir, { hookUrl, hookToken: token2 });
-
-    const afterInstall = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
-      permissions: { allow: string[] };
-      env: Record<string, string>;
-      hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    const settingsPath = path.join(projectDir, '.claude', 'settings.local.json');
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    const relay = { hooks: [{ type: 'command', command: "curl -sS -H 'X-Relay-Hook-Token: tok' --data-binary @- http://127.0.0.1:48740/api/hooks/claude || true" }] };
+    const user = {
+      permissions: { allow: ['Read'] },
+      hooks: {
+        PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-pretool' }] }],
+        Stop: [{ hooks: [{ type: 'command', command: 'echo user-stop' }] }],
+      },
+      env: { CUSTOM_FLAG: '1' },
     };
-    expect(afterInstall.permissions).toEqual({ allow: ['Read'] });
-    expect(afterInstall.env).toEqual({ CUSTOM_FLAG: '1' });
-    expect(afterInstall.hooks.PreToolUse).toHaveLength(1);
-    // Stop should contain user's custom hook + exactly 1 Relay hook (with token2, NOT duplicated)
-    expect(afterInstall.hooks.Stop).toHaveLength(2);
-    expect(afterInstall.hooks.Stop[0].hooks[0].command).toBe('echo user-custom-stop');
-    expect(afterInstall.hooks.Stop[1].hooks[0].command).toContain(token2);
-    expect(afterInstall.hooks.Stop[1].hooks[0].command).not.toContain(token1);
-    expect(afterInstall.hooks.PermissionRequest).toHaveLength(1);
-
-    // Uninstall -> removes only Relay hooks, preserves user config and user hooks
-    const res1 = uninstallProjectClaudeHooks(projectDir);
-    expect(res1.removed).toBe(true);
-    const afterUninstall = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
-      permissions: { allow: string[] };
-      env: Record<string, string>;
-      hooks: Record<string, Array<{ hooks: Array<{ command: string }> }>>;
+    const withRelay = {
+      ...user,
+      hooks: { ...user.hooks, Stop: [...user.hooks.Stop, relay], PermissionRequest: [relay], Notification: [relay] },
     };
-    expect(afterUninstall.permissions).toEqual({ allow: ['Read'] });
-    expect(afterUninstall.env).toEqual({ CUSTOM_FLAG: '1' });
-    expect(afterUninstall.hooks.PreToolUse).toHaveLength(1);
-    expect(afterUninstall.hooks.Stop).toHaveLength(1);
-    expect(afterUninstall.hooks.Stop[0].hooks[0].command).toBe('echo user-custom-stop');
-    expect(afterUninstall.hooks.PermissionRequest).toBeUndefined();
-    expect(afterUninstall.hooks.Notification).toBeUndefined();
+    // Four spaces and no newline at the end: both stay.
+    fs.writeFileSync(settingsPath, JSON.stringify(withRelay, null, 4));
+    expect(removeProjectClaudeHooks(projectDir).removed).toBe(true);
+    expect(fs.readFileSync(settingsPath, 'utf8')).toBe(JSON.stringify(user, null, 4));
 
-    // Second uninstall is a clean no-op
-    const res2 = uninstallProjectClaudeHooks(projectDir);
-    expect(res2.removed).toBe(false);
+    const untouched = fs.statSync(settingsPath).mtimeMs;
+    expect(removeProjectClaudeHooks(projectDir).removed).toBe(false);
+    expect(fs.statSync(settingsPath).mtimeMs).toBe(untouched);
   });
 
   it('routes all 5 hook event types into callbacks and tracks subagent counts accurately', () => {
@@ -539,7 +476,7 @@ describe('Lane 1B — Test 3: Official Claude Hooks Bridge', () => {
       'sess-hook-1',
       {
         hook_event_name: 'Notification',
-        notification_type: 'idle_prompt',
+        notification_type: 'elicitation_dialog',
         title: '需要确认',
         message: '请选择部署环境',
       },
@@ -548,6 +485,12 @@ describe('Lane 1B — Test 3: Official Claude Hooks Bridge', () => {
     );
     expect(needsYouItems).toHaveLength(2);
     expect(needsYouItems[1].kind).toBe('question');
+
+    // An idle chat asks for nothing.
+    const before = statuses.length;
+    handleClaudeHookEvent('sess-hook-1', { hook_event_name: 'Notification', notification_type: 'idle_prompt' }, callbacks, state);
+    expect(needsYouItems).toHaveLength(2);
+    expect(statuses).toHaveLength(before);
 
     handleClaudeHookEvent(
       'sess-hook-1',
@@ -600,7 +543,8 @@ describe('Lane 1B — Test 3: Official Claude Hooks Bridge', () => {
       state,
     );
     expect(statuses.at(-1)?.status).toBe('idle');
-    expect(events.at(-1)?.kind).toBe('system');
+    // The status says it; the chat does not need a line for every turn.
+    expect(events.at(-1)?.kind).toBe('subagent');
   });
 });
 

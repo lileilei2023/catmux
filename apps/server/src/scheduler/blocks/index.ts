@@ -1,0 +1,25 @@
+import type { BlockKind } from '@relay/shared';
+import { check, trainCheck } from './check.js';
+import { develop } from './develop.js';
+import { boardTrain, mergeTrain } from './merge.js';
+import { prepare } from './prepare.js';
+import { openPullRequest } from './publish.js';
+import { release, releaseCommand } from './release.js';
+import { review, trainReview } from './review.js';
+import type { LaneBlock, TrainBlock } from './types.js';
+
+/** Wait for a person. The card is raised once; `depart` answers it. */
+const confirm: TrainBlock = async (e, { project, train }) => {
+  if (e.confirmed(train)) return { do: 'next', summary: '你确认了发车' };
+  if (!e.cards({ trainId: train.id }).length) {
+    const command = releaseCommand(e, project, train);
+    const lanes = e.aboard(train);
+    e.ask('confirm_departure', train.merged_sha ? `「${train.name}」已合进主干，等你确认发布` : `「${train.name}」可以发车了`, { train }, {
+      detail: `${lanes.length} 条 lane${command ? `，会运行：${command}` : ''}`,
+    });
+  }
+  return { do: 'wait' };
+};
+
+export const LANE_BLOCKS: Partial<Record<BlockKind, LaneBlock>> = { prepare, develop, check, review, open_pr: openPullRequest, merge: boardTrain };
+export const TRAIN_BLOCKS: Partial<Record<BlockKind, TrainBlock>> = { check: trainCheck, review: trainReview, confirm, merge: mergeTrain, release };

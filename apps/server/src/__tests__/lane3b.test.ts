@@ -50,6 +50,12 @@ function initGitRepo(dir: string): void {
   execFileSync('git', ['commit', '-m', 'initial commit'], { cwd: dir });
 }
 
+function addOrigin(dir: string): void {
+  const origin = makeTempDir('relay-origin-');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  execFileSync('git', ['remote', 'add', 'origin', origin], { cwd: dir });
+}
+
 class FakeApiSdkRunner implements RunnerAdapter {
   public readonly mode = 'api_sdk' as const;
   public readonly supportsUnattended = true as const;
@@ -384,6 +390,7 @@ describe('Lane 3B: Release Train Auto-Boarding, Conflict Ejection & Bounded PR A
   it('boards healthy carriage cleanly, ejects conflicting carriage without poisoning train, and enforces max 2 PR auto-fix attempts', async () => {
     const repoDir = makeTempDir('relay-train-');
     initGitRepo(repoDir);
+    addOrigin(repoDir);
 
     const fakeApi = new FakeApiSdkRunner();
     const ghCalls: string[][] = [];
@@ -413,6 +420,9 @@ describe('Lane 3B: Release Train Auto-Boarding, Conflict Ejection & Bounded PR A
       }
       if (args[0] === 'pr' && args[1] === 'list') {
         return { stdout: '[]', stderr: '', exitCode: 0 };
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { stdout: JSON.stringify({ number: 42, url: 'https://github.com/org/repo/pull/42', state: 'OPEN', isDraft: true }), stderr: '', exitCode: 0 };
       }
       if (args[0] === 'pr' && args[1] === 'create') {
         return { stdout: 'https://github.com/org/repo/pull/42\n', stderr: '', exitCode: 0 };
@@ -925,7 +935,7 @@ describe('Lane 3B: Remote Hosts CRUD, Probe, Install-Hooks, & Session Routing', 
     expect(handle.db.getRemoteHost(host.id)?.status).toBe('offline');
     expect(handle.db.getRemoteHost(host.id)?.last_error).toContain('Connection refused');
 
-    // 5. Install remote Claude hooks
+    // 5. Hooks come with every start; the old route writes nothing
     const hooksRes = await handle.app.inject({
       method: 'POST',
       url: `/api/remote-hosts/${host.id}/install-hooks`,
@@ -935,8 +945,7 @@ describe('Lane 3B: Remote Hosts CRUD, Probe, Install-Hooks, & Session Routing', 
     expect(hooksRes.json()).toMatchObject({
       ok: true,
       hostId: host.id,
-      filePath: '/srv/work/.claude/settings.local.json',
-      updated: true,
+      updated: false,
     });
 
     // 6. Session creation with remote_host_id routes directly to RemoteNativeCliRunner
@@ -975,6 +984,7 @@ describe('Lane 3B: Additional Task Routes (Batch, Patch, Import Issues, PR, Clea
   it('supports batch creation, PATCH update, issue import deduplication, PR publish, and safe clean', async () => {
     const repoDir = makeTempDir('relay-task-routes-');
     initGitRepo(repoDir);
+    addOrigin(repoDir);
 
     const fakeGh: GhExecFn = async (args) => {
       if (args[0] === 'issue' && args[1] === 'list') {
@@ -988,6 +998,9 @@ describe('Lane 3B: Additional Task Routes (Batch, Patch, Import Issues, PR, Clea
       }
       if (args[0] === 'pr' && args[1] === 'list') {
         return { stdout: '[]', stderr: '', exitCode: 0 };
+      }
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { stdout: JSON.stringify({ number: 77, url: 'https://github.com/org/repo/pull/77', state: 'OPEN' }), stderr: '', exitCode: 0 };
       }
       if (args[0] === 'pr' && args[1] === 'create') {
         return { stdout: 'https://github.com/org/repo/pull/77\n', stderr: '', exitCode: 0 };

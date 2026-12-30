@@ -17,31 +17,7 @@ export const RELAY_CLAUDE_HOOK_EVENTS = [
 
 export type RelayClaudeHookEventName = (typeof RELAY_CLAUDE_HOOK_EVENTS)[number];
 
-export interface ClaudeHookCommandEntry {
-  type: 'command';
-  command: string;
-}
-
-export interface ClaudeHookMatcherGroup {
-  matcher?: string;
-  hooks: ClaudeHookCommandEntry[];
-}
-
-export interface ClaudeHooksConfig {
-  hooks: Record<RelayClaudeHookEventName, ClaudeHookMatcherGroup[]>;
-}
-
-export interface GenerateClaudeHooksOptions {
-  hookUrl: string;
-  hookToken: string;
-}
-
-export interface InstallHooksResult {
-  filePath: string;
-  updated: boolean;
-}
-
-export interface UninstallHooksResult {
+export interface RemoveHooksResult {
   filePath: string;
   removed: boolean;
 }
@@ -60,65 +36,11 @@ export function createHookBridgeState(): HookBridgeState {
   };
 }
 
-function escapeSingleQuotedShell(value: string): string {
-  return value.replace(/'/g, "'\\''");
-}
-
-function formatShellUrl(url: string): string {
-  if (/^[A-Za-z0-9:/.?&_=%-]+$/.test(url)) {
-    return url;
-  }
-  return `'${escapeSingleQuotedShell(url)}'`;
-}
-
+/** Marks the hook commands that earlier versions wrote into projects. */
 const RELAY_HOOK_MARKER = 'X-Relay-Hook-Token:';
-
-export function buildRelayHookCommand(options: GenerateClaudeHooksOptions): string {
-  const safeToken = escapeSingleQuotedShell(options.hookToken);
-  const safeUrl = formatShellUrl(options.hookUrl);
-  // Mandatory --noproxy '*' --max-time 5 so loopback hook callbacks bypass HTTP proxies and never hang Claude.
-  return `curl --noproxy '*' --max-time 5 -sS -X POST -H 'Content-Type: application/json' -H 'X-Relay-Hook-Token: ${safeToken}' --data-binary @- ${safeUrl} || true`;
-}
 
 export function isRelayHookCommand(command: unknown): boolean {
   return typeof command === 'string' && command.includes(RELAY_HOOK_MARKER);
-}
-
-/**
- * Generate an official Claude Code `hooks` configuration covering Notification,
- * PermissionRequest, SubagentStart, SubagentStop, and Stop.
- */
-export function generateClaudeHooksConfig(
-  options: GenerateClaudeHooksOptions,
-): ClaudeHooksConfig {
-  const command = buildRelayHookCommand(options);
-  const hooks = {} as Record<RelayClaudeHookEventName, ClaudeHookMatcherGroup[]>;
-
-  for (const eventName of RELAY_CLAUDE_HOOK_EVENTS) {
-    hooks[eventName] = [
-      {
-        hooks: [
-          {
-            type: 'command',
-            command,
-          },
-        ],
-      },
-    ];
-  }
-
-  return { hooks };
-}
-
-function readSettingsLocalJson(filePath: string): Record<string, unknown> {
-  if (!fs.existsSync(filePath)) return {};
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  if (!raw) return {};
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Invalid JSON object in ${filePath}`);
-  }
-  return parsed as Record<string, unknown>;
 }
 
 function stripRelayEntriesFromGroupList(groups: unknown): {
@@ -162,86 +84,42 @@ function stripRelayEntriesFromGroupList(groups: unknown): {
   return { cleaned, removedAny };
 }
 
-/**
- * Idempotently merge Relay's official Claude hooks into `<projectCwd>/.claude/settings.local.json`
- * while preserving all existing user settings and custom hooks.
- */
-export function installProjectClaudeHooks(
-  projectCwd: string,
-  options: GenerateClaudeHooksOptions,
-): InstallHooksResult {
-  const claudeDir = path.join(projectCwd, '.claude');
-  const filePath = path.join(claudeDir, 'settings.local.json');
-  fs.mkdirSync(claudeDir, { recursive: true });
+/** A settings file without Relay's hooks, or null when it has none. Keeps the file's indentation. */
+export function withoutRelayHooks(raw: string): string | null {
+  const parsed: unknown = raw.trim() ? JSON.parse(raw) : null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const settings = parsed as Record<string, unknown>;
+  if (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks)) return null;
 
-  const existing = readSettingsLocalJson(filePath);
-  const existingHooks =
-    existing.hooks && typeof existing.hooks === 'object' && !Array.isArray(existing.hooks)
-      ? ({ ...(existing.hooks as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
-
-  const generated = generateClaudeHooksConfig(options).hooks;
-
-  for (const eventName of RELAY_CLAUDE_HOOK_EVENTS) {
-    const { cleaned } = stripRelayEntriesFromGroupList(existingHooks[eventName]);
-    existingHooks[eventName] = [...cleaned, ...generated[eventName]];
+  const hooks = { ...(settings.hooks as Record<string, unknown>) };
+  let removed = false;
+  for (const key of Object.keys(hooks)) {
+    const { cleaned, removedAny } = stripRelayEntriesFromGroupList(hooks[key]);
+    if (!removedAny) continue;
+    removed = true;
+    if (cleaned.length) hooks[key] = cleaned;
+    else delete hooks[key];
   }
-
-  const merged: Record<string, unknown> = {
-    ...existing,
-    hooks: existingHooks,
-  };
-
-  fs.writeFileSync(filePath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
-  return { filePath, updated: true };
+  if (!removed) return null;
+  if (Object.keys(hooks).length) settings.hooks = hooks;
+  else delete settings.hooks;
+  const indent = /\n([ \t]+)"/.exec(raw)?.[1] ?? (raw.trim().includes('\n') ? 2 : 0);
+  return JSON.stringify(settings, null, indent) + (/\n$/.test(raw) ? '\n' : '');
 }
 
-/**
- * Idempotently remove only Relay-managed hooks from `<projectCwd>/.claude/settings.local.json`,
- * preserving all user settings and non-Relay hooks.
- */
-export function uninstallProjectClaudeHooks(projectCwd: string): UninstallHooksResult {
+/** Removes the hooks Relay used to write into `<project>/.claude/settings.local.json`; the rest stays. */
+export function removeProjectClaudeHooks(projectCwd: string): RemoveHooksResult {
   const filePath = path.join(projectCwd, '.claude', 'settings.local.json');
-  if (!fs.existsSync(filePath)) {
-    return { filePath, removed: false };
-  }
-
-  const existing = readSettingsLocalJson(filePath);
-  if (!existing.hooks || typeof existing.hooks !== 'object' || Array.isArray(existing.hooks)) {
-    return { filePath, removed: false };
-  }
-
-  const hooksObj = { ...(existing.hooks as Record<string, unknown>) };
-  let removed = false;
-
-  for (const key of Object.keys(hooksObj)) {
-    const { cleaned, removedAny } = stripRelayEntriesFromGroupList(hooksObj[key]);
-    if (removedAny) {
-      removed = true;
-      if (cleaned.length === 0) {
-        delete hooksObj[key];
-      } else {
-        hooksObj[key] = cleaned;
-      }
-    }
-  }
-
-  if (!removed) {
-    return { filePath, removed: false };
-  }
-
-  const nextSettings: Record<string, unknown> = { ...existing };
-  if (Object.keys(hooksObj).length === 0) {
-    delete nextSettings.hooks;
-  } else {
-    nextSettings.hooks = hooksObj;
-  }
-
-  fs.writeFileSync(filePath, `${JSON.stringify(nextSettings, null, 2)}\n`, 'utf8');
+  if (!fs.existsSync(filePath)) return { filePath, removed: false };
+  const next = withoutRelayHooks(fs.readFileSync(filePath, 'utf8'));
+  if (next === null) return { filePath, removed: false };
+  fs.writeFileSync(filePath, next, 'utf8');
   return { filePath, removed: true };
 }
 
 const INFO_ONLY_NOTIFICATION_TYPES = new Set(['info', 'status', 'auth_success', 'progress']);
+/** Claude finished a while ago and nobody wrote: the chat is idle, not waiting for a decision. */
+const IDLE_NOTIFICATION = 'idle_prompt';
 
 /**
  * Route an official Claude Code Hook payload into RunnerCallbacks and maintain subagent count.
@@ -275,6 +153,9 @@ export function handleClaudeHookEvent(
             toolInput: payload.tool_input ?? {},
             message: payload.message ?? '',
             claudeSessionId: payload.session_id,
+            // Set when a subagent asks; the chat itself may be idle.
+            agentId: payload.agent_id,
+            agentType: payload.agent_type,
           },
         }),
       ).catch(() => {});
@@ -301,6 +182,7 @@ export function handleClaudeHookEvent(
     case 'Notification': {
       const notifType =
         typeof payload.notification_type === 'string' ? payload.notification_type : undefined;
+      if (notifType === IDLE_NOTIFICATION) return;
       const title =
         typeof payload.title === 'string' && payload.title
           ? payload.title
@@ -423,20 +305,6 @@ export function handleClaudeHookEvent(
 
     case 'Stop': {
       callbacks.onStatus('idle', 'claude_stop');
-      const sysPayload: SystemEventPayload = {
-        level: 'info',
-        message: 'Claude 本轮执行已结束',
-        code: 'claude_stop',
-        meta: {
-          claudeSessionId: payload.session_id,
-          stopHookActive: payload.stop_hook_active,
-        },
-      };
-      callbacks.onEvent({
-        kind: 'system',
-        payload: sysPayload as unknown as Record<string, unknown>,
-        createdAt: now,
-      });
       return;
     }
 

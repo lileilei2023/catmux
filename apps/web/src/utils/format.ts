@@ -3,8 +3,15 @@ import { createElement, type ReactNode } from 'react';
 export function formatTokens(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 100_000) return `${Math.round(n / 1_000)}k`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(Math.round(n));
+}
+
+/** "8.8 万", "21 万"; the unit people here count large numbers in. */
+export function formatWan(n: number): string {
+  if (n < 10_000) return formatTokens(n);
+  return `${n < 100_000 ? (n / 10_000).toFixed(1).replace(/\.0$/, '') : Math.round(n / 10_000)} 万`;
 }
 
 export function formatCountdown(sec: number): string {
@@ -18,6 +25,28 @@ export function formatClockTime(ts: number | null | undefined): string {
   if (!ts) return '';
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** "刚刚", "5分钟", "3小时", "2天" */
+export function formatAgo(ts: number, now = Date.now()): string {
+  const min = Math.floor(Math.max(0, now - ts) / 60_000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return `${min}分钟`;
+  if (min < 1440) return `${Math.floor(min / 60)}小时`;
+  return `${Math.floor(min / 1440)}天`;
+}
+
+/** The time today, with the date on other days. */
+export function formatWhen(ts: number, now = Date.now()): string {
+  const d = new Date(ts);
+  return d.toDateString() === new Date(now).toDateString() ? formatClockTime(ts) : `${d.getMonth() + 1}月${d.getDate()}日 ${formatClockTime(ts)}`;
+}
+
+export function formatDuration(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分${sec % 60 ? ` ${sec % 60} 秒` : ''}`;
+  return `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分`;
 }
 
 export function formatShortId(id: string): string {

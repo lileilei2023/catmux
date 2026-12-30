@@ -29,6 +29,8 @@ export {
   commitCandidate,
   isContentMerged,
   safeCleanWorktree,
+  addDetachedWorktree,
+  removeDetachedWorktree,
   type ResolvedBaseRef,
   type CreateWorktreeResult,
   type CommitCandidateResult,
@@ -47,24 +49,22 @@ export {
   type GitChangesSummary,
 } from './diff.js';
 
-export {
-  createTrainBranch,
-  boardTrainCarriage,
-  type CreateTrainBranchResult,
-  type CarriageEjectReason,
-  type BoardTrainCarriageParams,
-  type BoardTrainCarriageResult,
-} from './train.js';
+export { createTrainBranch, type CreateTrainBranchResult } from './train.js';
 
 export {
-  publishTaskDraftPr,
-  publishTrainPr,
+  deleteRemoteBranch,
+  githubAccess,
   importGitHubIssues,
+  listLabelled,
+  mergePullRequest,
+  publicText,
+  pullRequestBody,
+  pushBranch,
   syncPrSignals,
-  type PublishTaskDraftPrParams,
-  type PublishTaskDraftPrResult,
-  type PublishTrainPrParams,
-  type PublishTrainPrOutput,
+  upsertPullRequest,
+  viewPullRequest,
+  type GitHubAccess,
+  type RemotePullRequest,
   type ImportGitHubIssuesParams,
   type ImportedIssueDraft,
   type SyncPrSignalsParams,
@@ -72,3 +72,14 @@ export {
   type FailedCiCheck,
   type PrSignalsResult,
 } from './pr.js';
+
+export {
+  checkoutOf,
+  commitTree,
+  isAncestor,
+  laneCommits,
+  moveBranch,
+  revParse,
+  treeOf,
+  trialMerge,
+} from './local-pr.js';

@@ -2,14 +2,7 @@ import { useMemo, useState } from 'react';
 import { useRelay } from '../store/RelayContext';
 import { AgentIcon } from './ModelEffortPicker';
 import { Icon } from './Icon';
-
-function ago(ts: number): string {
-  const min = Math.max(0, Math.round((Date.now() - ts) / 60000));
-  if (min < 1) return '刚刚';
-  if (min < 60) return `${min} 分钟前`;
-  if (min < 1440) return `${Math.floor(min / 60)} 小时前`;
-  return `${Math.floor(min / 1440)} 天前`;
-}
+import { formatAgo } from '../utils/format';
 
 /** Relay's own chats, archived ones included. */
 export function HistoryPanel() {
@@ -40,7 +33,7 @@ export function HistoryPanel() {
         <small className="row">
           <AgentIcon agent={s.agent_cli ?? 'claude'} size={13} />
           {all && <span className="cut">{projects.find(p => p.id === s.project_id)?.name}</span>}
-          <span>{ago(s.last_active_at ?? s.updated_at)}</span>
+          <span>{formatAgo(s.last_active_at ?? s.updated_at)}</span>
           {s.model && <span className="cut">{s.model}</span>}
           {s.archived && <span>已归档</span>}
         </small>

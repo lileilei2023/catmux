@@ -27,15 +27,17 @@ function label(files: DraftFile[], file: File): string {
  * Attachments carry a label ("图1") that is also written into the text where the
  * file was pasted, so the agent can tell which sentence each picture belongs to.
  */
+let keptFiles: Record<string, DraftFile[]> = {};
+
 export function useAttachments(key: string, busy: boolean, edit: (change: (text: string) => string) => void) {
-  const { showToast, useMock } = useRelay();
+  const { showToast } = useRelay();
   const input = useRef<HTMLInputElement>(null);
   const caret = useRef<number | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, DraftFile[]>>({});
+  const [drafts, setDrafts] = useState(keptFiles);
+  useEffect(() => { keptFiles = { ...keptFiles, ...drafts }; }, [drafts]);
   const files = drafts[key] ?? [];
   function add(incoming: File[], at: number | null) {
     if (busy || !incoming.length) return;
-    if (useMock) return showToast('请退出演示模式再上传附件');
     if (incoming.length + files.length > 8 || incoming.some(f => f.size > 20 * 1024 * 1024)) {
       return showToast('一次最多 8 个附件，每个不超过 20 MB');
     }

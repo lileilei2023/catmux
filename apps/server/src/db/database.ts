@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+import { FlowStore } from './flow-store.js';
+import { deltaCostUsd } from '../usage/meter.js';
+import { contextWindow } from '../usage/pricing.js';
 import {
   CACHE_TTL_1H_SEC,
   CACHE_TTL_5M_SEC,
@@ -27,6 +30,7 @@ import {
   type GateReport,
   type InsightsToday,
   type MissedPolicy,
+  type MessageOutbox,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouResolution,
@@ -36,6 +40,7 @@ import {
   type ProjectConfig,
   type RemoteHost,
   type RemoteHostStatus,
+  type Run,
   type RunnerMode,
   type Schedule,
   type Session,
@@ -159,6 +164,7 @@ function mapRemoteHost(row: RawRow): RemoteHost {
 
 function mapProject(row: RawRow): Project {
   return {
+    pipeline_id: asNullableString(row.pipeline_id),
     id: asString(row.id),
     name: asString(row.name),
     cwd: asString(row.cwd),
@@ -173,6 +179,9 @@ function mapProject(row: RawRow): Project {
 
 function mapTrain(row: RawRow): Train {
   return {
+    block_index: asNullableNumber(row.block_index),
+    merged_sha: asNullableString(row.merged_sha),
+    released_at: asNullableNumber(row.released_at),
     id: asString(row.id),
     project_id: asString(row.project_id),
     name: asString(row.name),
@@ -209,6 +218,8 @@ function mapSession(row: RawRow): Session {
     status: asString(row.status, 'idle') as SessionStatus,
     active_subagents: asNumber(row.active_subagents),
     context_pct: asNumber(row.context_pct),
+    context_window: asNullableNumber(row.context_window),
+    context_tokens: asNullableNumber(row.context_tokens) ?? undefined,
     cache_ttl_sec: asNumber(row.cache_ttl_sec, CACHE_TTL_5M_SEC),
     last_active_at: asNullableNumber(row.last_active_at),
     last_cache_hit_rate: asNumber(row.last_cache_hit_rate),
@@ -302,6 +313,9 @@ function mapTask(row: RawRow): Task {
   const priorityNum = asNumber(row.priority, 2);
   const priority: 1 | 2 | 3 = priorityNum === 1 ? 1 : priorityNum === 3 ? 3 : 2;
   return {
+    batch_id: asNullableString(row.batch_id),
+    lane_key: asNullableString(row.lane_key),
+    block_index: asNullableNumber(row.block_index),
     id: asString(row.id),
     project_id: asString(row.project_id),
     train_id: asNullableString(row.train_id),
@@ -351,23 +365,11 @@ function mapSchedule(row: RawRow): Schedule {
   };
 }
 
-/**
- * Deterministic token cost estimation (USD) when a runner does not supply exact costUsd.
- * Defaults to Claude Sonnet-tier published pricing ($3/M input, $15/M output, $0.30/M cache read,
- * $3.75/M 5m cache write or $6.00/M 1h cache write).
- */
-export function estimateUsageCostUsd(usage: UsageDelta): number {
-  if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)) {
-    return usage.costUsd;
-  }
-  const inputCost = (usage.inputTokens / 1_000_000) * 3.0;
-  const outputCost = (usage.outputTokens / 1_000_000) * 15.0;
-  const cacheReadCost = (usage.cacheReadTokens / 1_000_000) * 0.3;
-  const ephemeral1h = usage.ephemeral1hTokens ?? 0;
-  const ephemeral5m = Math.max(0, usage.cacheCreateTokens - ephemeral1h);
-  const cacheCreateCost =
-    (ephemeral5m / 1_000_000) * 3.75 + (ephemeral1h / 1_000_000) * 6.0;
-  return Number((inputCost + outputCost + cacheReadCost + cacheCreateCost).toFixed(6));
+/** What builds before the price table charged: one price for every model. */
+function legacyCostUsd(u: UsageDelta): number {
+  const oneHour = u.ephemeral1hTokens ?? 0;
+  return (u.inputTokens * 3 + u.outputTokens * 15 + u.cacheReadTokens * 0.3 +
+    Math.max(0, u.cacheCreateTokens - oneHour) * 3.75 + oneHour * 6) / 1_000_000;
 }
 
 function formatLocalDate(tsMs: number): { dateStr: string; dayStartMs: number } {
@@ -382,6 +384,8 @@ function formatLocalDate(tsMs: number): { dateStr: string; dayStartMs: number } 
 export class RelayDatabase {
   public readonly dbPath: string;
   public readonly db: DatabaseSyncType;
+  /** Pipelines, requirements, pull requests and runs. */
+  public readonly flow: FlowStore;
   private closed = false;
 
   constructor(dbPath?: string) {
@@ -411,6 +415,17 @@ export class RelayDatabase {
         throw err;
       }
     }
+    this.flow = new FlowStore(this.db);
+    this.ensureColumnExists('projects', 'pipeline_id', 'TEXT');
+    this.ensureColumnExists('tasks', 'batch_id', 'TEXT');
+    this.ensureColumnExists('tasks', 'lane_key', 'TEXT');
+    this.ensureColumnExists('tasks', 'block_index', 'INTEGER');
+    this.ensureColumnExists('tasks', 'pipeline_json', 'TEXT');
+    this.ensureColumnExists('tasks', 'outbox_json', 'TEXT');
+    this.ensureColumnExists('trains', 'pipeline_json', 'TEXT');
+    this.ensureColumnExists('trains', 'block_index', 'INTEGER');
+    this.ensureColumnExists('trains', 'merged_sha', 'TEXT');
+    this.ensureColumnExists('trains', 'released_at', 'INTEGER');
     this.ensureColumnExists('projects', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'agent_cli', "TEXT NOT NULL DEFAULT 'claude'");
@@ -429,6 +444,56 @@ export class RelayDatabase {
     this.ensureColumnExists('remote_hosts', 'codex_bin', "TEXT NOT NULL DEFAULT 'codex'");
     this.ensureColumnExists('remote_hosts', 'agy_bin', "TEXT NOT NULL DEFAULT 'agy'");
     this.ensureColumnExists('remote_hosts', 'default_agent', "TEXT NOT NULL DEFAULT 'claude'");
+    this.ensureColumnExists('sessions', 'context_tokens', 'INTEGER');
+    this.ensureColumnExists('sessions', 'context_window', 'INTEGER');
+    this.ensureColumnExists('sessions', 'context_model', 'TEXT');
+    this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumnExists('runs', 'before_edit_cost_usd', 'REAL');
+    this.ensureColumnExists('runs', 'first_edit_at', 'INTEGER');
+    this.ensureColumnExists('runs', 'log_bytes', 'INTEGER NOT NULL DEFAULT 0');
+    this.repriceOldUsage();
+    this.fillContextWindows();
+  }
+
+  /** Chats from before the window was kept: take it from the model of their newest request. */
+  private fillContextWindows(): void {
+    const rows = this.db.prepare(`SELECT id, (SELECT json_extract(payload_json, '$.usage.model') FROM events
+        WHERE session_id = sessions.id AND kind = 'usage' AND COALESCE(json_extract(payload_json, '$.usage.isSubagent'), 0) = 0
+        ORDER BY id DESC LIMIT 1) AS model
+      FROM sessions WHERE context_tokens IS NOT NULL AND context_model IS NULL AND runner_mode = 'native'`).all() as Array<{ id: string; model: string | null }>;
+    for (const row of rows) if (row.model) this.saveContext(row.id, { model: row.model, window: contextWindow(row.model) });
+  }
+
+  /**
+   * Older builds stored tokens and charged one price for all models. Correct
+   * each chat once; requests whose model has no price keep the old figure.
+   */
+  private repriceOldUsage(): void {
+    const sessions = this.db.prepare('SELECT id, model FROM sessions WHERE usage_priced = 0').all() as Array<{ id: string; model: string | null }>;
+    if (sessions.length === 0) return;
+    const events = this.db.prepare("SELECT id, payload_json FROM events WHERE session_id = ? AND kind = 'usage'");
+    const save = this.db.prepare('UPDATE events SET payload_json = ? WHERE id = ?');
+    const done = this.db.prepare('UPDATE sessions SET usage_priced = 1, total_cost_usd = MAX(0, total_cost_usd + ?) WHERE id = ?');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const session of sessions) {
+        let change = 0;
+        for (const row of events.all(session.id) as Array<{ id: number; payload_json: string }>) {
+          const payload = safeJsonParse<Partial<UsageEventPayload>>(row.payload_json, {});
+          if (!payload.usage || payload.usage.costUsd !== undefined) continue;
+          const cost = deltaCostUsd(payload.usage, session.model);
+          if (cost === null) continue;
+          change += cost - legacyCostUsd(payload.usage);
+          const usage = { ...payload.usage, model: payload.usage.model ?? session.model ?? undefined, costUsd: cost };
+          save.run(JSON.stringify({ ...payload, usage }), row.id);
+        }
+        done.run(change, session.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   private ensureColumnExists(table: string, column: string, definition: string): void {
@@ -611,6 +676,7 @@ export class RelayDatabase {
     const nextName = patch.name ?? existing.name;
     const nextRemoteHostId =
       patch.remote_host_id !== undefined ? patch.remote_host_id : (existing.remote_host_id ?? null);
+    if (patch.pipeline_id !== undefined) this.flow.setProjectPipeline(id, patch.pipeline_id);
     const nextTemplate = patch.workflow_template ?? existing.workflow_template;
     const nextBase = patch.default_base_branch ?? existing.default_base_branch;
     const nextPrTarget = patch.pr_target_branch ?? existing.pr_target_branch;
@@ -643,6 +709,7 @@ export class RelayDatabase {
     this.db.prepare('DELETE FROM tasks WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM trains WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM schedules WHERE project_id = ?').run(id);
+    this.flow.deleteProject(id);
     const deleted = this.deleteProject(id);
     return { deleted, deletedSessionIds };
   }
@@ -908,9 +975,18 @@ export class RelayDatabase {
     id: string,
     usage: UsageDelta,
     nowMs = Date.now(),
-  ): { session: Session; cacheTtlSec: number; cacheHitRate: number; costUsd: number } | null {
+  ): { session: Session; cacheTtlSec: number; cacheHitRate: number; costUsd: number | null } | null {
     const existing = this.getSession(id);
     if (!existing) return null;
+    // A subagent has a prompt and a cache of its own; only its spending counts here.
+    if (usage.isSubagent) {
+      const costUsd = deltaCostUsd(usage);
+      this.addToTotals(id, usage, costUsd, nowMs);
+      return {
+        session: this.getSession(id)!, cacheTtlSec: existing.cache_ttl_sec,
+        cacheHitRate: existing.last_cache_hit_rate, costUsd,
+      };
+    }
 
     let cacheTtlSec = existing.cache_ttl_sec;
     if (usage.ephemeral1hTokens && usage.ephemeral1hTokens > 0) {
@@ -925,20 +1001,53 @@ export class RelayDatabase {
       cacheableTotal > 0
         ? Number((usage.cacheReadTokens / cacheableTotal).toFixed(4))
         : existing.last_cache_hit_rate;
-    const costUsd = estimateUsageCostUsd(usage);
-    const contextPct =
-      typeof usage.contextPct === 'number' && Number.isFinite(usage.contextPct)
-        ? usage.contextPct
-        : existing.context_pct;
-
+    const costUsd = deltaCostUsd(usage, existing.model);
+    if (usage.contextTokens) {
+      const { context_model } = this.db.prepare('SELECT context_model FROM sessions WHERE id = ?').get(id) as { context_model: string | null };
+      // What the CLI itself said about this model is better than the table.
+      const same = !usage.model || context_model === usage.model;
+      this.saveContext(id, { tokens: usage.contextTokens, ...(same ? {} : { model: usage.model, window: contextWindow(usage.model) }) });
+    }
     this.db
       .prepare(
         `UPDATE sessions
-         SET cache_ttl_sec = ?,
-             last_active_at = ?,
-             last_cache_hit_rate = ?,
-             context_pct = ?,
-             total_input_tokens = total_input_tokens + ?,
+         SET cache_ttl_sec = ?, last_active_at = ?, last_cache_hit_rate = ?,
+             context_pct = COALESCE(?, context_pct)
+         WHERE id = ?`,
+      )
+      .run(
+        cacheTtlSec, nowMs, cacheHitRate, usage.contextPct ?? null, id,
+      );
+    this.addToTotals(id, usage, costUsd, nowMs);
+    return { session: this.getSession(id)!, cacheTtlSec, cacheHitRate, costUsd };
+  }
+
+  /** Keeps the percentage in step with its two numbers. Returns the chat when something changed. */
+  public saveContext(id: string, patch: { tokens?: number; window?: number | null; model?: string }): Session | null {
+    const before = this.getSession(id);
+    if (!before) return null;
+    const tokens = patch.tokens ?? before.context_tokens;
+    const window = patch.window !== undefined ? patch.window : before.context_window;
+    const pct = tokens && window ? Math.min(100, Number(((tokens / window) * 100).toFixed(1))) : 0;
+    // Transcripts leave out the "[1m]" that the status line reports.
+    this.db.prepare('UPDATE sessions SET context_tokens = ?, context_window = ?, context_pct = ?, context_model = COALESCE(?, context_model) WHERE id = ?')
+      .run(tokens ?? null, window ?? null, pct, patch.model?.replace(/\[.*\]$/, '') ?? null, id);
+    return before.context_tokens === tokens && before.context_window === window && before.context_pct === pct ? null : this.getSession(id);
+  }
+
+  public listAgentLimits(): Array<{ host_id: string; agent: string; data_json: string }> {
+    return this.db.prepare('SELECT * FROM agent_limits').all() as Array<{ host_id: string; agent: string; data_json: string }>;
+  }
+
+  public saveAgentLimits(hostId: string, agent: string, data: object): void {
+    this.db.prepare('INSERT OR REPLACE INTO agent_limits (host_id, agent, data_json) VALUES (?, ?, ?)').run(hostId, agent, JSON.stringify(data));
+  }
+
+  private addToTotals(id: string, usage: UsageDelta, costUsd: number | null, nowMs: number): void {
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET total_input_tokens = total_input_tokens + ?,
              total_cache_read = total_cache_read + ?,
              total_cache_create = total_cache_create + ?,
              total_output_tokens = total_output_tokens + ?,
@@ -946,22 +1055,53 @@ export class RelayDatabase {
              updated_at = ?
          WHERE id = ?`,
       )
-      .run(
-        cacheTtlSec,
-        nowMs,
-        cacheHitRate,
-        contextPct,
-        usage.inputTokens,
-        usage.cacheReadTokens,
-        usage.cacheCreateTokens,
-        usage.outputTokens,
-        costUsd,
-        nowMs,
-        id,
-      );
+      .run(usage.inputTokens, usage.cacheReadTokens, usage.cacheCreateTokens, usage.outputTokens, costUsd ?? 0, nowMs, id);
+  }
 
-    const session = this.getSession(id)!;
-    return { session, cacheTtlSec, cacheHitRate, costUsd };
+  /**
+   * Bring a subagent's run up to its transcript, and its chat by the difference.
+   * The run is the ledger: reading the transcript again adds nothing. Its usage
+   * event is one per day and grows, so that long runs do not flood the chat.
+   */
+  public recordRunUsage(id: string, totals: Partial<Run>, at: number): { run: Run; delta: UsageDelta | null } | null {
+    const before = this.flow.getRun(id);
+    if (!before) return null;
+    const grown = (key: 'input_tokens' | 'cache_read_tokens' | 'cache_write_tokens' | 'output_tokens') =>
+      (totals[key] ?? before[key]) - before[key];
+    const cost = totals.cost_usd ?? null;
+    const delta: UsageDelta = {
+      inputTokens: grown('input_tokens'), cacheReadTokens: grown('cache_read_tokens'),
+      cacheCreateTokens: grown('cache_write_tokens'), outputTokens: grown('output_tokens'),
+      costUsd: cost === null ? null : cost - (before.cost_usd ?? 0),
+      model: totals.model ?? before.model ?? undefined, isSubagent: true, at,
+    };
+    const changed = delta.inputTokens || delta.cacheReadTokens || delta.cacheCreateTokens || delta.outputTokens;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const run = this.flow.updateRun(id, totals)!;
+      const session = run.session_id && changed ? this.applySessionUsage(run.session_id, delta) : null;
+      if (session) {
+        const { dayStartMs } = formatLocalDate(at);
+        const row = this.db.prepare(`SELECT id, payload_json FROM events WHERE session_id = ? AND kind = 'usage'
+          AND created_at >= ? AND created_at < ? AND json_extract(payload_json, '$.runId') = ?`)
+          .get(run.session_id, dayStartMs, dayStartMs + 86_400_000, id) as { id: number; payload_json: string } | undefined;
+        const old = row && safeJsonParse<UsageEventPayload | null>(row.payload_json, null)?.usage;
+        const sum = old ? {
+          ...delta,
+          inputTokens: old.inputTokens + delta.inputTokens, cacheReadTokens: old.cacheReadTokens + delta.cacheReadTokens,
+          cacheCreateTokens: old.cacheCreateTokens + delta.cacheCreateTokens, outputTokens: old.outputTokens + delta.outputTokens,
+          costUsd: delta.costUsd == null && old.costUsd == null ? null : (old.costUsd ?? 0) + (delta.costUsd ?? 0),
+        } : delta;
+        const payload = { usage: sum, cacheTtlSec: session.cacheTtlSec, cacheHitRate: session.cacheHitRate, runId: id };
+        if (row) this.db.prepare('UPDATE events SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), row.id);
+        else this.appendEvent({ session_id: run.session_id!, kind: 'usage', parent_tool_use_id: run.tool_use_id, payload, created_at: at });
+      }
+      this.db.exec('COMMIT');
+      return { run, delta: changed ? delta : null };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public deleteSession(id: string): boolean {
@@ -973,24 +1113,29 @@ export class RelayDatabase {
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM artifacts WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM needs_you WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM outbox WHERE session_id = ?').run(id);
+    // Runs that belong to a lane stay: they are part of what it cost.
+    this.db.prepare('DELETE FROM runs WHERE session_id = ? AND task_id IS NULL').run(id);
     this.db.prepare("UPDATE tasks SET session_id = NULL, status = CASE WHEN status IN ('running','repairing') THEN 'interrupted' ELSE status END WHERE session_id = ?").run(id);
     return this.deleteSession(id);
   }
 
+  /** Usage stays: a turn taken back was still paid for. */
   public deleteEventsAfter(sessionId: string, maxKeepEventId: number): number {
     const res = this.db
-      .prepare('DELETE FROM events WHERE session_id = ? AND id > ?')
+      .prepare("DELETE FROM events WHERE session_id = ? AND id > ? AND kind <> 'usage'")
       .run(sessionId, maxKeepEventId);
     return Number(res.changes);
   }
 
   public deleteEventsFrom(sessionId: string, fromEventId: number): number {
     const res = this.db
-      .prepare('DELETE FROM events WHERE session_id = ? AND id >= ?')
+      .prepare("DELETE FROM events WHERE session_id = ? AND id >= ? AND kind <> 'usage'")
       .run(sessionId, fromEventId);
     return Number(res.changes);
   }
 
+  /** Usage stays behind: the copy did not spend it. */
   public cloneSessionEvents(
     sourceSessionId: string,
     targetSessionId: string,
@@ -1000,12 +1145,12 @@ export class RelayDatabase {
       typeof upToEventId === 'number' && Number.isFinite(upToEventId)
         ? (this.db
             .prepare(
-              'SELECT kind, parent_tool_use_id, payload_json, created_at FROM events WHERE session_id = ? AND id <= ? ORDER BY id ASC',
+              "SELECT kind, parent_tool_use_id, payload_json, created_at FROM events WHERE session_id = ? AND id <= ? AND kind <> 'usage' ORDER BY id ASC",
             )
             .all(sourceSessionId, upToEventId) as RawRow[])
         : (this.db
             .prepare(
-              'SELECT kind, parent_tool_use_id, payload_json, created_at FROM events WHERE session_id = ? ORDER BY id ASC',
+              "SELECT kind, parent_tool_use_id, payload_json, created_at FROM events WHERE session_id = ? AND kind <> 'usage' ORDER BY id ASC",
             )
             .all(sourceSessionId) as RawRow[]);
     const insertStmt = this.db.prepare(
@@ -1056,10 +1201,10 @@ export class RelayDatabase {
     };
   }
 
-  public transcriptCursor(sessionId: string): { offset: number; through: number } {
+  public transcriptCursor(sessionId: string): { offset: number; through: number; lastUsage?: UsageDelta } {
     const row = this.db.prepare('SELECT transcript_offset FROM sessions WHERE id = ?')
       .get(sessionId) as { transcript_offset: number } | undefined;
-    if (row?.transcript_offset) return { offset: row.transcript_offset, through: 0 };
+    if (row?.transcript_offset) return { offset: row.transcript_offset, through: 0, lastUsage: this.lastRequest(sessionId) };
     // Older databases have no byte cursor. Use timestamps from the transcript,
     // not local wall time (the SSH host's clock may differ).
     const last = this.db.prepare(`SELECT created_at FROM events WHERE session_id = ?
@@ -1068,8 +1213,44 @@ export class RelayDatabase {
     return { offset: 0, through: last?.created_at ?? 0 };
   }
 
+  /** What the newest request has been charged so far; its last lines may still be unread. */
+  private lastRequest(sessionId: string): UsageDelta | undefined {
+    const rows = this.db.prepare(`SELECT payload_json FROM events WHERE session_id = ? AND kind = 'usage'
+      AND json_extract(payload_json, '$.usage.messageId') = (SELECT json_extract(payload_json, '$.usage.messageId') FROM events
+        WHERE session_id = ? AND kind = 'usage' AND json_extract(payload_json, '$.usage.messageId') IS NOT NULL ORDER BY id DESC LIMIT 1)`)
+      .all(sessionId, sessionId) as Array<{ payload_json: string }>;
+    const deltas = rows.map((r) => (JSON.parse(r.payload_json) as UsageEventPayload).usage);
+    if (deltas.length === 0) return undefined;
+    const sum = (key: 'inputTokens' | 'cacheReadTokens' | 'cacheCreateTokens' | 'outputTokens' | 'ephemeral1hTokens') =>
+      deltas.reduce((n, d) => n + (d[key] ?? 0), 0);
+    return {
+      messageId: deltas[0].messageId, inputTokens: sum('inputTokens'), cacheReadTokens: sum('cacheReadTokens'),
+      cacheCreateTokens: sum('cacheCreateTokens'), outputTokens: sum('outputTokens'), ephemeral1hTokens: sum('ephemeral1hTokens'),
+      costUsd: deltas.some((d) => d.costUsd == null) ? null : deltas.reduce((n, d) => n + d.costUsd!, 0),
+    };
+  }
+
   public saveTranscriptOffset(sessionId: string, offset: number): void {
     this.db.prepare('UPDATE sessions SET transcript_offset = ? WHERE id = ?').run(offset, sessionId);
+  }
+
+  public outbox(sessionId: string): MessageOutbox {
+    return {
+      list: () => this.db.prepare('SELECT id, text FROM outbox WHERE session_id = ? ORDER BY seq').all(sessionId)
+        .map((row) => ({ id: String((row as RawRow).id), text: String((row as RawRow).text) })),
+      add: (text) => {
+        const id = randomUUID();
+        this.db.prepare('INSERT INTO outbox (id, session_id, text, created_at) VALUES (?, ?, ?, ?)').run(id, sessionId, text, Date.now());
+        return id;
+      },
+      remove: (id) => { this.db.prepare('DELETE FROM outbox WHERE id = ?').run(id); },
+      clear: () => { this.db.prepare('DELETE FROM outbox WHERE session_id = ?').run(sessionId); },
+    };
+  }
+
+  public hasEventCode(sessionId: string, code: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND kind = 'system'
+      AND json_extract(payload_json, '$.code') = ? LIMIT 1`).get(sessionId, code));
   }
 
   public hasFlowNote(sessionId: string): boolean {
@@ -1198,6 +1379,11 @@ export class RelayDatabase {
         now,
       );
     return this.getNeedsYou(id)!;
+  }
+
+  public updateNeedsYouPayload(id: string, payload: Record<string, unknown>): NeedsYouItem | null {
+    this.db.prepare('UPDATE needs_you SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), id);
+    return this.getNeedsYou(id);
   }
 
   public resolveNeedsYou(
@@ -1524,9 +1710,8 @@ export class RelayDatabase {
 
   // ---- Startup Reconciliation (0-Token, never auto-rerun) ----
 
-  public reconcileOnStartup(): ReconcileResult {
-    const now = Date.now();
-
+  /** `mayStillRun`: CLIs that go on without Relay. Whoever looks for them calls `interruptLost` when one is gone. */
+  public reconcileOnStartup(mayStillRun: (session: Session) => boolean = () => false): ReconcileResult {
     // Earlier native runners stayed "running" after a completed Claude turn.
     this.db.exec(`UPDATE sessions SET status = 'idle' WHERE status = 'running'
       AND runner_mode = 'native' AND agent_cli = 'claude' AND task_id IS NULL
@@ -1534,66 +1719,72 @@ export class RelayDatabase {
            WHERE session_id = sessions.id AND kind IN ('user','assistant','tool_use','tool_result')
            AND parent_tool_use_id IS NULL ORDER BY id DESC LIMIT 1) = 'end_turn'`);
 
-    const runningSessionRows = this.db
-      .prepare("SELECT * FROM sessions WHERE status = 'running'")
-      .all() as RawRow[];
-    const runningSessions = runningSessionRows.map(mapSession);
-
-    const activeTaskRows = this.db
-      .prepare("SELECT * FROM tasks WHERE status IN ('running', 'repairing', 'verifying')")
-      .all() as RawRow[];
-    const activeTasks = activeTaskRows.map(mapTask);
-
-    if (runningSessions.length > 0) {
-      this.db
-        .prepare(
-          "UPDATE sessions SET status = 'interrupted', active_subagents = 0, updated_at = ? WHERE status = 'running'",
-        )
-        .run(now);
-      for (const s of runningSessions) {
-        this.appendEvent({
-          session_id: s.id,
-          kind: 'system',
-          payload: {
-            level: 'warn',
-            code: 'DAEMON_RESTART_INTERRUPTED',
-            message: '检测到服务重启，原运行中会话已标记为 interrupted 并保留现场（不会自动重跑）。',
-          },
-          created_at: now,
-        });
-      }
-    }
-
-    if (activeTasks.length > 0) {
-      this.db
-        .prepare(
-          "UPDATE tasks SET status = 'interrupted', updated_at = ? WHERE status IN ('running', 'repairing', 'verifying')",
-        )
-        .run(now);
-      for (const t of activeTasks) {
-        this.createNeedsYou({
-          session_id: t.session_id ?? `task:${t.id}`,
-          task_id: t.id,
-          kind: 'blocked',
-          title: `任务因服务重启中断：${t.title}`,
-          payload: {
-            reason: 'daemon_restart_reconcile',
-            previousStatus: t.status,
-            worktreePath: t.worktree_path,
-            branchName: t.branch_name,
-          },
-        });
-      }
-    }
-
-    const interruptedSessions = runningSessions
-      .map((s) => this.getSession(s.id))
-      .filter((s): s is Session => s !== null);
-    const interruptedTasks = activeTasks
-      .map((t) => this.getTask(t.id))
-      .filter((t): t is Task => t !== null);
-
+    const interruptedSessions = (this.db.prepare("SELECT * FROM sessions WHERE status = 'running'").all() as RawRow[])
+      .map(mapSession).filter((s) => !mayStillRun(s))
+      .map((s) => this.interruptSession(s.id));
+    // Lanes with a block_index are resumed by the flow engine.
+    const interruptedTasks = (this.db
+      .prepare("SELECT * FROM tasks WHERE status IN ('running', 'repairing', 'verifying') AND block_index IS NULL").all() as RawRow[])
+      .map(mapTask)
+      .filter((t) => {
+        // Checks run inside Relay and never survive it.
+        const session = t.status !== 'verifying' && t.session_id ? this.getSession(t.session_id) : null;
+        return !session || !mayStillRun(session);
+      })
+      .map((t) => this.interruptTask(t).task);
     return { interruptedSessions, interruptedTasks };
+  }
+
+  /** The CLI behind this chat did not survive after all. */
+  public interruptLost(sessionId: string): { session: Session | null; tasks: Task[]; needsYou: NeedsYouItem[] } {
+    const current = this.getSession(sessionId);
+    const session = current?.status === 'running' ? this.interruptSession(sessionId) : current;
+    const done = (this.db
+      .prepare("SELECT * FROM tasks WHERE session_id = ? AND status IN ('running', 'repairing') AND block_index IS NULL").all(sessionId) as RawRow[])
+      .map((row) => this.interruptTask(mapTask(row)));
+    return { session, tasks: done.map((x) => x.task), needsYou: done.map((x) => x.needsYou) };
+  }
+
+  /** Chats whose CLI may be in the middle of something. */
+  public listUnfinishedSessions(): Session[] {
+    return (this.db.prepare(`SELECT * FROM sessions WHERE archived = 0 AND runner_mode = 'native' AND (
+        status IN ('running', 'needs_you') OR active_subagents > 0
+        OR id IN (SELECT session_id FROM outbox)
+        OR id IN (SELECT session_id FROM tasks WHERE status IN ('running', 'repairing')))
+      ORDER BY updated_at DESC`).all() as RawRow[]).map(mapSession);
+  }
+
+  private interruptSession(id: string): Session {
+    const now = Date.now();
+    this.db.prepare("UPDATE sessions SET status = 'interrupted', active_subagents = 0, updated_at = ? WHERE id = ?").run(now, id);
+    this.appendEvent({
+      session_id: id,
+      kind: 'system',
+      payload: {
+        level: 'warn',
+        code: 'DAEMON_RESTART_INTERRUPTED',
+        message: '检测到服务重启，原运行中会话已标记为 interrupted 并保留现场（不会自动重跑）。',
+      },
+      created_at: now,
+    });
+    return this.getSession(id)!;
+  }
+
+  private interruptTask(t: Task): { task: Task; needsYou: NeedsYouItem } {
+    this.db.prepare("UPDATE tasks SET status = 'interrupted', updated_at = ? WHERE id = ?").run(Date.now(), t.id);
+    const needsYou = this.createNeedsYou({
+      session_id: t.session_id ?? `task:${t.id}`,
+      task_id: t.id,
+      kind: 'blocked',
+      title: `任务因服务重启中断：${t.title}`,
+      payload: {
+        reason: 'daemon_restart_reconcile',
+        previousStatus: t.status,
+        worktreePath: t.worktree_path,
+        branchName: t.branch_name,
+      },
+    });
+    return { task: this.getTask(t.id)!, needsYou };
   }
 
   // ---- Insights Aggregation (0-Token invariant) ----
@@ -1618,7 +1809,7 @@ export class RelayDatabase {
       projectId
         ? this.db
             .prepare(
-              `SELECT e.* FROM events e
+              `SELECT e.*, s.model AS session_model FROM events e
                INNER JOIN sessions s ON s.id = e.session_id
                WHERE e.kind = 'usage' AND e.created_at >= ? AND s.project_id = ?
                ORDER BY e.id ASC`,
@@ -1626,9 +1817,10 @@ export class RelayDatabase {
             .all(dayStartMs, projectId)
         : this.db
             .prepare(
-              `SELECT * FROM events
-               WHERE kind = 'usage' AND created_at >= ?
-               ORDER BY id ASC`,
+              `SELECT e.*, s.model AS session_model FROM events e
+               LEFT JOIN sessions s ON s.id = e.session_id
+               WHERE e.kind = 'usage' AND e.created_at >= ?
+               ORDER BY e.id ASC`,
             )
             .all(dayStartMs)
     ) as RawRow[];
@@ -1642,57 +1834,42 @@ export class RelayDatabase {
     let subagentTokens = 0;
     let repairTokens = 0;
 
-    if (usageEventRows.length > 0) {
-      for (const row of usageEventRows) {
-        const ev = mapEvent<Partial<UsageEventPayload> & Partial<UsageDelta>>(row);
-        const delta: UsageDelta | null = ev.payload.usage
-          ? ev.payload.usage
-          : typeof ev.payload.inputTokens === 'number'
-            ? {
-                inputTokens: ev.payload.inputTokens,
-                outputTokens: ev.payload.outputTokens ?? 0,
-                cacheReadTokens: ev.payload.cacheReadTokens ?? 0,
-                cacheCreateTokens: ev.payload.cacheCreateTokens ?? 0,
-                ephemeral1hTokens: ev.payload.ephemeral1hTokens,
-                ephemeral5mTokens: ev.payload.ephemeral5mTokens,
-                costUsd: ev.payload.costUsd,
-                isSubagent: ev.payload.isSubagent,
-                isRepair: ev.payload.isRepair,
-              }
-            : null;
-        if (!delta) continue;
+    for (const row of usageEventRows) {
+      const ev = mapEvent<Partial<UsageEventPayload> & Partial<UsageDelta>>(row);
+      const delta: UsageDelta | null = ev.payload.usage
+        ? ev.payload.usage
+        : typeof ev.payload.inputTokens === 'number'
+          ? {
+              inputTokens: ev.payload.inputTokens,
+              outputTokens: ev.payload.outputTokens ?? 0,
+              cacheReadTokens: ev.payload.cacheReadTokens ?? 0,
+              cacheCreateTokens: ev.payload.cacheCreateTokens ?? 0,
+              ephemeral1hTokens: ev.payload.ephemeral1hTokens,
+              ephemeral5mTokens: ev.payload.ephemeral5mTokens,
+              costUsd: ev.payload.costUsd,
+              isSubagent: ev.payload.isSubagent,
+              isRepair: ev.payload.isRepair,
+            }
+          : null;
+      if (!delta) continue;
 
-        inputTokens += delta.inputTokens;
-        outputTokens += delta.outputTokens;
-        cacheReadTokens += delta.cacheReadTokens;
-        cacheCreateTokens += delta.cacheCreateTokens;
-        estimatedCostUsd += estimateUsageCostUsd(delta);
+      inputTokens += delta.inputTokens;
+      outputTokens += delta.outputTokens;
+      cacheReadTokens += delta.cacheReadTokens;
+      cacheCreateTokens += delta.cacheCreateTokens;
+      estimatedCostUsd += deltaCostUsd(delta, asNullableString(row.session_model)) ?? 0;
 
-        const eventTotal =
-          delta.inputTokens +
-          delta.outputTokens +
-          delta.cacheReadTokens +
-          delta.cacheCreateTokens;
-        if (delta.isRepair) {
-          repairTokens += eventTotal;
-        } else if (delta.isSubagent || ev.parent_tool_use_id != null) {
-          subagentTokens += eventTotal;
-        } else {
-          mainSessionTokens += eventTotal;
-        }
-      }
-    } else if (todaySessions.length > 0) {
-      for (const s of todaySessions) {
-        inputTokens += s.total_input_tokens;
-        outputTokens += s.total_output_tokens;
-        cacheReadTokens += s.total_cache_read;
-        cacheCreateTokens += s.total_cache_create;
-        estimatedCostUsd += s.total_cost_usd;
-        mainSessionTokens +=
-          s.total_input_tokens +
-          s.total_output_tokens +
-          s.total_cache_read +
-          s.total_cache_create;
+      const eventTotal =
+        delta.inputTokens +
+        delta.outputTokens +
+        delta.cacheReadTokens +
+        delta.cacheCreateTokens;
+      if (delta.isRepair) {
+        repairTokens += eventTotal;
+      } else if (delta.isSubagent || ev.parent_tool_use_id != null) {
+        subagentTokens += eventTotal;
+      } else {
+        mainSessionTokens += eventTotal;
       }
     }
 
@@ -1718,7 +1895,7 @@ export class RelayDatabase {
     }
 
     const activeSubagents = todaySessions.reduce(
-      (sum, s) => sum + (s.status === 'running' ? s.active_subagents : 0),
+      (sum, s) => sum + s.active_subagents,
       0,
     );
 

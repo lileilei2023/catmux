@@ -3,6 +3,7 @@ import { messageKey, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
 import type {
   GateReport,
+  NeedsYouItem,
   NeedsYouResolution,
   NewArtifactNotice,
   NewNeedsYouRequest,
@@ -11,18 +12,34 @@ import type {
   RunnerAdapter,
   RunnerCallbacks,
   Session,
+  SessionEvent,
   SessionStatus,
+  StartSessionInput,
   UsageDelta,
   UsageEventPayload,
 } from '@relay/shared';
 import type { RelayDatabase } from '../db/database.js';
+import { MockRunner } from '../runners/mock.js';
+import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
+import { ToolChecker } from '../runners/tools.js';
+import { shellExec } from '../runners/tmux.js';
+import { cutTranscript, isInterruptNote, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
+import { GitStates } from '../git/state.js';
 import { RunnerComplianceError, type RunnerRegistry } from '../runners/registry.js';
 import type { ExecRemoteCommandOptions } from '../runners/remote/index.js';
+import { LimitsTracker } from '../runners/limits.js';
+import { SubagentTracker } from '../runners/subagents.js';
 import type { CronScheduler } from '../scheduler/cron.js';
+import type { FlowEngine } from '../scheduler/engine.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
+
+/** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
+const FRESH_REQUEST_MS = 3000;
+
+const TURN_KINDS = new Set(['user', 'assistant', 'tool_use', 'tool_result']);
 
 interface PendingNeedsYouEntry {
   sessionId: string;
@@ -41,19 +58,32 @@ export class RouteContext {
   public readonly runGateFn?: (input: VerificationGateInput) => Promise<GateReport>;
   public readonly ghExec?: GhExecFn;
   public readonly gitRunner?: CommandRunner;
+  public readonly tools: ToolChecker;
+  /** Where Claude keeps transcripts, when not ~/.claude/projects. */
+  public readonly claudeProjectsRoot?: string;
 
   public orchestrator!: TaskOrchestrator;
   public cronScheduler!: CronScheduler;
+  public engine!: FlowEngine;
 
   private static readonly TERMINAL_BUFFER_MAX_BYTES = 64 * 1024;
   /** SSH startup or a queued message can delay the transcript's echo by minutes. */
   private static readonly USER_EVENT_DEDUP_WINDOW_MS = 10 * 60_000;
 
   public readonly flow: ConversationFlow = new ConversationFlow(this);
+  public readonly subagents: SubagentTracker = new SubagentTracker(this);
+  public readonly limits: LimitsTracker;
+  public readonly git: GitStates;
   public isClosed = false;
   /** User events whose transcript echo has been seen (or that came from it). */
   private readonly echoed = new Set<number>();
   private readonly startingSessions = new Map<string, Promise<void>>();
+
+  public readonly menus: MenuWatcher = new MenuWatcher(this);
+  /** What a chat was doing when a question came up; it goes back to that. */
+  private readonly beforeAsk = new Map<string, SessionStatus>();
+  /** Chats whose settings changed while their CLI ran with the old ones. */
+  private readonly outdated = new Set<string>();
 
   private readonly activeSessions = new Set<string>();
   private readonly pendingNeedsYou = new Map<string, PendingNeedsYouEntry>();
@@ -82,6 +112,7 @@ export class RouteContext {
     runGateFn?: (input: VerificationGateInput) => Promise<GateReport>;
     ghExec?: GhExecFn;
     gitRunner?: CommandRunner;
+    claudeProjectsRoot?: string;
   }) {
     this.db = params.db;
     this.sse = params.sse;
@@ -94,9 +125,14 @@ export class RouteContext {
     this.runGateFn = params.runGateFn;
     this.ghExec = params.ghExec;
     this.gitRunner = params.gitRunner;
+    this.claudeProjectsRoot = params.claudeProjectsRoot;
+    this.tools = new ToolChecker(params.remoteSshOpts);
+    this.limits = new LimitsTracker(this);
+    this.git = new GitStates(this);
   }
 
-  public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler): void {
+  public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler, engine: FlowEngine): void {
+    this.engine = engine;
     this.orchestrator = orchestrator;
     this.cronScheduler = cronScheduler;
   }
@@ -151,32 +187,34 @@ export class RouteContext {
     return worktree ? { ...session, cwd: worktree } : session;
   }
 
+  private startInput(session: Session, remoteHost: RemoteHost | null): StartSessionInput {
+    return {
+      sessionId: session.id,
+      cwd: session.cwd,
+      remoteHost,
+      agentCli: session.agent_cli ?? remoteHost?.default_agent ?? 'claude',
+      model: session.model ?? null,
+      effort: session.effort ?? 'default',
+      fastMode: session.fast_mode ?? false,
+      permissionMode: session.permission_mode ?? undefined,
+      claudeSessionId: session.claude_session_id ?? undefined,
+      retryFailedStart: Boolean(remoteHost && session.last_active_at === null),
+    };
+  }
+
   /** Start or resume the CLI behind a session; concurrent callers share one start. */
   public async ensureStarted(
     session: Session,
     resolved = this.resolveRunnerForSession(session),
   ): Promise<void> {
-    if (this.isSessionActive(session.id)) return;
     const pending = this.startingSessions.get(session.id);
     if (pending) return pending;
+    if (this.outdated.has(session.id) && !this.isBusy(session.id)) await this.endCli(session);
+    if (this.isSessionActive(session.id)) return;
     const { runner, remoteHost } = resolved;
     const start = async () => {
       this.clearTerminalBuffer(session.id);
-      const { claudeSessionId } = await runner.start(
-        {
-          sessionId: session.id,
-          cwd: session.cwd,
-          remoteHost,
-          agentCli: session.agent_cli ?? remoteHost?.default_agent ?? 'claude',
-          model: session.model ?? null,
-          effort: session.effort ?? 'default',
-          fastMode: session.fast_mode ?? false,
-          permissionMode: session.permission_mode ?? undefined,
-          claudeSessionId: session.claude_session_id ?? undefined,
-          retryFailedStart: Boolean(remoteHost && session.last_active_at === null),
-        },
-        this.createRunnerCallbacks(session),
-      );
+      const { claudeSessionId } = await runner.start(this.startInput(session, remoteHost), this.createRunnerCallbacks(session));
       this.markSessionActive(session.id);
       if (claudeSessionId && claudeSessionId !== session.claude_session_id) {
         const updated = this.db.updateSession(session.id, { claude_session_id: claudeSessionId });
@@ -186,6 +224,200 @@ export class RouteContext {
     const work = start().finally(() => this.startingSessions.delete(session.id));
     this.startingSessions.set(session.id, work);
     return work;
+  }
+
+  private isBusy(sessionId: string): boolean {
+    const now = this.db.getSession(sessionId);
+    return Boolean(now && (now.status === 'running' || now.active_subagents > 0));
+  }
+
+  /** Ends the CLI for good, attached or not. */
+  public async endCli(session: Session): Promise<void> {
+    this.outdated.delete(session.id);
+    const runner = this.getRunnerForSession(session);
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    try {
+      if (runner && this.isSessionActive(session.id)) await runner.dispose(session.id);
+      else if (session.claude_session_id || session.last_active_at !== null) await runner?.end?.(session.id, host);
+    } catch {
+      // The CLI may already be gone.
+    }
+    this.markSessionInactive(session.id);
+  }
+
+  /** Like endCli, without waiting long for an executor that is out of reach; it goes on trying. */
+  public async endCliSoon(session: Session): Promise<void> {
+    await Promise.race([this.endCli(session), new Promise((resolve) => { setTimeout(resolve, 3000).unref(); })]);
+    this.markSessionInactive(session.id);
+  }
+
+  /** New model or permissions only reach a CLI when it starts; never cut off a turn for that. */
+  public async applySettings(session: Session): Promise<void> {
+    if (this.isSessionActive(session.id) && !this.isBusy(session.id)) await this.endCli(session);
+    else this.outdated.add(session.id);
+  }
+
+  /** Back to a CLI that went on without Relay. Never starts one. */
+  public async reattach(session: Session): Promise<void> {
+    if (this.isSessionActive(session.id) || this.startingSessions.has(session.id)) return;
+    const { runner, remoteHost } = this.resolveRunnerForSession(session);
+    if (!runner.persistent || !runner.reattach) return;
+    this.markSessionActive(session.id);
+    this.clearTerminalBuffer(session.id);
+    const callbacks = this.createRunnerCallbacks(session);
+    const { onStatus } = callbacks;
+    let lost = false;
+    callbacks.onStatus = (status, detail) => {
+      if (status === 'interrupted' && !lost) {
+        lost = true;
+        const { tasks, needsYou } = this.db.interruptLost(session.id);
+        for (const data of tasks) this.sse.broadcast({ type: 'task', data });
+        for (const data of needsYou) this.sse.broadcast({ type: 'needs_you', data });
+        // Nothing was going on: the next message simply resumes the conversation.
+        if (this.db.getSession(session.id)?.status === 'idle') {
+          this.markSessionInactive(session.id);
+          return;
+        }
+      }
+      onStatus(status, detail);
+    };
+    try {
+      if (await runner.reattach(this.startInput(session, remoteHost), callbacks) === 'gone') this.markSessionInactive(session.id);
+    } catch {
+      this.markSessionInactive(session.id);
+      callbacks.onStatus('interrupted');
+    }
+  }
+
+  /** After a restart: one at a time per executor, so that sshd is not flooded. */
+  public async reattachUnfinished(): Promise<void> {
+    const byHost = new Map<string, Session[]>();
+    for (const session of this.db.listUnfinishedSessions()) {
+      const key = session.remote_host_id ?? '';
+      byHost.set(key, [...(byHost.get(key) ?? []), session]);
+    }
+    const work = [...byHost].map(async ([, sessions]) => {
+      for (const session of sessions) {
+        if (this.isClosed) return;
+        const now = this.db.getSession(session.id);
+        if (now) await this.reattach(now).catch(() => {});
+      }
+    });
+    // Local ones answer at once; the others must not hold up the start.
+    const local = [...byHost.keys()].indexOf('');
+    if (local >= 0) await work[local];
+  }
+
+  /**
+   * A copy of the chat's Claude conversation that ends at `at` (see cutPoint),
+   * under a new id. Nothing changes when it throws.
+   */
+  public async cutConversation(
+    session: Session, events: SessionEvent[], at: SessionEvent | null, newCwd?: string,
+  ): Promise<CutResult | 'unchanged'> {
+    const runner = this.getRunnerForSession(session);
+    if (!session.claude_session_id || runner instanceof MockRunner) return { claudeSessionId: null, offset: 0 };
+    if (session.agent_cli && session.agent_cli !== 'claude') {
+      throw Object.assign(new Error(`${session.agent_cli} 的对话记录不支持截断，没有改动`), { statusCode: 409 });
+    }
+    // Still waiting to be sent: Claude never saw it.
+    if (at?.kind === 'user' && at === events.filter((e) => e.kind === 'user').at(-1)) {
+      const waiting = this.db.outbox(session.id).list();
+      if (waiting.some((x) => messageKey(x.text) === messageKey(String(at.payload.text)))) return 'unchanged';
+    }
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    return cutTranscript(shellExec(host, this.remoteSshOpts), {
+      cwd: session.cwd, claudeSessionId: session.claude_session_id, projectsRoot: this.claudeProjectsRoot, newCwd,
+    }, { events, at });
+  }
+
+  /** A clear reason when the executor lacks the command this chat needs, else null. */
+  public async missingCli(session: Pick<Session, 'runner_mode' | 'remote_host_id'>, agentCli: string): Promise<string | null> {
+    if (!this.getRunnerForSession(session)?.needsCli) return null;
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    const bin = (agentCli === 'codex' ? host?.codex_bin : agentCli === 'agy' ? host?.agy_bin : host?.claude_bin)
+      || (agentCli === 'custom' ? 'claude' : agentCli);
+    if (!(await this.tools.isMissing(host, bin))) return null;
+    return `${host ? `执行机「${host.name}」` : '这台机器'}上找不到 ${bin} 命令，开不了对话。请先装好它${host ? '，或在执行机设置里填写完整路径' : ''}。`;
+  }
+
+  /** What Claude did next tells whether a question was answered in the terminal. */
+  private followClaude(session: Session, event: SessionEvent): void {
+    if (event.parent_tool_use_id) return;
+    if (event.kind === 'user' && isInterruptNote(String(event.payload.text ?? ''))) {
+      // An interrupted turn has no end of its own. Unless the user has gone on already, the chat is idle.
+      const newer = this.db.listEvents(session.id, { limit: 50 }).some((e) => e.kind === 'user' && e.id !== event.id && e.created_at > event.created_at);
+      const now = this.db.getSession(session.id);
+      if (newer || (now?.status !== 'running' && now?.status !== 'needs_you')) return;
+      this.beforeAsk.set(session.id, 'idle');
+      this.closeRequests(session.id, this.askedByChat(session.id));
+      if (now.status === 'running') this.setStatus(session.id, 'idle');
+    } else if (event.kind === 'tool_result') {
+      const open = this.askedByChat(session.id).filter((x) => x.payload.toolName);
+      if (!open.length) return;
+      const use = this.db.listEvents(session.id, { limit: 500 }).find((e) => e.kind === 'tool_use' && e.payload.toolUseId === event.payload.toolUseId);
+      const asked = open.find((x) => x.payload.toolName === use?.payload.name && JSON.stringify(x.payload.toolInput) === JSON.stringify(use?.payload.input));
+      if (asked) this.closeRequests(session.id, [asked]);
+    }
+  }
+
+  /** Open questions of the chat's own turn; a subagent's stay open when that turn ends. */
+  private askedByChat(sessionId: string): NeedsYouItem[] {
+    return this.db.listNeedsYou({ sessionId, status: 'pending' }).filter((x) => x.payload.hookEvent && !x.payload.agentId);
+  }
+
+  /** The newest thing said in the chat is a finished reply. */
+  private turnIsOver(sessionId: string): boolean {
+    const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
+    const stop = last?.kind === 'assistant' ? last.payload.stopReason : null;
+    return typeof stop === 'string' && stop !== 'tool_use' && stop !== 'pause_turn';
+  }
+
+  private setStatus(sessionId: string, status: SessionStatus): void {
+    const data = this.db.updateSession(sessionId, { status });
+    if (data) this.sse.broadcast({ type: 'session', data });
+  }
+
+  /**
+   * The turn went on or ended while a question is open. That can be news of an
+   * earlier turn, or the question is a background subagent's: it stays open then.
+   */
+  private stillAsking(sessionId: string, status: SessionStatus): boolean {
+    const open = this.db.listNeedsYou({ sessionId, status: 'pending' }).filter(isAsked);
+    const over = status !== 'idle' && status !== 'running';
+    const settled = open.filter((x) => over || (status === 'idle' && !(this.menus.showing(sessionId) || x.payload.agentId || Date.now() - x.created_at < FRESH_REQUEST_MS)));
+    this.closeRequests(sessionId, settled, true);
+    if (settled.length < open.length) this.menus.touch(sessionId);
+    return settled.length < open.length;
+  }
+
+  /** The chat waits for a decision; remember what to go back to. */
+  public holdForAnswer(sessionId: string): void {
+    const now = this.db.getSession(sessionId);
+    if (!now || now.status === 'needs_you') return;
+    this.beforeAsk.set(sessionId, now.status);
+    this.setStatus(sessionId, 'needs_you');
+  }
+
+  /** Nothing is left to answer. */
+  public releaseAnswer(sessionId: string): void {
+    const now = this.db.getSession(sessionId);
+    if (now?.status !== 'needs_you' || this.db.listNeedsYou({ sessionId, status: 'pending' }).some(isAsked)) return;
+    // Unknown after a restart: a finished reply at the end means idle.
+    const before = this.beforeAsk.get(sessionId) ?? (this.turnIsOver(sessionId) ? 'idle' : 'running');
+    this.beforeAsk.delete(sessionId);
+    this.setStatus(sessionId, before);
+  }
+
+  /** Questions settled without Relay, in the terminal or because the turn ended. */
+  public closeRequests(sessionId: string, items: NeedsYouItem[], another = false): void {
+    for (const item of items) {
+      const resolution: NeedsYouResolution = { decision: 'dismiss', note: '已在终端处理' };
+      const data = this.db.resolveNeedsYou(item.id, resolution, 'dismissed');
+      if (data) this.sse.broadcast({ type: 'needs_you', data });
+      this.resolvePendingNeedsYou(item.id, resolution);
+    }
+    if (!another) this.releaseAnswer(sessionId);
   }
 
   /** Send a message Relay wrote into an existing chat, visibly marked as such. */
@@ -205,6 +437,8 @@ export class RouteContext {
 
   public markSessionActive(sessionId: string): void {
     this.activeSessions.add(sessionId);
+    this.subagents.scan(sessionId);
+    this.limits.look(sessionId);
   }
 
   public markSessionInactive(sessionId: string): void {
@@ -237,6 +471,7 @@ export class RouteContext {
   }
 
   public clearTerminalBuffer(sessionId: string): void {
+    this.menus.forget(sessionId);
     this.terminalBuffer.delete(sessionId);
     this.screens.get(sessionId)?.dispose();
     this.screens.delete(sessionId);
@@ -279,12 +514,18 @@ export class RouteContext {
 
     return {
       transcriptCursor: session.claude_session_id ? this.db.transcriptCursor(sessionId) : undefined,
-      onTranscriptOffset: offset => this.db.saveTranscriptOffset(sessionId, offset),
+      // While Relay closes nothing is taken in: what the next start has not read, it will act on.
+      onTranscriptOffset: offset => { if (!this.isClosed) this.db.saveTranscriptOffset(sessionId, offset); },
+      outbox: this.db.outbox(sessionId),
       onEvent: (event: NormalizedEvent) => {
-        if (!this.db.getSession(sessionId)) return;
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         // Native observers report usage both as a delta and as a display event.
         // onUsage below persists and broadcasts the canonical record.
         if (session.runner_mode === 'native' && event.kind === 'usage') return;
+        // The question itself is on screen as a card with its options.
+        if (event.payload?.code === 'cli_waiting_for_confirmation' &&
+            this.db.listNeedsYou({ status: 'pending', sessionId }).length) return;
+        if (event.payload?.code === 'cli_not_persistent' && this.db.hasEventCode(sessionId, 'cli_not_persistent')) return;
         if (event.kind === 'user') {
           const key = typeof event.payload?.text === 'string' ? messageKey(event.payload.text) : '';
           if (key.length > 0) {
@@ -292,7 +533,8 @@ export class RouteContext {
             const sent = this.db.listEvents(sessionId, { limit: 200 }).find((e) =>
               e.kind === 'user' && !this.echoed.has(e.id) &&
               typeof e.payload?.text === 'string' && messageKey(e.payload.text) === key &&
-              Math.abs(eventTs - e.created_at) <= RouteContext.USER_EVENT_DEDUP_WINDOW_MS);
+              // Without a restart in between, `echoed` is complete and the wait can be as long as it likes.
+              (e.created_at >= this.startedAt || Math.abs(eventTs - e.created_at) <= RouteContext.USER_EVENT_DEDUP_WINDOW_MS));
             if (sent) {
               this.echoed.add(sent.id);
               return;
@@ -309,12 +551,17 @@ export class RouteContext {
         });
         if (event.kind === 'user') this.echoed.add(saved.id);
         this.sse.broadcast({ type: 'event', data: saved });
+        if (session.runner_mode === 'native') this.followClaude(session, saved);
+        this.subagents.observe(sessionId, saved);
         if (event.kind === 'assistant' && !event.parentToolUseId && typeof event.payload.text === 'string') {
           this.flow.observe(sessionId, event.payload.text);
         }
       },
 
       onUsage: (usage: UsageDelta) => {
+        if (this.isClosed) return;
+        // A fork's transcript starts with a copy of the parent's, already paid for there.
+        if (session.parent_session_id && usage.at && usage.at < session.created_at) return;
         const result = this.db.applySessionUsage(sessionId, usage);
         if (!result) return;
         const usagePayload: UsageEventPayload = {
@@ -326,6 +573,7 @@ export class RouteContext {
           session_id: sessionId,
           kind: 'usage',
           payload: usagePayload as unknown as Record<string, unknown>,
+          created_at: usage.at,
         });
         this.sse.broadcast({ type: 'event', data: savedEvent });
         this.sse.broadcast({ type: 'session', data: result.session });
@@ -340,6 +588,23 @@ export class RouteContext {
       },
 
       onNeedsYou: (req: NewNeedsYouRequest): Promise<NeedsYouResolution> => {
+        if (session.runner_mode === 'native') this.menus.touch(sessionId);
+        if (req.payload.hookEvent === 'PermissionRequest') {
+          const { agentId, agentType } = req.payload;
+          const run = agentId ? this.db.flow.listRuns({ sessionId }).find((r) => r.external_id === agentId) : undefined;
+          const agent = agentId ? `子代理${run?.title ? `「${run.title}」` : agentType ? ` ${String(agentType)}` : ''}` : null;
+          const about = describeRequest(req.payload.toolName as string | undefined, (req.payload.toolInput ?? {}) as Record<string, unknown>, agent);
+          const summary = [agent && `来自${agent}`, about.prompt].filter(Boolean).join('\n');
+          req = {
+            ...req, title: about.title, kind: about.kind,
+            payload: { ...req.payload, summary, ...(about.options?.length ? { reason: 'terminal_menu', prompt: summary, options: about.options } : {}) },
+          };
+        }
+        // Claude announces one permission twice: the request, then a notification.
+        if (req.payload.hookEvent === 'Notification' && req.kind === 'permission' &&
+            this.db.listNeedsYou({ sessionId, status: 'pending', kind: 'permission' }).length) {
+          return new Promise(() => {});
+        }
         const item = this.db.createNeedsYou({
           session_id: req.sessionId || sessionId,
           task_id: req.taskId ?? this.db.getSession(sessionId)?.task_id ?? null,
@@ -347,10 +612,7 @@ export class RouteContext {
           title: req.title,
           payload: req.payload,
         });
-        const updatedSession = this.db.updateSession(sessionId, { status: 'needs_you' });
-        if (updatedSession) {
-          this.sse.broadcast({ type: 'session', data: updatedSession });
-        }
+        this.holdForAnswer(sessionId);
         this.sse.broadcast({ type: 'needs_you', data: item });
 
         return new Promise<NeedsYouResolution>((resolve) => {
@@ -359,15 +621,18 @@ export class RouteContext {
       },
 
       onStatus: (status: SessionStatus, detail?: string) => {
+        if (this.isClosed) return;
+        // The hook can arrive when the next message is already on its way. The
+        // transcript says for certain which turn ended.
+        if (detail === 'claude_stop' && !this.turnIsOver(sessionId)) return;
         if (status === 'done' || status === 'error' || status === 'interrupted') {
           this.markSessionInactive(sessionId);
         }
-        const updated = this.db.updateSession(sessionId, {
-          status,
-        });
-        if (updated) {
-          this.sse.broadcast({ type: 'session', data: updated });
-        }
+        const waiting = status !== 'needs_you' && session.runner_mode === 'native' && this.db.getSession(sessionId)?.status === 'needs_you' && this.stillAsking(sessionId, status);
+        if (waiting) this.beforeAsk.set(sessionId, status);
+        else if (status === 'needs_you') this.holdForAnswer(sessionId);
+        else this.setStatus(sessionId, status);
+        this.engine.sessionStatus(sessionId, status);
         if (detail && status === 'error') {
           const ev = this.db.appendEvent({
             session_id: sessionId,
@@ -377,7 +642,7 @@ export class RouteContext {
           this.sse.broadcast({ type: 'event', data: ev });
         }
         if (status === 'idle' || (status === 'done' && session.runner_mode === 'api_sdk')) {
-          void this.flow.settle(sessionId);
+          this.flow.settle(sessionId);
         }
       },
 
@@ -388,6 +653,7 @@ export class RouteContext {
           type: 'terminal',
           data: { sessionId, data: chunk, sequence, stream: 'pty' },
         });
+        if (session.runner_mode === 'native') this.menus.touch(sessionId);
       },
 
       onArtifact: (notice: NewArtifactNotice) => {
@@ -402,7 +668,10 @@ export class RouteContext {
         this.sse.broadcast({ type: 'artifact', data: artifact });
       },
 
+      onTaskNotice: (notice) => this.subagents.notice(sessionId, notice),
+
       onSubagentCount: (activeSubagents: number) => {
+        if (this.subagents.follows(session)) return;
         const updated = this.db.updateSession(sessionId, {
           active_subagents: Math.max(0, activeSubagents),
         });

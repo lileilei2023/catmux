@@ -1,0 +1,950 @@
+// Walks lanes and trains through the blocks of their pipeline. All of it is
+// plain code: no model is asked what to do next. Progress lives in the database
+// (block_index, runs, outbox), so a restart goes on from the same block.
+
+import { randomUUID } from 'node:crypto';
+import {
+  BLOCK_INFO,
+  MAX_STRIKE_RETRIES,
+  buildLaneContinuePrompt,
+  buildLanesPrompt,
+  pipelineIdForTemplate,
+  planLanes,
+  type FlowItem,
+  type GateReport,
+  type Item,
+  type ItemUsage,
+  type LaneBrief,
+  type NeedsYouItem,
+  type Pipeline,
+  type PipelineBlock,
+  type PlannedItem,
+  type Project,
+  type PullRequest,
+  type RemoteHost,
+  type ReportedItem,
+  type ReviewResult,
+  type Run,
+  type Session,
+  type Task,
+  type TaskContext,
+  type TaskStatus,
+  type Train,
+} from '@relay/shared';
+import type { OutboxEntry } from '../db/flow-store.js';
+import { runVerificationGate } from '../gate/index.js';
+import { execCommand, execGit, githubAccess, type CommandRunner, type GitHubAccess } from '../git/index.js';
+import { projectRunner, remoteGate } from '../git/remote.js';
+import type { RouteContext } from '../routes/context.js';
+import { hostExec, type HostExec } from '../runners/detached.js';
+import { pollCodex, startCodex } from '../runners/codex-exec.js';
+import { laneUsage } from '../usage/items.js';
+import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
+import type { CodexRunner, Outcome } from './blocks/types.js';
+import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
+import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
+import { finishTrain, pollPullRequests } from './finish.js';
+
+/** Lanes the engine keeps moving; any other status waits for a person or is over. */
+const LIVE: ReadonlySet<TaskStatus> = new Set(['ready', 'running', 'verifying', 'repairing']);
+const ABOARD: ReadonlySet<TaskStatus> = new Set(['boarded', 'pr_ready']);
+const DEFAULT_MAX_LANES = 3;
+const CHECK_TIMEOUT_MS = 10 * 60_000;
+const OFFLINE_RETRY_MS = 30_000;
+/** A background reviewer may only just have been started when the turn ends. */
+const REVIEW_GRACE_MS = 60_000;
+
+export type StopReason = 'confirm_departure' | 'lane_blocked' | 'release_failed' | 'release_unknown' | 'local_changes';
+
+export interface FlowEngineOptions {
+  hostExec?: (host: RemoteHost | null) => HostExec;
+  /** Stands in for Codex in tests. */
+  codex?: CodexRunner;
+  /** How often open GitHub pull requests are looked at. */
+  pollPullRequestsMs?: number;
+  /** How often a running release or Codex job is looked at. */
+  pollJobsMs?: number;
+}
+
+/** The executor cannot be reached right now; what runs there goes on. */
+export class HostOfflineError extends Error {}
+
+export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 1200);
+export const enabled = (blocks: PipelineBlock[]): PipelineBlock[] => blocks.filter((x) => x.on);
+
+export function configuredChecks(project: Project, command?: string): boolean {
+  const { lintCmd, typecheckCmd, testCmd } = project.config;
+  return [lintCmd, typecheckCmd, testCmd, command].some((x) => x?.trim());
+}
+
+export class FlowEngine {
+  public readonly pollJobsMs: number;
+  public readonly codex: CodexRunner;
+  public stopped = false;
+
+  private readonly hostExecFor: (host: RemoteHost | null) => HostExec;
+  private readonly walking = new Map<string, { done: Promise<void>; again: boolean }>();
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly timers = new Set<NodeJS.Timeout>();
+  private readonly github = new Map<string, { at: number; access: GitHubAccess }>();
+  /** Chats a message was just handed to, before the CLI reports that it is busy. */
+  private readonly justSent = new Map<string, number>();
+  private readonly atTurnEnd = new Map<string, Set<string>>();
+  private readonly reviews = new Map<string, ReviewResult>();
+  /** Lanes whose turn ended with only part of their requirements reported. */
+  public readonly partial = new Set<string>();
+  /** Set while a person asked to check a lane by hand. */
+  public readonly manual = new Set<string>();
+  public readonly noRepair = new Set<string>();
+  public readonly baseOverride = new Map<string, string>();
+  /** Lanes from an unattended run that must not open pull requests by themselves. */
+  public readonly keepLocal = new Set<string>();
+
+  constructor(public readonly ctx: RouteContext, private readonly options: FlowEngineOptions = {}) {
+    this.hostExecFor = options.hostExec ?? ((host) => hostExec(host, ctx.remoteSshOpts));
+    this.codex = options.codex ?? { start: startCodex, poll: pollCodex };
+    this.pollJobsMs = options.pollJobsMs ?? 3_000;
+  }
+
+  get db() { return this.ctx.db; }
+  get store() { return this.ctx.db.flow; }
+
+  usage(taskId: string): ItemUsage { return laneUsage(this.db, taskId); }
+
+  // ---- Lifecycle ----
+
+  /** Take up everything that was under way when Relay last stopped. */
+  start(): void {
+    this.migrate();
+    for (const task of this.db.listTasks()) {
+      if (task.block_index != null && LIVE.has(task.status)) this.resumeLane(task);
+      // Boarded, but Relay went away before it wrote that on the requirements.
+      if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
+    }
+    for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
+    this.every(this.options.pollPullRequestsMs ?? 45_000, () => pollPullRequests(this));
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+    const all = Promise.allSettled([...this.walking.values()].map((x) => x.done));
+    // A long check may still run; its result is dropped and the block runs again next time.
+    await Promise.race([all, new Promise((r) => setTimeout(r, 3_000).unref())]);
+  }
+
+  private every(ms: number, fn: () => Promise<void>): void {
+    if (ms <= 0) return;
+    const next = () => this.later(ms, async () => { await fn().catch(() => {}); if (!this.stopped) next(); });
+    next();
+  }
+
+  later(ms: number, fn: () => unknown): void {
+    const t = setTimeout(() => { this.timers.delete(t); if (!this.stopped) void fn(); }, ms);
+    t.unref();
+    this.timers.add(t);
+  }
+
+  /** One at a time per key, in order of arrival. */
+  async serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const before = this.locks.get(key) ?? Promise.resolve();
+    const run = before.catch(() => {}).then(fn);
+    const tail = run.catch(() => {});
+    this.locks.set(key, tail);
+    try { return await run; } finally { if (this.locks.get(key) === tail) this.locks.delete(key); }
+  }
+
+  // ---- Records: every change is broadcast ----
+
+  setTask(id: string, patch: Partial<Task>): Task {
+    if ('block_index' in patch || 'batch_id' in patch || 'lane_key' in patch) this.store.setLane(id, patch);
+    const data = this.db.updateTask(id, patch)!;
+    this.ctx.sse.broadcast({ type: 'task', data });
+    return data;
+  }
+
+  setTrain(id: string, patch: Partial<Train>): Train {
+    this.store.setTrain(id, patch);
+    const data = this.db.updateTrain(id, patch)!;
+    this.ctx.sse.broadcast({ type: 'train', data });
+    return data;
+  }
+
+  /** Unchanged values are not written, so the "new" dot means real news. */
+  setItem(id: string, patch: Partial<Item>): Item {
+    const old = this.store.getItem(id)!;
+    const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify(old[k as keyof Item]) !== JSON.stringify(v));
+    if (!changed.length) return old;
+    const data = this.store.updateItem(id, Object.fromEntries(changed))!;
+    this.ctx.sse.broadcast({ type: 'item', data });
+    return data;
+  }
+
+  setPullRequest(id: string, patch: Partial<PullRequest>): PullRequest {
+    const data = this.store.updatePullRequest(id, patch)!;
+    this.ctx.sse.broadcast({ type: 'pull_request', data });
+    return data;
+  }
+
+  createRun(input: Parameters<RouteContext['db']['flow']['createRun']>[0]): Run {
+    const data = this.store.createRun(input);
+    this.ctx.sse.broadcast({ type: 'run', data });
+    return data;
+  }
+
+  setRun(id: string, patch: Partial<Run>): Run {
+    const over = patch.status && !['running', 'waiting'].includes(patch.status);
+    const data = this.store.updateRun(id, { ...patch, ...(over ? { ended_at: Date.now() } : {}) })!;
+    this.ctx.sse.broadcast({ type: 'run', data });
+    return data;
+  }
+
+  /** A line in the chat, for people; the agent does not see it. */
+  note(sessionId: string | null, message: string, level: 'info' | 'warn' = 'info'): void {
+    if (!sessionId || !this.db.getSession(sessionId)) return;
+    const data = this.db.appendEvent({ session_id: sessionId, kind: 'system', payload: { level, code: 'relay_flow', message } });
+    this.ctx.sse.broadcast({ type: 'event', data });
+  }
+
+  cards(match: { taskId?: string; trainId?: string }): NeedsYouItem[] {
+    return this.db.listNeedsYou({ status: 'pending' }).filter((x) =>
+      match.taskId ? x.task_id === match.taskId && x.payload.reason === 'lane_blocked' : x.payload.trainId === match.trainId && !x.task_id);
+  }
+
+  settleCards(match: { taskId?: string; trainId?: string }): void {
+    for (const card of this.cards(match)) {
+      const data = this.db.resolveNeedsYou(card.id, { decision: 'accept' }, 'resolved');
+      if (data) this.ctx.sse.broadcast({ type: 'needs_you', data });
+    }
+  }
+
+  ask(reason: StopReason, title: string, on: { task?: Task; train?: Train }, payload: Record<string, unknown> = {}): NeedsYouItem {
+    this.settleCards(on.task ? { taskId: on.task.id } : { trainId: on.train!.id });
+    const session = on.task ? on.task.session_id : this.aboard(on.train!).map((x) => x.session_id).find(Boolean);
+    const data = this.db.createNeedsYou({
+      session_id: session ?? (on.task ? `task:${on.task.id}` : `train:${on.train!.id}`),
+      task_id: on.task?.id ?? null, kind: 'blocked', title,
+      payload: { reason, ...(on.task ? { taskId: on.task.id } : {}), ...(on.train ? { trainId: on.train.id } : {}), ...payload },
+    });
+    this.ctx.sse.broadcast({ type: 'needs_you', data });
+    return data;
+  }
+
+  // ---- Executor access ----
+
+  project(id: string): Project {
+    const project = this.db.getProject(id);
+    if (!project) throw new Error('项目不存在');
+    return project;
+  }
+
+  /** Options for the git helpers. A dropped SSH connection throws instead of looking like an answer. */
+  git(project: Project): { runner?: CommandRunner } {
+    const base = projectRunner(project, this.ctx);
+    if (!base?.remote) return { runner: base };
+    const runner: CommandRunner = async (cmd, args, options) => {
+      const res = await base(cmd, args, options);
+      if (res.exitCode === 255) throw new HostOfflineError(`连不上执行机：${res.stderr.trim().slice(-200)}`);
+      return res;
+    };
+    return { runner: Object.assign(runner, { remote: true }) };
+  }
+
+  gh(project: Project) { return { ...this.git(project), ghExec: this.ctx.ghExec }; }
+
+  exec(project: Project): HostExec {
+    const host = project.remote_host_id ? this.db.getRemoteHost(project.remote_host_id) : null;
+    if (project.remote_host_id && !host) throw new Error('项目绑定的 SSH 执行器不存在');
+    const run = this.hostExecFor(host);
+    if (!host) return run;
+    return async (script, opts) => {
+      const res = await run(script, opts);
+      if (res.exitCode === 255) throw new HostOfflineError(`连不上执行机：${res.stderr.trim().slice(-200)}`);
+      return res;
+    };
+  }
+
+  async isRepository(project: Project): Promise<boolean> {
+    const { runner } = this.git(project);
+    const res = await (runner ?? execCommand)('git', ['-C', project.cwd, 'rev-parse', '--is-inside-work-tree'], { cwd: project.cwd });
+    return res.exitCode === 0 && res.stdout.trim() === 'true';
+  }
+
+  async access(project: Project, fresh = false): Promise<GitHubAccess> {
+    const known = this.github.get(project.id);
+    if (!fresh && known && Date.now() - known.at < 5 * 60_000) return known.access;
+    const access = await githubAccess(project.cwd, this.gh(project));
+    this.github.set(project.id, { at: Date.now(), access });
+    return access;
+  }
+
+  /** false when there is a remote that could not be reached; local refs are used then. */
+  async fetch(project: Project): Promise<boolean> {
+    const o = this.git(project);
+    if ((await execGit(project.cwd, ['config', '--get', 'remote.origin.url'], o)).exitCode !== 0) return true;
+    return (await execGit(project.cwd, ['fetch', '--quiet', 'origin'], { ...o, timeoutMs: 120_000 })).exitCode === 0;
+  }
+
+  async gate(project: Project, dir: string, baseSha: string | undefined, command?: string): Promise<GateReport> {
+    const { runner } = this.git(project);
+    const run = (input: Parameters<typeof runVerificationGate>[0]) => runner?.remote
+      ? remoteGate(runner, input) : (this.ctx.runGateFn ?? runVerificationGate)(input);
+    const report = await run({ worktreePath: dir, baseSha, config: project.config, timeoutMs: CHECK_TIMEOUT_MS });
+    if (!command?.trim() || !report.passed) return report;
+    const extra = await run({ worktreePath: dir, baseSha: 'HEAD', config: { testCmd: command }, timeoutMs: CHECK_TIMEOUT_MS });
+    const check = extra.checks.find((x) => x.checkId === 'test');
+    if (!check) return report;
+    return { ...report, passed: check.status !== 'fail', checks: [...report.checks, { ...check, label: '附加检查' }],
+      ...(extra.compactFailureJson ? { compactFailureJson: extra.compactFailureJson } : {}) };
+  }
+
+  /** Never says "passed" about commands that nobody configured. */
+  describeChecks(project: Project, report: GateReport, command?: string): string {
+    if (report.passed && !configuredChecks(project, command)) return '未配置检查命令，只做了范围和反作弊检查';
+    const names = (status: string) => report.checks.filter((c) => c.status === status).map((c) => c.label).join('、');
+    const failed = names('fail'); const skipped = names('skipped');
+    return `${failed ? `没通过：${failed}` : `通过：${names('pass')}`}${skipped ? `；未配置：${skipped}` : ''}`;
+  }
+
+  saveReport(sessionId: string, taskId: string | null, ref: string, summary: string, report: GateReport): void {
+    const artifact = this.db.createArtifact({ session_id: sessionId, task_id: taskId, kind: 'gate_report', path_or_ref: ref, summary, meta: { report } });
+    this.ctx.sse.broadcast({ type: 'artifact', data: artifact });
+    if (!taskId || !this.db.getSession(sessionId)) return;
+    const event = this.db.appendEvent({ session_id: sessionId, kind: 'gate', payload: { taskId, report } });
+    this.ctx.sse.broadcast({ type: 'event', data: event });
+  }
+
+  // ---- Reading lanes and trains ----
+
+  pipelineOf(task: Task): Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'> {
+    return this.store.pinnedPipeline('tasks', task.id)
+      ?? (task.context?.template ? this.store.getPipeline(pipelineIdForTemplate(task.context.template)) : null)
+      ?? this.store.pipelineFor(this.project(task.project_id));
+  }
+
+  blocksOf(task: Task): PipelineBlock[] { return enabled(this.pipelineOf(task).lane); }
+
+  blockOf(task: Task): PipelineBlock | null { return task.block_index == null ? null : this.blocksOf(task)[task.block_index] ?? null; }
+
+  /** Lanes board one shared branch, as opposed to separate pull requests to the main branch. */
+  boards(task: Task): boolean { return this.blocksOf(task).some((x) => x.kind === 'merge'); }
+
+  trainPipeline(train: Train): Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'> {
+    const lane = this.db.listTasks({ projectId: train.project_id, trainId: train.id }).filter((x) => ABOARD.has(x.status))
+      .sort((a, b) => b.updated_at - a.updated_at)[0];
+    return (train.block_index != null ? this.store.pinnedPipeline('trains', train.id) : null)
+      ?? (lane ? this.pipelineOf(lane) : null)
+      ?? this.store.pinnedPipeline('trains', train.id)
+      ?? this.store.pipelineFor(this.project(train.project_id));
+  }
+
+  trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }
+
+  trainMerges(train: Train): boolean { return enabled(this.trainPipeline(train).lane).some((x) => x.kind === 'merge'); }
+
+  trainOver(train: Train): boolean {
+    if (train.status === 'aborted') return true;
+    if (train.block_index != null) return train.block_index >= this.trainBlocks(train).length;
+    // Merged by hand before its walk began: the lanes still have to be closed.
+    return train.status === 'merged' && !this.lanesOf(train).some((x) => ABOARD.has(x.status));
+  }
+
+  laneItems(task: Task): Item[] { return this.store.listItems({ taskId: task.id }).filter((x) => x.status !== 'cancelled'); }
+
+  lanesOf(train: Train): Task[] { return this.db.listTasks({ projectId: train.project_id, trainId: train.id }); }
+
+  aboard(train: Train): Task[] { return this.lanesOf(train).filter((x) => ABOARD.has(x.status) || (x.status === 'done' && !!train.merged_sha)); }
+
+  /** Lanes that will still board this train if nobody lets it go. */
+  pendingLanes(train: Train): Task[] { return this.lanesOf(train).filter((x) => x.block_index != null && LIVE.has(x.status)); }
+
+  takesLanes(train: Train): boolean { return (train.status === 'open' || train.status === 'pr_open') && !train.merged_sha; }
+
+  lanePullRequest(task: Task): PullRequest | null { return this.store.listPullRequests({ taskId: task.id }).find((x) => x.kind === 'lane') ?? null; }
+
+  trainPullRequest(train: Train): PullRequest | null { return this.store.listPullRequests({ trainId: train.id }).find((x) => x.kind === 'train') ?? null; }
+
+  confirmed(train: Train): boolean {
+    return !this.trainBlocks(train).some((x) => x.kind === 'confirm')
+      || this.store.listRuns({ trainId: train.id, status: 'passed' }).some((x) => x.block === 'confirm');
+  }
+
+  brief(task: Task, items = this.laneItems(task)): LaneBrief {
+    return {
+      key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) ? { noCommit: true } : {}), ...(task.description.trim() ? { detail: task.description.trim() } : {}),
+      items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
+    };
+  }
+
+  /** Failures of a block since a person last stepped in. */
+  failures(on: { task?: Task; train?: Train }, kind: string): number {
+    const id = on.task?.id ?? on.train!.id;
+    const reset = Math.max(0, ...this.db.listNeedsYou({ status: 'resolved' })
+      .filter((x) => (on.task ? x.task_id === id : x.payload.trainId === id && !x.task_id)).map((x) => x.resolved_at ?? 0));
+    return this.store.listRuns(on.task ? { taskId: id } : { trainId: id })
+      .filter((x) => x.kind === 'block' && x.block === kind && x.status === 'failed' && (x.ended_at ?? 0) > reset).length;
+  }
+
+  private openRun(on: { task?: Task; train?: Train }, block: PipelineBlock): Run {
+    const kind = block.kind;
+    const filter = on.task ? { taskId: on.task.id } : { trainId: on.train!.id };
+    const open = this.store.listRuns(filter).filter((x) => x.kind === 'block' && x.block === kind && (x.status === 'running' || x.status === 'waiting')).at(-1);
+    if (open) return open;
+    return this.createRun({
+      project_id: (on.task ?? on.train!).project_id, kind: 'block', block: kind, title: BLOCK_INFO[kind].label,
+      session_id: on.task?.session_id ?? null, task_id: on.task?.id ?? null, train_id: on.task ? on.task.train_id : on.train!.id,
+      status: kind === 'develop' || kind === 'confirm' ? 'waiting' : 'running',
+    });
+  }
+
+  // ---- Walking ----
+
+  private walk(key: string, loop: () => Promise<void>): Promise<void> {
+    const current = this.walking.get(key);
+    if (current) { current.again = true; return current.done; }
+    const state = { again: false, done: Promise.resolve() };
+    this.walking.set(key, state);
+    state.done = (async () => {
+      try {
+        do { state.again = false; await loop(); } while (state.again && !this.stopped);
+      } catch (err) {
+        if (!this.stopped) console.error(`[relay-server] ${key}:`, err);
+      } finally { this.walking.delete(key); }
+    })();
+    return state.done;
+  }
+
+  kickLane(taskId: string): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return this.walk(`lane ${taskId}`, () => this.laneLoop(taskId));
+  }
+
+  /** force: a person asked for it, so a train that stopped tries the same block again. */
+  kickTrain(trainId: string, force = false): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (force) this.settleCards({ trainId });
+    return this.walk(`train ${trainId}`, () => this.trainLoop(trainId));
+  }
+
+  private async laneLoop(taskId: string): Promise<void> {
+    while (!this.stopped) {
+      let task = this.db.getTask(taskId);
+      if (!task || task.block_index == null || !LIVE.has(task.status)) return;
+      const blocks = this.blocksOf(task);
+      const at = task.block_index;
+      const block = blocks[at];
+      if (!block) {
+        await shipLane(this, task);
+        return;
+      }
+      const status: TaskStatus = block.kind === 'develop' ? (task.status === 'repairing' ? 'repairing' : 'running')
+        : block.kind === 'prepare' ? 'running' : 'verifying';
+      if (task.status !== status) task = this.setTask(taskId, { status });
+      if (block.kind === 'prepare') for (const x of this.laneItems(task)) if (x.status === 'todo') this.setItem(x.id, { status: 'doing' });
+      const run = this.openRun({ task }, block);
+      const out = await this.attempt(() => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run }), () => this.kickLane(taskId));
+      if (!out || this.stopped) return;
+      const now = this.db.getTask(taskId);
+      if (!now) return;
+      if (out.do === 'wait') return;
+      if (out.do === 'again') continue;
+      if (now.block_index !== at && !out.advanced) { this.setRun(run.id, { status: 'interrupted' }); continue; }
+      if (out.do === 'next') {
+        this.setRun(run.id, { status: out.skipped ? 'skipped' : 'passed', summary: out.summary });
+        this.settleCards({ taskId });
+        if (!out.advanced) this.setTask(taskId, { block_index: at + 1 });
+        else if (now.train_id) void this.kickTrain(now.train_id);
+        continue;
+      }
+      this.setRun(run.id, { status: 'failed', summary: out.summary });
+      if (out.do === 'fix' && block.onFail !== 'stop' && !this.noRepair.has(taskId) &&
+          this.failures({ task: now }, block.kind) <= MAX_STRIKE_RETRIES &&
+          (this.chatOf(now) || this.builtByCodex(now))) {
+        this.sendBack(now, out.text);
+        continue;
+      }
+      const detail = out.do === 'fix' && out.detail ? `${out.summary}：\n${out.detail}` : out.summary;
+      this.stopLane(now, detail, { ...(out.do === 'stop' ? out : {}), payload: { ...(out.do === 'stop' ? out.payload : {}), block: block.kind } });
+      return;
+    }
+  }
+
+  private async trainLoop(trainId: string): Promise<void> {
+    while (!this.stopped) {
+      let train = this.db.getTrain(trainId);
+      if (!train || this.trainOver(train)) return;
+      const project = this.project(train.project_id);
+      const confirmed = this.store.listRuns({ trainId, status: 'passed' }).some((x) => x.block === 'confirm');
+      const leaving = train.status === 'verifying' || Boolean(train.merged_sha) || confirmed;
+      if (!leaving && (!this.aboard(train).length || this.pendingLanes(train).length)) return;
+      // A stop card holds the train until someone answers it.
+      if (this.cards({ trainId }).some((x) => x.payload.stopped)) return;
+      if (train.block_index == null) {
+        if (!this.trainBlocks(train).length) return;
+        this.store.pinPipeline('trains', trainId, this.trainPipeline(train));
+        train = this.setTrain(trainId, { block_index: 0 });
+      }
+      const at = train.block_index!;
+      const block = this.trainBlocks(train)[at];
+      if (at === 0 && !leaving && this.trainMerges(train)) await syncTrainPullRequest(this, project, train);
+      if (block.kind === 'merge' || block.kind === 'release') {
+        // Nothing gets here unasked, whatever happened to the cards in between.
+        if (!this.confirmed(train)) {
+          this.setTrain(trainId, { block_index: this.trainBlocks(train).findIndex((x) => x.kind === 'confirm') });
+          continue;
+        }
+        if (train.status !== 'verifying' && train.status !== 'merged') train = this.setTrain(trainId, { status: 'verifying' });
+      }
+      const run = block.kind === 'release' && releaseCommand(this, project, train)
+        ? releaseRuns(this, train).at(-1) ?? nextAttempt(this, train) : this.openRun({ train }, block);
+      const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId));
+      if (!out || this.stopped) return;
+      const now = this.db.getTrain(trainId);
+      if (!now) return;
+      if (out.do === 'wait') return;
+      if (out.do === 'again') continue;
+      if (now.block_index !== at) { this.setRun(run.id, { status: 'interrupted' }); continue; }
+      if (out.do === 'next') {
+        this.setRun(run.id, { status: out.skipped ? 'skipped' : 'passed', summary: out.summary });
+        this.settleCards({ trainId });
+        // The position moves last, so that a restart in between tidies up again.
+        if (at + 1 >= this.trainBlocks(now).length) await finishTrain(this, project, now);
+        this.setTrain(trainId, { block_index: at + 1 });
+        continue;
+      }
+      this.setRun(run.id, { status: 'failed', summary: out.summary });
+      if (out.do === 'fix' && block.onFail !== 'stop' && this.failures({ train: now }, block.kind) <= MAX_STRIKE_RETRIES &&
+          this.fixTrain(now, `修复「${now.name}」：${out.summary}`.slice(0, 200), out.text)) return;
+      const stop = out.do === 'stop' ? out : undefined;
+      this.ask(stop?.reason ?? 'confirm_departure', stop?.title ?? `「${now.name}」停下了：${out.summary}`.slice(0, 200), { train: now },
+        { stopped: true, detail: out.summary, ...stop?.payload });
+      // Not out yet: a lane that repairs it may still board, and leaving is asked for again.
+      if (!stop?.reason && now.status === 'verifying' && !now.merged_sha) {
+        this.withdrawConfirm(now);
+        this.setTrain(trainId, { status: 'open' });
+      }
+      return;
+    }
+  }
+
+  /** null: try later. A block that throws stops where it is. */
+  private async attempt(fn: () => Promise<Outcome>, again: () => unknown): Promise<Outcome | null> {
+    try { return await fn(); } catch (err) {
+      if (this.stopped) return null;
+      if (err instanceof HostOfflineError) { this.later(OFFLINE_RETRY_MS, again); return null; }
+      return { do: 'stop', summary: errorText(err) };
+    }
+  }
+
+  // ---- Stopping, repairing, retrying ----
+
+  stopLane(task: Task, detail: string, extra: { reason?: StopReason; payload?: Record<string, unknown> } = {}): void {
+    const data = this.setTask(task.id, { status: 'frozen' });
+    for (const x of this.laneItems(data)) this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
+    const blockedTaskIds = this.ctx.orchestrator.propagateDependencyBlock(task.id, task.project_id);
+    this.ask('lane_blocked', `需要你处理：${data.title}`, { task: data }, {
+      detail, worktreePath: data.worktree_path, branchName: data.branch_name, blockedTaskIds, gateReport: data.gate_report, ...extra.payload,
+    });
+    this.note(data.session_id, `lane ${data.lane_key ?? 'A'} 停下了，工作树已保留：${detail}`.slice(0, 600), 'warn');
+    if (data.train_id) void this.kickTrain(data.train_id);
+  }
+
+  /** Back to the chat it came from; the fix is reported and checked like the first time. */
+  sendBack(task: Task, text: string): void {
+    for (const x of this.laneItems(task)) if (x.verify) this.setItem(x.id, { verify: null });
+    this.store.setOutbox(task.id, { kind: 'text', text });
+    this.setTask(task.id, {
+      status: 'repairing', retry_count: task.retry_count + 1,
+      block_index: this.blocksOf(task).findIndex((x) => x.kind === 'develop'),
+    });
+  }
+
+  /** A review is an opinion: a person may read it and go on without another round. */
+  skipReview(taskId: string): Task {
+    const task = this.db.getTask(taskId);
+    if (!task || task.status !== 'frozen' || this.blockOf(task)?.kind !== 'review') throw new Error('这条 lane 不是停在审查上');
+    const run = this.openRun({ task }, this.blockOf(task)!);
+    this.setRun(run.id, { status: 'skipped', summary: '你看过审查意见，决定不处理' });
+    this.settleCards({ taskId });
+    for (const x of this.laneItems(task)) this.setItem(x.id, { status: 'doing', note: null });
+    const now = this.setTask(taskId, { status: 'verifying', block_index: task.block_index! + 1 });
+    void this.kickLane(taskId);
+    return now;
+  }
+
+  async retryLane(taskId: string): Promise<Task> {
+    const task = this.db.getTask(taskId);
+    if (!task) throw new Error('任务不存在');
+    const block = this.blockOf(task);
+    const interrupted = LIVE.has(task.status) && block?.kind === 'develop' && this.cards({ taskId }).length > 0;
+    if (!block || (LIVE.has(task.status) && !interrupted) || ABOARD.has(task.status) || task.status === 'done') {
+      throw new Error('这条 lane 没有停下，不用重试');
+    }
+    this.settleCards({ taskId });
+    const items = this.laneItems(task);
+    if (block.kind === 'develop') {
+      const run = this.store.listRuns({ taskId, status: 'running' }).find((x) => x.block === 'develop');
+      if (run) this.setRun(run.id, { status: 'interrupted' });
+      if (!this.store.outbox(taskId) && this.store.listRuns({ taskId }).some((x) => x.block === 'develop')) {
+        const open = items.filter((x) => x.status === 'blocked' || !x.verify);
+        this.store.setOutbox(taskId, { kind: 'text', text: buildLaneContinuePrompt(this.brief(task, open.length ? open : items)) });
+      }
+      for (const x of items) if (x.status === 'blocked') this.setItem(x.id, { verify: null });
+    }
+    for (const x of items) this.setItem(x.id, { status: 'doing', note: null });
+    this.setTask(taskId, { status: block.kind === 'prepare' ? 'ready' : block.kind === 'develop' ? 'running' : 'verifying' });
+    if (block.kind === 'develop' && (!task.session_id || !this.chatOf(task))) {
+      return (await this.ctx.orchestrator.startTask(taskId)).task;
+    }
+    void this.kickLane(taskId);
+    return this.db.getTask(taskId)!;
+  }
+
+  /** A train-level problem becomes a small lane of its own, in the chat that boarded last. */
+  fixTrain(train: Train, title: string, detail: string): Task | null {
+    const lane = this.aboard(train).filter((x) => x.session_id && this.chatOf(x)).sort((a, b) => b.updated_at - a.updated_at)[0];
+    const session = lane ? this.chatOf(lane) : null;
+    if (!session || !this.trainMerges(train)) return null;
+    this.reopenTrain(train);
+    const item = this.store.createItem({ project_id: train.project_id, title, accept: ['合并后检查通过'], session_id: session.id });
+    this.ctx.sse.broadcast({ type: 'item', data: item });
+    const task = this.createLane(session, { key: '修复', items: [item], files: [], batch: randomUUID().slice(0, 8), detail, train });
+    void this.kickLane(task.id);
+    return task;
+  }
+
+  private withdrawConfirm(train: Train): void {
+    for (const run of this.store.listRuns({ trainId: train.id })) {
+      if (run.block === 'confirm' && (run.status === 'passed' || run.status === 'waiting')) this.setRun(run.id, { status: 'interrupted' });
+    }
+  }
+
+  /** What is aboard has changed: check again, and ask again. */
+  reopenTrain(train: Train): Train {
+    this.withdrawConfirm(train);
+    this.settleCards({ trainId: train.id });
+    return this.setTrain(train.id, { status: train.status === 'verifying' ? 'open' : train.status, ...(train.block_index != null ? { block_index: 0 } : {}) });
+  }
+
+  // ---- Lanes from a chat ----
+
+  /** The chat a lane can still talk to. */
+  chatOf(task: Task): Session | null {
+    const session = task.session_id ? this.db.getSession(task.session_id) : null;
+    return session && !session.archived ? session : null;
+  }
+
+  private developing(sessionId: string, paused = false): Task[] {
+    const session = this.db.getSession(sessionId);
+    return session ? this.db.listTasks({ projectId: session.project_id }).filter((x) => x.session_id === sessionId &&
+      (LIVE.has(x.status) || (paused && (x.status === 'interrupted' || x.status === 'frozen'))) && this.blockOf(x)?.kind === 'develop') : [];
+  }
+
+  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string }): Task {
+    const { items } = input;
+    const context: TaskContext = {
+      sourceSessionId: session.id, remoteHostId: session.remote_host_id ?? null, cwd: session.cwd, agent: session.agent_cli ?? 'claude',
+      model: session.model, effort: session.effort, fast: session.fast_mode, permission: session.permission_mode,
+      ...(input.files.length ? { files: input.files } : {}), ...(input.issueNumbers?.length ? { issueNumbers: input.issueNumbers } : {}),
+    };
+    const created = this.db.createTask({
+      project_id: session.project_id, train_id: input.train?.id ?? null, runner_mode: session.runner_mode, exec_mode: 'worktree', context,
+      title: items.length > 1 ? `${items[0].title} 等 ${items.length} 项` : items[0].title,
+      description: input.detail ?? '', acceptance: items.flatMap((x) => x.accept),
+      status: input.blocked ? 'frozen' : 'ready',
+    });
+    const project = this.project(session.project_id);
+    this.store.pinPipeline('tasks', created.id, input.train ? this.trainPipeline(input.train) : this.store.pipelineFor(project));
+    const task = this.setTask(created.id, { session_id: session.id, batch_id: input.batch, lane_key: input.key, block_index: 0 });
+    for (const x of items) this.setItem(x.id, { task_id: task.id, session_id: session.id, train_id: null, ...(input.blocked ? { status: 'blocked' as const } : { status: 'todo' as const, note: null }) });
+    const linked = this.db.linkSessionTask(session.id, task.id);
+    if (linked) this.ctx.sse.broadcast({ type: 'session', data: linked });
+    return task;
+  }
+
+  /** Requirements split out of a message: record them, group them, start. */
+  register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[] } {
+    const made = new Map(planned.map((x) => {
+      const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id });
+      this.ctx.sse.broadcast({ type: 'item', data: item });
+      return [x, item] as const;
+    }));
+    return { items: [...made.values()], tasks: this.startItems(session, planned.map((x) => ({ planned: x, item: made.get(x)! }))) };
+  }
+
+  startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string } = {}): Task[] {
+    const project = this.project(session.project_id);
+    const max = Math.max(1, project.config.maxLanes ?? DEFAULT_MAX_LANES);
+    const current = this.developing(session.id);
+    const room = max - current.length;
+    const batch = randomUUID().slice(0, 8);
+    const tasks: Task[] = [];
+    for (const lane of planLanes(entries.map((x) => x.planned), Math.max(1, room))) {
+      const items = lane.items.map((x) => entries.find((e) => e.planned === x)!.item);
+      // The same lane name while that lane is still being built means "add it there".
+      const joins = current.find((x) => x.lane_key === lane.key && this.store.outbox(x.id)?.kind !== 'text')
+        ?? (room <= 0 ? current.find((x) => x.context?.files?.some((f) => lane.files.includes(f))) ?? current[0] : undefined);
+      if (joins) {
+        for (const x of items) this.setItem(x.id, { task_id: joins.id, train_id: joins.train_id, status: 'doing' });
+        if (more.issueNumbers?.length || more.detail) {
+          this.setTask(joins.id, { description: [joins.description, more.detail].filter(Boolean).join('\n\n'),
+            context: { ...joins.context!, issueNumbers: [...joins.context?.issueNumbers ?? [], ...more.issueNumbers ?? []] } });
+        }
+        this.join(this.db.getTask(joins.id)!, items);
+        tasks.push(joins);
+      } else {
+        tasks.push(this.createLane(session, { key: lane.key, items, files: lane.files, batch, ...more }));
+      }
+    }
+    // The chat shows the files of the first lane.
+    const linked = tasks[0] && this.db.linkSessionTask(session.id, tasks[0].id);
+    if (linked) this.ctx.sse.broadcast({ type: 'session', data: linked });
+    for (const x of new Set(tasks)) void this.kickLane(x.id);
+    return tasks;
+  }
+
+  private join(task: Task, items: Item[]): void {
+    const box = this.store.outbox(task.id);
+    const all = this.laneItems(task);
+    this.setTask(task.id, { title: `${all[0].title} 等 ${all.length} 项` });
+    if (box?.kind === 'brief' && !box.items) return;
+    const numbers = [...(box?.kind === 'brief' ? box.items! : []), ...items.map((x) => x.number)];
+    if (box?.kind === 'text') this.store.setOutbox(task.id, { kind: 'text', text: `${box.text}\n\n${buildLanesPrompt([this.brief(task, items)])}` });
+    else this.store.setOutbox(task.id, { kind: 'brief', items: numbers });
+    void this.flush(task.session_id!);
+  }
+
+  // ---- Talking to the chat ----
+
+  private idle(session: Session): boolean {
+    const sent = this.justSent.get(session.id);
+    return !session.archived && session.status !== 'running' && session.status !== 'needs_you' && !(sent && Date.now() - sent < 10_000);
+  }
+
+  /** Text for lanes that have something to say, in one message. */
+  compose(lanes: Task[]): string {
+    const boxes = lanes.map((task) => ({ task, box: this.store.outbox(task.id)! }));
+    const briefs = boxes.filter((x) => x.box.kind === 'brief').map(({ task, box }) => {
+      const only = (box as Extract<OutboxEntry, { kind: 'brief' }>).items;
+      return this.brief(task, this.laneItems(task).filter((x) => !only || only.includes(x.number)));
+    });
+    return [...boxes.flatMap((x) => (x.box.kind === 'text' ? [x.box.text] : [])), ...(briefs.length ? [buildLanesPrompt(briefs)] : [])].join('\n\n');
+  }
+
+  /** The message has gone out: from here the lanes wait for the chat's report. */
+  markSent(lanes: Task[]): void {
+    for (const task of lanes) {
+      this.store.setOutbox(task.id, null);
+      const run = this.store.listRuns({ taskId: task.id }).filter((x) => (x.block === 'develop' || x.block === 'review') && x.status === 'waiting').at(-1);
+      if (run) this.setRun(run.id, { status: 'running', session_id: task.session_id, agent: task.context?.agent ?? 'claude', started_at: Date.now() });
+    }
+  }
+
+  /** Send what is waiting for this chat, once it is free and its whole batch is ready. */
+  async flush(sessionId: string): Promise<void> {
+    return this.serial(`chat ${sessionId}`, async () => {
+      if (this.stopped) return;
+      const session = this.db.getSession(sessionId);
+      const mine = this.db.listTasks().filter((x) => x.session_id === sessionId && x.block_index != null && LIVE.has(x.status));
+      const waiting = mine.filter((x) => !this.usesCodex(x) && this.store.outbox(x.id));
+      if (!waiting.length) return;
+      if (!session || session.archived) {
+        for (const x of waiting) this.stopLane(x, session ? '来源对话已归档，取消归档后重试' : '来源对话已删除');
+        return;
+      }
+      if (!this.idle(session)) {
+        if (this.justSent.has(sessionId)) this.later(10_500, () => this.flush(sessionId));
+        return;
+      }
+      const early = new Set(mine.filter((x) => this.blockOf(x)?.kind === 'prepare').map((x) => x.batch_id));
+      const lanes = waiting.filter((x) => !early.has(x.batch_id) || this.store.outbox(x.id)!.kind === 'text');
+      if (!lanes.length) return;
+      this.justSent.set(sessionId, Date.now());
+      try {
+        await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
+      } catch (err) {
+        this.justSent.delete(sessionId);
+        if (this.stopped) return;
+        for (const x of lanes) this.stopLane(this.db.getTask(x.id)!, `消息没能送进对话：${errorText(err)}`);
+        return;
+      }
+      if (!this.stopped) this.markSent(lanes);
+    });
+  }
+
+  /** The agent's report for one lane, or for items of several. */
+  report(sessionId: string, reported: ReportedItem[], laneKey?: string): boolean {
+    const lanes = this.developing(sessionId, true).filter((x) => !this.store.outbox(x.id));
+    const touched = new Set<Task>();
+    for (const r of reported) {
+      const find = (tasks: Task[]) => tasks.map((task) => ({ task, item: this.matchItem(task, r.id) })).find((x) => x.item);
+      const hit = find(lanes.filter((x) => x.lane_key === laneKey)) ?? find(lanes);
+      if (!hit) continue;
+      touched.add(hit.task);
+      this.setItem(hit.item!.id, r.status === 'blocked'
+        ? { status: 'blocked', note: r.verify || '没有说明原因', verify: null }
+        : { status: 'doing', verify: r.verify || null, note: null });
+    }
+    const later = this.atTurnEnd.get(sessionId) ?? new Set();
+    for (const task of touched) {
+      if (!LIVE.has(task.status)) this.revive(task);
+      // Lanes run side by side: a finished one is checked while the others are still being built.
+      if (lanes.length > 1 && this.accounted(task)) void this.kickLane(task.id);
+      else later.add(task.id);
+    }
+    this.atTurnEnd.set(sessionId, later);
+    return touched.size > 0;
+  }
+
+  /** The chat went on by itself after the lane had stopped, usually because someone answered it there. */
+  private revive(task: Task): void {
+    this.settleCards({ taskId: task.id });
+    this.setTask(task.id, { status: 'running' });
+    if (this.store.listRuns({ taskId: task.id, status: 'running' }).some((x) => x.kind === 'block' && x.block === 'develop')) return;
+    this.createRun({ project_id: task.project_id, kind: 'block', block: 'develop', title: BLOCK_INFO.develop.label, session_id: task.session_id, task_id: task.id, train_id: task.train_id });
+  }
+
+  private matchItem(task: Task, id: number): Item | undefined {
+    const items = this.laneItems(task);
+    // Tasks from before the items table were briefed with their own 1..n numbers.
+    const old = task.context?.items?.findIndex((x: FlowItem) => x.id === id) ?? -1;
+    return task.context?.items ? items[old] : items.find((x) => x.number === id);
+  }
+
+  /** Every requirement has an answer, good or bad. */
+  accounted(task: Task): boolean {
+    const items = this.laneItems(task);
+    return items.length > 0 && items.every((x) => x.status === 'blocked' || x.verify);
+  }
+
+  review(sessionId: string, result: ReviewResult): void {
+    const session = this.db.getSession(sessionId);
+    const lanes = session ? this.db.listTasks({ projectId: session.project_id }).filter((x) => x.session_id === sessionId && this.blockOf(x)?.kind === 'review' && LIVE.has(x.status)) : [];
+    const task = lanes.find((x) => x.lane_key === result.lane) ?? (lanes.length === 1 ? lanes[0] : undefined);
+    if (!task) return;
+    this.reviews.set(task.id, result);
+    void this.kickLane(task.id);
+  }
+
+  takeReview(taskId: string): ReviewResult | null {
+    const result = this.reviews.get(taskId) ?? null;
+    this.reviews.delete(taskId);
+    return result;
+  }
+
+  /** A turn ended. Runs after the blocks of that turn were read. */
+  turnEnded(sessionId: string): void {
+    if (this.stopped) return;
+    this.justSent.delete(sessionId);
+    const lanes = [...this.atTurnEnd.get(sessionId) ?? []];
+    this.atTurnEnd.delete(sessionId);
+    for (const id of lanes) {
+      const task = this.db.getTask(id);
+      if (task && !this.accounted(task)) this.partial.add(id);
+      void this.kickLane(id);
+    }
+    void this.flush(sessionId);
+    this.missingReviews(sessionId);
+  }
+
+  sessionStatus(sessionId: string, status: Session['status']): void {
+    if (this.stopped || this.ctx.isClosed) return;
+    if (status === 'running') this.justSent.delete(sessionId);
+    if (status === 'error' || status === 'interrupted' || (status === 'done' && this.db.getSession(sessionId)?.runner_mode === 'native')) {
+      this.chatStopped(sessionId, '对话中断了，这条 lane 还没做完');
+    }
+    if (status === 'running') for (const x of this.developing(sessionId)) if (this.cards({ taskId: x.id }).length) this.settleCards({ taskId: x.id });
+  }
+
+  /** One card for all lanes the chat was building; the lanes themselves keep their place. */
+  private chatStopped(sessionId: string, detail: string): void {
+    const lanes = this.developing(sessionId).filter((x) => !this.store.outbox(x.id) && !this.accounted(x) && !this.usesCodex(x));
+    if (!lanes.length || lanes.some((x) => this.cards({ taskId: x.id }).length)) return;
+    this.ask('lane_blocked', `需要你处理：${lanes[0].title}`, { task: lanes[0] }, { detail, taskIds: lanes.map((x) => x.id) });
+  }
+
+  builtByCodex(task: Task): boolean { return this.blocksOf(task).some((x) => x.kind === 'develop' && x.agent === 'codex'); }
+
+  /** Codex is building it right now. */
+  usesCodex(task: Task): boolean { return this.blockOf(task)?.agent === 'codex'; }
+
+  private resumeLane(task: Task): void {
+    const block = this.blockOf(task);
+    const session = task.session_id ? this.db.getSession(task.session_id) : null;
+    if (block?.kind === 'develop' && !task.session_id && !this.usesCodex(task)) {
+      this.stopLane(task, '启动对话时服务重启了');
+      return;
+    }
+    if (block?.kind === 'develop' && session?.status === 'interrupted') this.chatStopped(session.id, '服务重启时对话被中断，这条 lane 还没做完');
+    if (block?.kind === 'review' && block.agent !== 'codex' && session?.status === 'interrupted') {
+      // The verdict went down with the turn; the review is asked for again.
+      for (const x of this.store.listRuns({ taskId: task.id, status: 'running' })) if (x.kind === 'block' && x.block === 'review') this.setRun(x.id, { status: 'interrupted' });
+    }
+    void this.kickLane(task.id);
+  }
+
+  /** The turn is over, no subagent runs, and still no verdict: that is not a pass. */
+  private missingReviews(sessionId: string): void {
+    const waiting = () => this.db.listTasks().filter((x) => x.session_id === sessionId && x.status === 'verifying' && this.blockOf(x)?.kind === 'review' && !this.usesCodex(x))
+      .flatMap((task) => this.store.listRuns({ taskId: task.id, status: 'running' }).filter((r) => r.block === 'review').map((run) => ({ task, run })));
+    const before = new Set(waiting().map((x) => x.run.id));
+    if (!before.size) return;
+    this.later(REVIEW_GRACE_MS, () => {
+      const session = this.db.getSession(sessionId);
+      if (session && (session.status === 'running' || session.status === 'needs_you' || session.active_subagents)) return;
+      for (const { task, run } of waiting()) {
+        if (!before.has(run.id)) continue;
+        this.setRun(run.id, { status: 'failed', summary: '没有给出审查结论' });
+        this.stopLane(task, '对话没有给出审查结论，不能当作通过');
+      }
+    });
+  }
+
+  // ---- Tasks that did not come from a chat ----
+
+  /** Give a task its requirement and pipeline, so that it walks like any other lane. */
+  adopt(task: Task, at: 'prepare' | 'develop' = 'prepare'): Task {
+    this.ensureItems(task);
+    if (task.block_index != null) return task;
+    this.store.pinPipeline('tasks', task.id, this.pipelineOf(task));
+    return this.setTask(task.id, { batch_id: task.batch_id ?? task.id, lane_key: task.lane_key ?? 'A', block_index: Math.max(0, this.blocksOf(task).findIndex((x) => x.kind === at)) });
+  }
+
+  /** Every task shows up on the home page as at least one requirement. */
+  ensureItems(task: Task): void {
+    if (this.store.listItems({ taskId: task.id }).length || (task.parent_task_id && this.db.getTask(task.parent_task_id)?.context?.issueNumbers)) return;
+    const session_id = task.context?.sourceSessionId ?? task.session_id;
+    const rows: Array<Pick<FlowItem, 'title' | 'accept'> & Partial<FlowItem>> = task.context?.items ?? [{ title: task.title, accept: task.acceptance }];
+    const status = task.status === 'done' ? 'done' : ABOARD.has(task.status) ? 'ready'
+      : task.status === 'frozen' ? 'blocked' : ['running', 'repairing', 'verifying', 'interrupted'].includes(task.status) ? 'doing' : 'todo';
+    for (const x of rows) {
+      const item = this.store.createItem({ project_id: task.project_id, title: x.title, accept: x.accept, session_id, task_id: task.id, train_id: task.train_id });
+      if (status !== 'todo' || x.verify) this.store.updateItem(item.id, { status, verify: x.verify ?? null });
+      this.store.markSeen(item.id);
+      this.ctx.sse.broadcast({ type: 'item', data: this.store.getItem(item.id)! });
+    }
+  }
+
+  /** Records from before items, pull requests and block positions existed. */
+  private migrate(): void {
+    for (const task of this.db.listTasks()) {
+      this.ensureItems(task);
+      if (task.block_index == null && task.worktree_path && ['interrupted', 'frozen'].includes(task.status)) {
+        this.store.pinPipeline('tasks', task.id, this.pipelineOf(task));
+        this.store.setLane(task.id, { batch_id: task.id, lane_key: 'A', block_index: Math.max(0, this.blocksOf(task).findIndex((x) => x.kind === 'develop')) });
+        // Its chat was told long ago; what is missing is the report.
+        this.store.createRun({ project_id: task.project_id, kind: 'block', block: 'develop', title: BLOCK_INFO.develop.label, session_id: task.session_id, task_id: task.id, train_id: task.train_id });
+      }
+    }
+    for (const train of this.db.listTrains()) {
+      // "verifying" used to mean an automatic fix, not a departure.
+      if (train.block_index == null && train.status === 'verifying') this.db.updateTrain(train.id, { status: train.pr_url ? 'pr_open' : 'open' });
+      const number = Number(/\/pull\/(\d+)/.exec(train.pr_url ?? '')?.[1]);
+      if (!number || this.trainPullRequest(train)) continue;
+      const pr = this.store.createPullRequest({ project_id: train.project_id, kind: 'train', train_id: train.id, title: train.name, head_branch: train.branch_name, base_branch: train.base_branch });
+      this.store.updatePullRequest(pr.id, { remote_url: train.pr_url, remote_number: number });
+    }
+  }
+}

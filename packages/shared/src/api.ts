@@ -4,6 +4,7 @@
 
 import type {
   AgentCli,
+  AgentLimits,
   Artifact,
   ArtifactKind,
   EffortLevel,
@@ -62,6 +63,7 @@ export interface CreateProjectRequest {
 }
 
 export interface UpdateProjectRequest {
+  pipeline_id?: string | null;
   name?: string;
   remote_host_id?: string | null;
   workflow_template?: WorkflowTemplate;
@@ -146,6 +148,8 @@ export interface CreateSessionResponse {
   session?: Session;
   cacheExpiredWarning?: boolean;
   message?: string;
+  /** Forked from a user message: its text, which the new chat does not contain. */
+  restoredPrompt?: string;
 }
 
 export interface UpdateSessionRequest {
@@ -177,7 +181,7 @@ export interface RollbackSessionRequest {
   to_event_id?: number;
   /** Roll back the last N user turns when to_event_id is omitted (default 1). */
   steps?: number;
-  /** Also discard uncommitted git working tree edits in session cwd. */
+  /** Also put away uncommitted changes in a git stash. Only for a lane's own worktree, never the main checkout. */
   revert_git?: boolean;
 }
 
@@ -186,6 +190,8 @@ export interface RollbackSessionResponse {
   session: Session;
   removedEventsCount: number;
   revertedGit: boolean;
+  /** Commit of the git stash that holds the changes put away. */
+  stash?: string | null;
   restoredPrompt?: string | null;
   events: SessionEvent[];
 }
@@ -247,6 +253,8 @@ export interface NeedsYouListResponse {
 }
 
 export interface ResolveNeedsYouRequest {
+  /** Short for a resolution that picks a menu option: its index. */
+  answer?: string;
   resolution: NeedsYouResolution;
   status?: Extract<NeedsYouStatus, 'resolved' | 'dismissed'>;
 }
@@ -434,3 +442,4 @@ export type TasksListResponse = ListResponse<Task>;
 export type TrainsListResponse = ListResponse<Train>;
 export type SchedulesListResponse = ListResponse<Schedule>;
 export type InsightsResponse = InsightsToday;
+export interface LimitsResponse { limits: AgentLimits[] }

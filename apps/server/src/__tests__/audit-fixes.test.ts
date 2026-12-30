@@ -15,6 +15,7 @@ import type {
   StartSessionInput,
   Task,
 } from '@relay/shared';
+import { said, writeTranscript } from './helpers/transcript.js';
 import { createRelayApp, type RelayAppHandle } from '../app.js';
 import type { GhExecFn } from '../git/index.js';
 import { ApiSdkRunner, type ApiSdkQueryFn } from '../runners/api-sdk/index.js';
@@ -61,14 +62,14 @@ afterEach(async () => {
   }
 });
 
-describe('Audit Fixes — 1: Remote SSH Reverse Tunnel (-R) in app.ts', () => {
-  it('wires reverseTunnel -R <port>:127.0.0.1:<port> into default RemoteNativeCliRunner', async () => {
+describe('Audit Fixes — 1: the way back for hooks', () => {
+  it('asks the shared connection for a free port that leads to Relay', async () => {
     const tmpDir = makeTempDir('relay-tunnel-');
     const argsLogFile = path.join(tmpDir, 'ssh-args.txt');
     const fakeSsh = path.join(tmpDir, 'fake-ssh.sh');
     fs.writeFileSync(
       fakeSsh,
-      `#!/usr/bin/env bash\nfor a in "$@"; do\n  if [ "$a" = "-tt" ]; then\n    printf '%s\\n' "$@" > ${JSON.stringify(argsLogFile)}\n  fi\ndone\nexit 0\n`,
+      `#!/usr/bin/env bash\nfor a in "$@"; do\n  if [ "$a" = "forward" ]; then\n    printf '%s\\n' "$@" > ${JSON.stringify(argsLogFile)}\n  fi\ndone\nexit 0\n`,
       { mode: 0o755 },
     );
 
@@ -113,7 +114,7 @@ describe('Audit Fixes — 1: Remote SSH Reverse Tunnel (-R) in app.ts', () => {
     const loggedArgs = fs.readFileSync(argsLogFile, 'utf8').split('\n').filter(Boolean);
     const rIdx = loggedArgs.indexOf('-R');
     expect(rIdx).toBeGreaterThan(-1);
-    expect(loggedArgs[rIdx + 1]).toBe('49123:127.0.0.1:49123');
+    expect(loggedArgs[rIdx + 1]).toBe('0:127.0.0.1:49123');
   }, 15_000);
 });
 
@@ -328,7 +329,7 @@ describe('Audit Fixes — 3: ApiSdkRunner Per-Session Model & Live updateSession
 });
 
 describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native Perm, Rollback, Abs/Remote Paths, Latest 1000 Events)', () => {
-  it('supports project_id alias, cleans up zombie sessions on start failure, respawns idle native on perm change, and clears claude_session_id on rollback', async () => {
+  it('supports project_id alias, cleans up zombie sessions on start failure, respawns idle native on perm change, and keeps the conversation on rollback', async () => {
     const repoDir = makeTempDir('relay-sess-fix-');
     initGitRepo(repoDir);
 
@@ -358,6 +359,7 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
       dbPath: ':memory:',
       seedDefaultProject: false,
       runners: { native: runner },
+      claudeProjectsRoot: repoDir,
       startCron: false,
     });
     handles.push(handle);
@@ -432,9 +434,18 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
     const emptyRbBody = emptyRb.json<RollbackSessionResponse>();
     expect(emptyRbBody.removedEventsCount).toBe(0);
     expect(emptyRbBody.events).toHaveLength(0);
-    expect(emptyRbBody.session.claude_session_id).toBeNull();
+    expect(emptyRbBody.session.claude_session_id).toBe(emptySess.claude_session_id);
 
-    // Real rollback disposes runner and clears claude_session_id so next message does NOT resume old context
+    // Without Claude's transcript there is no safe way back: refused, nothing changes
+    const lost = await handle.app.inject({
+      method: 'POST', url: `/api/sessions/${s1.id}/rollback`, payload: { steps: 1 },
+    });
+    expect(lost.statusCode).toBe(409);
+    expect(handle.db.getSession(s1.id)!.claude_session_id).toBe(s1.claude_session_id);
+    expect(handle.db.listEvents(s1.id).some((e) => e.payload.text === 'After perm change')).toBe(true);
+
+    // Back to before the first message: the runner ends and the next message starts a clean conversation
+    writeTranscript(repoDir, repoDir, s1.claude_session_id!, [said(s1.claude_session_id!, 'After perm change')]);
     const rbRes = await handle.app.inject({
       method: 'POST',
       url: `/api/sessions/${s1.id}/rollback`,
@@ -513,7 +524,7 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
     expect(incRes.json().events[1].payload.message).toBe('ev-1050');
   });
 
-  it('supports remote SSH /diff, /file, /git/revert-file, and rollback revert_git over execRemoteCommand', async () => {
+  it('supports remote SSH /diff, /file, and /git/revert-file over execRemoteCommand, and refuses to revert the main checkout', async () => {
     const remoteCommands: string[] = [];
     let reverted = false;
 
@@ -521,8 +532,8 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
       const cmd = args[args.length - 1] ?? '';
       remoteCommands.push(cmd);
 
-      if (cmd.includes('git rev-parse --abbrev-ref HEAD')) {
-        return { stdout: 'feature/remote\n', stderr: '', exitCode: 0 };
+      if (cmd.includes('status --porcelain=v2 --branch')) {
+        return { stdout: '# branch.oid 1234\n# branch.head feature/remote\n', stderr: '', exitCode: 0 };
       }
       if (cmd.includes('git diff --no-color HEAD')) {
         if (reverted) {
@@ -546,10 +557,6 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
         return { stdout: 'export const x = 1;\nexport const y = 2;\n', stderr: '', exitCode: 0 };
       }
       if (cmd.includes('git ls-files --error-unmatch')) {
-        reverted = true;
-        return { stdout: '', stderr: '', exitCode: 0 };
-      }
-      if (cmd.includes('git checkout -- .')) {
         reverted = true;
         return { stdout: '', stderr: '', exitCode: 0 };
       }
@@ -628,16 +635,15 @@ describe('Audit Fixes — 4: Sessions (Query Alias, Zombie Cleanup, Live Native 
     expect(revRes.statusCode).toBe(200);
     expect(revRes.json<RevertFileResponse>().diff.files).toHaveLength(0);
 
-    // 4. Remote rollback with revert_git: true executes SSH git checkout -- .
+    // 4. The remote main checkout is never reverted
     handle.db.appendEvent({ session_id: session.id, kind: 'user', payload: { text: 'bad edit' } });
     const rbRes = await handle.app.inject({
       method: 'POST',
       url: `/api/sessions/${session.id}/rollback`,
       payload: { steps: 1, revert_git: true },
     });
-    expect(rbRes.statusCode).toBe(200);
-    expect(rbRes.json<RollbackSessionResponse>().revertedGit).toBe(true);
-    expect(remoteCommands.some((c) => c.includes('git checkout -- .'))).toBe(true);
+    expect(rbRes.statusCode).toBe(409);
+    expect(remoteCommands.some((c) => c.includes('git stash'))).toBe(false);
   });
 });
 
@@ -850,7 +856,7 @@ describe('Audit Fixes — 5, 6, 7, 8, 9: NeedsYou, Tasks, Schedules, Projects & 
     ).toBe(true);
   });
 
-  it('aliases /api/schedules/:id/run, installs local project hooks, increments lease_generation on probe, and falls back to ~ on remote install-hooks', async () => {
+  it('aliases /api/schedules/:id/run, increments lease_generation on probe, and writes no hooks into projects', async () => {
     const repoDir = makeTempDir('relay-misc-');
     initGitRepo(repoDir);
 
@@ -869,9 +875,6 @@ describe('Audit Fixes — 5, 6, 7, 8, 9: NeedsYou, Tasks, Schedules, Projects & 
           stderr: '',
           exitCode: 0,
         };
-      }
-      if (cmd.includes('python3 -c')) {
-        return { stdout: '/home/dev/.claude/settings.local.json\n', stderr: '', exitCode: 0 };
       }
       return { stdout: '', stderr: '', exitCode: 0 };
     };
@@ -896,13 +899,10 @@ describe('Audit Fixes — 5, 6, 7, 8, 9: NeedsYou, Tasks, Schedules, Projects & 
       url: `/api/projects/${localProj.id}/install-hooks`,
     });
     expect(localHooksRes.statusCode).toBe(200);
-    const localHooksBody = localHooksRes.json();
-    expect(localHooksBody.ok).toBe(true);
-    expect(localHooksBody.filePath).toBe(path.join(repoDir, '.claude', 'settings.local.json'));
-    expect(localHooksBody.path).toBe(localHooksBody.filePath);
-    expect(fs.existsSync(localHooksBody.filePath)).toBe(true);
+    expect(localHooksRes.json()).toMatchObject({ ok: true, updated: false });
+    expect(fs.existsSync(path.join(repoDir, '.claude'))).toBe(false);
 
-    // Remote host without default_cwd: probe increments lease_generation & install-hooks falls back to '~'
+    // Remote host without default_cwd: probe increments lease_generation
     const host = handle.db.createRemoteHost({
       name: 'NoCwd Host',
       host: '10.20.0.8',
@@ -916,32 +916,6 @@ describe('Audit Fixes — 5, 6, 7, 8, 9: NeedsYou, Tasks, Schedules, Projects & 
     });
     expect(probeRes.statusCode).toBe(200);
     expect(handle.db.getRemoteHost(host.id)?.lease_generation).toBe(2);
-
-    const remoteHooksRes = await handle.app.inject({
-      method: 'POST',
-      url: `/api/remote-hosts/${host.id}/install-hooks`,
-      payload: {},
-    });
-    expect(remoteHooksRes.statusCode).toBe(200);
-    expect(remoteHooksRes.json()).toMatchObject({
-      ok: true,
-      hostId: host.id,
-      filePath: '/home/dev/.claude/settings.local.json',
-      path: '/home/dev/.claude/settings.local.json',
-      updated: true,
-    });
-
-    // Project bound to remote host rejects local install-hooks with 400
-    const remoteProj = handle.db.createProject({
-      name: 'RemoteHookProj',
-      cwd: '/srv/remote-only',
-      remote_host_id: host.id,
-    });
-    const remoteProjHookRes = await handle.app.inject({
-      method: 'POST',
-      url: `/api/projects/${remoteProj.id}/install-hooks`,
-    });
-    expect(remoteProjHookRes.statusCode).toBe(400);
 
     // Schedule /run alias works identically to /run-now
     const sched = handle.db.createSchedule({

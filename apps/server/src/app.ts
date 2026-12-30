@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,24 +15,31 @@ import type { VerificationGateInput } from './gate/index.js';
 import type { CommandRunner, GhExecFn } from './git/index.js';
 import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerFlowRoutes } from './routes/flow.js';
+import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerHookRoutes } from './routes/hooks.js';
 import { registerInsightsRoutes } from './routes/insights.js';
+import { registerLimitsRoutes } from './routes/limits.js';
 import { registerNeedsYouRoutes } from './routes/needs-you.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerRemoteHostRoutes } from './routes/remote-hosts.js';
+import { registerRunRoutes } from './routes/runs.js';
 import { registerScheduleRoutes } from './routes/schedules.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerTaskRoutes } from './routes/tasks.js';
+import { registerToolRoutes } from './routes/tools.js';
 import { registerTrainRoutes } from './routes/trains.js';
 import { ApiSdkRunner } from './runners/api-sdk/index.js';
+import { HookRoute, loadHookToken } from './runners/hook-route.js';
 import { MockRunner } from './runners/mock.js';
 import { hasValidApiSdkCredentials, RunnerRegistry } from './runners/registry.js';
 import {
   createRemoteNativeCliRunner,
   type ExecRemoteCommandOptions,
 } from './runners/remote/index.js';
-import { CronScheduler, TaskOrchestrator } from './scheduler/index.js';
+import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
+import { CronScheduler, FlowEngine, TaskOrchestrator, type FlowEngineOptions } from './scheduler/index.js';
 import { SseHub } from './sse.js';
 
 const ALLOWED_HOSTNAMES = new Set(['127.0.0.1', 'localhost']);
@@ -102,6 +108,10 @@ export interface CreateRelayAppOptions {
   runGateFn?: (input: VerificationGateInput) => Promise<GateReport>;
   ghExec?: GhExecFn;
   gitRunner?: CommandRunner;
+  /** Claude's transcripts on the executors, when not ~/.claude/projects. */
+  claudeProjectsRoot?: string;
+  /** Codex runner, per-lane usage and timings of the flow engine. */
+  engine?: FlowEngineOptions;
   /** Start croner schedules & reconcile missed windows on boot (default: true). */
   startCron?: boolean;
 }
@@ -113,6 +123,7 @@ export interface RelayAppHandle {
   registry: RunnerRegistry;
   remoteRunner: RunnerAdapter;
   orchestrator: TaskOrchestrator;
+  engine: FlowEngine;
   cronScheduler: CronScheduler;
   hookToken: string;
   reconcileResult: ReconcileResult;
@@ -126,11 +137,9 @@ export async function createRelayApp(
   const port =
     options.port ??
     (env.RELAY_PORT ? Number.parseInt(env.RELAY_PORT, 10) || RELAY_SERVER_PORT : RELAY_SERVER_PORT);
-  const hookToken =
-    options.hookToken ?? env.RELAY_HOOK_TOKEN ?? randomBytes(24).toString('hex');
+  const hookToken = options.hookToken ?? loadHookToken(options.dbPath, env);
 
   const db = new RelayDatabase(options.dbPath ?? env.RELAY_DB_PATH);
-  const reconcileResult = db.reconcileOnStartup();
 
   const shouldSeed = options.seedDefaultProject ?? true;
   if (shouldSeed && db.listProjects().length === 0) {
@@ -163,12 +172,14 @@ export async function createRelayApp(
       connectTimeoutSec: options.remoteSshOpts?.connectTimeoutSec,
       controlPersist: options.remoteSshOpts?.controlPersist,
       execFileFn: options.remoteSshOpts?.execFileFn,
-      reverseTunnel: {
-        remotePort: port,
-        localHost: RELAY_SERVER_HOST,
-        localPort: port,
-      },
+      remoteClaudeProjectsRoot: options.claudeProjectsRoot,
+      tmux: tmuxOptionsFromEnv(env),
+      hooks: new HookRoute({ token: hookToken, port, stateDir: relayStateDir(env), ssh: options.remoteSshOpts }),
+      statusLine: true,
     });
+
+  const reconcileResult = db.reconcileOnStartup((session) => session.runner_mode === 'native' && !session.archived &&
+    Boolean(session.remote_host_id ? remoteRunner.persistent && db.getRemoteHost(session.remote_host_id) : registry.get('native')?.persistent));
 
   const sse = new SseHub({
     heartbeatMs: options.heartbeatMs,
@@ -186,21 +197,18 @@ export async function createRelayApp(
     runGateFn: options.runGateFn,
     ghExec: options.ghExec,
     gitRunner: options.gitRunner,
+    claudeProjectsRoot: options.claudeProjectsRoot,
   });
 
+  const engine = new FlowEngine(ctx, options.engine);
   const orchestrator = new TaskOrchestrator({
-    remoteSshOpts: options.remoteSshOpts,
     db,
     sse,
     registry,
     createRunnerCallbacks: (session) => ctx.createRunnerCallbacks(session),
     markSessionActive: (sid) => ctx.markSessionActive(sid),
-    isSessionActive: (sid) => ctx.isSessionActive(sid),
     getRemoteRunner: () => ctx.remoteRunner,
-    deliver: (session, text, extra) => ctx.deliver(session, text, extra),
-    runGateFn: options.runGateFn,
-    ghExec: options.ghExec,
-    gitRunner: options.gitRunner,
+    engine,
   });
 
   const cronScheduler = new CronScheduler({
@@ -209,7 +217,10 @@ export async function createRelayApp(
     orchestrator,
   });
 
-  ctx.attachScheduler(orchestrator, cronScheduler);
+  ctx.attachScheduler(orchestrator, cronScheduler, engine);
+  ctx.subagents.resume();
+  await ctx.reattachUnfinished();
+  engine.start();
 
   if (options.startCron !== false) {
     cronScheduler.syncSchedules();
@@ -261,7 +272,12 @@ export async function createRelayApp(
   registerInsightsRoutes(app, ctx);
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
+  registerFlowRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
+  registerRunRoutes(app, ctx);
+  registerToolRoutes(app, ctx);
+  registerLimitsRoutes(app, ctx);
+  registerGitRoutes(app, ctx);
 
   // Optional static web UI fallback when apps/web/dist exists (never intercepts /api/*)
   const webDistDir = resolveWebDistDir();
@@ -301,6 +317,11 @@ export async function createRelayApp(
     closed = true;
     ctx.isClosed = true;
     cronScheduler.stopAll();
+    await engine.stop();
+    ctx.subagents.close();
+    ctx.menus.close();
+    ctx.limits.close();
+    ctx.git.close();
     ctx.cancelAllPendingNeedsYou();
     const activeIds = ctx.getActiveSessionIds();
     await registry.disposeAll(activeIds);
@@ -333,6 +354,7 @@ export async function createRelayApp(
     registry,
     remoteRunner,
     orchestrator,
+    engine,
     cronScheduler,
     hookToken,
     reconcileResult,

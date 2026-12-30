@@ -1,4 +1,4 @@
-import type { RunnerAdapter, RunnerInfo, RunnerMode } from '@relay/shared';
+import type { RunnerAdapter, RunnerInfo, RunnerMode, ToolStatus } from '@relay/shared';
 
 export class RunnerComplianceError extends Error {
   public readonly statusCode: number;
@@ -117,18 +117,23 @@ export class RunnerRegistry {
     }
   }
 
-  public getRunnerInfos(): RunnerInfo[] {
+  /** `localTools`: what this machine has; null while that is not known. */
+  public getRunnerInfos(localTools: ToolStatus[] | null = null): RunnerInfo[] {
     const nativeAdapter = this.adapters.get('native');
     const apiSdkAdapter = this.adapters.get('api_sdk');
     const hasApiCreds = this.hasApiSdkCredentials();
 
+    const claude = nativeAdapter?.needsCli ? localTools?.find((x) => x.name === 'claude') : undefined;
+    const nativeReason = !nativeAdapter ? '未注册 Native CLI 执行器'
+      : nativeAdapter.needsCli && !localTools ? '还没查到这台机器上有没有 claude 命令'
+        : claude && !claude.found ? '这台机器上找不到 claude 命令，本机项目开不了对话' : claude?.note;
     const nativeInfo: RunnerInfo = {
       mode: 'native',
-      name: nativeAdapter ? 'Native Claude CLI' : 'Native Claude CLI',
-      available: Boolean(nativeAdapter),
+      name: 'Native Claude CLI',
+      available: Boolean(nativeAdapter) && (!nativeAdapter?.needsCli || claude?.found === true),
       supportsUnattended: false,
       complianceLabel: '订阅安全伴侣（仅交互）',
-      ...(nativeAdapter ? {} : { reason: '未注册 Native CLI 执行器' }),
+      ...(nativeReason ? { reason: nativeReason } : {}),
     };
 
     let apiSdkReason: string | undefined;
@@ -151,11 +156,12 @@ export class RunnerRegistry {
     return [nativeInfo, apiSdkInfo];
   }
 
+  /** Relay is closing. CLIs that can go on without it do. */
   public async disposeAll(sessionIds: string[]): Promise<void> {
     for (const adapter of this.adapters.values()) {
       for (const sid of sessionIds) {
         try {
-          await adapter.dispose(sid);
+          await (adapter.persistent && adapter.detach ? adapter.detach(sid) : adapter.dispose(sid));
         } catch {
           // ignore
         }

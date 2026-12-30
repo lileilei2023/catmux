@@ -1,5 +1,6 @@
-import type { GateReport, Task, Train, TrainCiStatus } from '@relay/shared';
+import type { GateReport, TrainCiStatus } from '@relay/shared';
 import {
+  execGh,
   execGhOrThrow,
   execGit,
   execGitOrThrow,
@@ -7,50 +8,6 @@ import {
   type CommandRunner,
   type GhExecFn,
 } from './exec.js';
-
-export interface PublishTaskDraftPrParams {
-  projectCwd: string;
-  task: Pick<
-    Task,
-    'id' | 'title' | 'description' | 'branch_name' | 'github_issue_num' | 'gate_report'
-  > & {
-    acceptance?: string[];
-  };
-  targetBranch: string;
-  ghExec?: GhExecFn;
-  runner?: CommandRunner;
-  skipPush?: boolean;
-}
-
-export interface PublishTaskDraftPrResult {
-  prUrl: string;
-  alreadyExisted: boolean;
-  branchName: string;
-  targetBranch: string;
-  closedIssues: number[];
-  body: string;
-}
-
-export interface PublishTrainPrParams {
-  projectCwd: string;
-  train: Pick<Train, 'id' | 'name' | 'base_branch' | 'branch_name'>;
-  boardedTasks: Array<
-    Pick<Task, 'id' | 'title' | 'github_issue_num' | 'gate_report' | 'candidate_sha' | 'context'>
-  >;
-  ghExec?: GhExecFn;
-  runner?: CommandRunner;
-  skipPush?: boolean;
-}
-
-export interface PublishTrainPrOutput {
-  prUrl: string;
-  alreadyExisted: boolean;
-  branchName: string;
-  baseBranch: string;
-  boardedTaskIds: string[];
-  closedIssues: number[];
-  body: string;
-}
 
 export interface ImportGitHubIssuesParams {
   projectCwd: string;
@@ -99,303 +56,180 @@ export interface PrSignalsResult {
   failedChecks: FailedCiCheck[];
 }
 
-function formatGateSummary(report: GateReport | null | undefined): string {
-  if (!report) {
-    return '- _No 0-Token gate report attached._';
-  }
-  const header = report.passed ? 'PASSED' : 'FAILED';
-  const lines = [`- **Overall**: ${header}`];
-  for (const check of report.checks) {
-    const icon =
-      check.status === 'pass' ? '[PASS]' : check.status === 'skipped' ? '[SKIP]' : '[FAIL]';
-    lines.push(`  - ${icon} **${check.label}** (${check.durationMs}ms): ${check.summary}`);
-  }
-  return lines.join('\n');
+interface GitHubOpts { ghExec?: GhExecFn; runner?: CommandRunner }
+
+export interface GitHubAccess {
+  /** github: usable. local: no such remote. unavailable: it is on GitHub but gh cannot be used now. */
+  state: 'github' | 'local' | 'unavailable';
+  reason?: string;
 }
 
-function extractPrUrl(stdout: string): string {
-  const lines = stdout
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const match = /https?:\/\/\S+/.exec(lines[i]);
-    if (match) return match[0];
-  }
-  return lines[lines.length - 1] ?? '';
+/** Whether this repository can be synced. A remote on some other host counts as local. */
+export async function githubAccess(cwd: string, opts: GitHubOpts = {}): Promise<GitHubAccess> {
+  const origin = (await execGit(cwd, ['config', '--get', 'remote.origin.url'], { runner: opts.runner })).stdout.trim();
+  if (!origin) return { state: 'local' };
+  if (opts.ghExec) return { state: 'github' };
+  const host = /^(?:\/|\.|file:)/.test(origin) ? null : /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([\w.-]+)[:/]/i.exec(origin)?.[1];
+  if (!host) return { state: 'local' };
+  // An SSH alias such as "github-work" has no dot; gh resolves it by itself.
+  const auth = await execGh(cwd, host.includes('.') ? ['auth', 'status', '--hostname', host] : ['auth', 'status'], opts);
+  if (!host.includes('.') && !/github/i.test(host)) return { state: 'local' };
+  if (auth.exitCode === 0) return { state: 'github' };
+  if (!/github/i.test(host)) return { state: 'local' };
+  return { state: 'unavailable', reason: auth.exitCode === 127 ? '执行机上没有 gh' : 'gh 没有登录或连不上 GitHub' };
 }
 
-async function pushBranchSafely(
-  projectCwd: string,
-  branchName: string,
-  opts: { runner?: CommandRunner; hasCustomGhExec: boolean; skipPush?: boolean },
-): Promise<void> {
-  if (opts.skipPush) return;
-
-  const remoteCheck = await execGit(
-    projectCwd,
-    ['config', '--get', 'remote.origin.url'],
-    { runner: opts.runner },
-  );
-  const hasOrigin = remoteCheck.exitCode === 0 && remoteCheck.stdout.trim().length > 0;
-
-  if (!hasOrigin) {
-    // Allow unit tests with mocked `ghExec` and local-only temp repos to test PR
-    // idempotency without requiring a network remote; fail loudly in real runs.
-    if (opts.hasCustomGhExec) return;
-    throw new Error(
-      `Cannot push branch "${branchName}": no "origin" remote configured in "${projectCwd}"`,
-    );
-  }
-
-  // Never uses --force
-  await execGitOrThrow(
-    projectCwd,
-    ['push', '-u', 'origin', `${branchName}:${branchName}`],
-    { runner: opts.runner, timeoutMs: 150_000 },
-  );
+/** Fast-forward push only; a remote branch with other commits is left alone and reported. */
+export async function pushBranch(cwd: string, branch: string, sha: string, opts: GitHubOpts = {}): Promise<void> {
+  validateRefName(branch);
+  await execGitOrThrow(cwd, ['push', 'origin', `${sha}:refs/heads/${branch}`], { runner: opts.runner, timeoutMs: 150_000 });
 }
 
-async function findExistingPrUrl(
-  projectCwd: string,
-  headBranch: string,
-  opts: { ghExec?: GhExecFn; runner?: CommandRunner },
-): Promise<string | null> {
-  const out = await execGhOrThrow(
-    projectCwd,
-    ['pr', 'list', '--head', headBranch, '--json', 'url'],
-    { ghExec: opts.ghExec, runner: opts.runner },
-  );
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(out.trim() || '[]');
-  } catch {
-    throw new Error(`Failed to parse gh pr list JSON output: ${out.slice(0, 200)}`);
-  }
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    return null;
-  }
-  const first = parsed[0] as { url?: unknown };
-  return typeof first?.url === 'string' && first.url.trim().length > 0
-    ? first.url.trim()
-    : null;
+/** Delete a merged branch at the remote, unless someone added commits to it. */
+export async function deleteRemoteBranch(cwd: string, branch: string, sha: string, opts: GitHubOpts = {}): Promise<boolean> {
+  const at = (await execGit(cwd, ['ls-remote', 'origin', `refs/heads/${validateRefName(branch)}`], { runner: opts.runner })).stdout.split('\t')[0].trim();
+  if (at !== sha) return false;
+  return (await execGit(cwd, ['push', 'origin', '--delete', branch], { runner: opts.runner, timeoutMs: 150_000 })).exitCode === 0;
 }
 
-/**
- * Idempotently publish a single task branch as a GitHub Draft PR.
- * Always checks `gh pr list --head <branch> --json url` first; never force-pushes
- * and never auto-merges.
- */
-export async function publishTaskDraftPr(
-  params: PublishTaskDraftPrParams,
-): Promise<PublishTaskDraftPrResult> {
-  const { projectCwd, task, targetBranch, ghExec, runner, skipPush } = params;
-  if (!task.branch_name) {
-    throw new Error(`Task "${task.id}" has no branch_name assigned`);
-  }
-  const branchName = validateRefName(task.branch_name);
-  validateRefName(targetBranch);
+export interface RemotePullRequest {
+  number: number;
+  url: string;
+  state: 'open' | 'merged' | 'closed';
+  draft: boolean;
+  mergeSha: string | null;
+  headSha: string | null;
+  ci: TrainCiStatus;
+  failedChecks: string[];
+}
 
-  const closedIssues =
-    typeof task.github_issue_num === 'number' &&
-    Number.isInteger(task.github_issue_num) &&
-    task.github_issue_num > 0
-      ? [task.github_issue_num]
-      : [];
+const PR_FIELDS = 'number,url,state,isDraft,mergeCommit,headRefOid,statusCheckRollup';
 
-  const bodyParts: string[] = [
-    `## Task: ${task.title}`,
-    '',
-    task.description.trim() || '_No description provided._',
-  ];
-
-  if (task.acceptance && task.acceptance.length > 0) {
-    bodyParts.push('', '### Acceptance Criteria');
-    for (const item of task.acceptance) {
-      bodyParts.push(`- [x] ${item}`);
-    }
-  }
-
-  bodyParts.push('', '### 0-Token Verification Gate', formatGateSummary(task.gate_report));
-
-  if (closedIssues.length > 0) {
-    bodyParts.push('', ...closedIssues.map((num) => `Closes #${num}`));
-  }
-
-  bodyParts.push(
-    '',
-    '---',
-    '_Created as a Draft PR by Relay Workbench. Human review and manual merge required._',
-  );
-  const body = bodyParts.join('\n');
-
-  const existingUrl = await findExistingPrUrl(projectCwd, branchName, { ghExec, runner });
-  if (existingUrl) {
-    return {
-      prUrl: existingUrl,
-      alreadyExisted: true,
-      branchName,
-      targetBranch,
-      closedIssues,
-      body,
-    };
-  }
-
-  await pushBranchSafely(projectCwd, branchName, {
-    runner,
-    hasCustomGhExec: Boolean(ghExec),
-    skipPush,
-  });
-
-  const createOut = await execGhOrThrow(
-    projectCwd,
-    [
-      'pr',
-      'create',
-      '--draft',
-      '--base',
-      targetBranch,
-      '--head',
-      branchName,
-      '--title',
-      task.title,
-      '--body',
-      body,
-    ],
-    { ghExec, runner },
-  );
-
+function remotePr(raw: Record<string, unknown>): RemotePullRequest {
+  const state = String(raw.state ?? 'OPEN').toLowerCase();
+  const ci = evaluateCiStatus(raw.statusCheckRollup as RawCheckEntry[] | undefined);
   return {
-    prUrl: extractPrUrl(createOut),
-    alreadyExisted: false,
-    branchName,
-    targetBranch,
-    closedIssues,
-    body,
+    ci: ci.ciStatus, failedChecks: ci.failedChecks.map((x) => x.name),
+    number: Number(raw.number), url: String(raw.url ?? ''),
+    state: state === 'merged' || state === 'closed' ? state : 'open',
+    draft: raw.isDraft === true,
+    mergeSha: (raw.mergeCommit as { oid?: string } | null)?.oid ?? null,
+    headSha: typeof raw.headRefOid === 'string' ? raw.headRefOid : null,
   };
 }
 
+async function ghJson(cwd: string, args: string[], opts: GitHubOpts): Promise<unknown> {
+  const out = await execGhOrThrow(cwd, args, opts);
+  try { return JSON.parse(out.trim() || 'null'); } catch { throw new Error(`看不懂 gh 的输出：${out.slice(0, 200)}`); }
+}
+
+export async function viewPullRequest(cwd: string, number: number, opts: GitHubOpts = {}): Promise<RemotePullRequest> {
+  return remotePr(await ghJson(cwd, ['pr', 'view', String(number), '--json', PR_FIELDS], opts) as Record<string, unknown>);
+}
+
+export interface PullRequestDraft {
+  head: string;
+  base: string;
+  title: string;
+  body: string;
+  draft?: boolean;
+  labels?: string[];
+  /** Known from an earlier sync. */
+  number?: number | null;
+}
+
 /**
- * Idempotently publish a single consolidated Draft PR for a Release Train branch
- * summarizing all boarded tasks, linked `Closes #<issue>` references, and
- * 0-Token gate verification proofs. Never auto-merges.
+ * Open the pull request, or bring the existing one up to date. Finding it by
+ * branch first is what makes a repeat after a crash harmless.
  */
-export async function publishTrainPr(
-  params: PublishTrainPrParams,
-): Promise<PublishTrainPrOutput> {
-  const { projectCwd, train, boardedTasks, ghExec, runner, skipPush } = params;
-  const branchName = validateRefName(train.branch_name);
-  const baseBranch = validateRefName(train.base_branch);
+export async function upsertPullRequest(cwd: string, pr: PullRequestDraft, opts: GitHubOpts = {}): Promise<RemotePullRequest & { warning: string | null }> {
+  validateRefName(pr.head); validateRefName(pr.base);
+  let found: RemotePullRequest | null = pr.number ? await viewPullRequest(cwd, pr.number, opts) : null;
+  if (!found) {
+    const list = await ghJson(cwd, ['pr', 'list', '--head', pr.head, '--state', 'all', '--json', PR_FIELDS], opts);
+    const rows = (Array.isArray(list) ? list as Array<Record<string, unknown>> : []).map(remotePr);
+    found = rows.find((x) => x.state === 'open') ?? rows.find((x) => x.state === 'merged') ?? null;
+  }
+  if (found?.state === 'open') {
+    await execGhOrThrow(cwd, ['api', '-X', 'PATCH', `repos/{owner}/{repo}/pulls/${found.number}`, '--silent',
+      '-f', `title=${pr.title}`, '-f', `body=${pr.body}`, '-f', `base=${pr.base}`], opts);
+  } else if (!found) {
+    const args = ['pr', 'create', '--base', pr.base, '--head', pr.head, '--title', pr.title, '--body', pr.body];
+    let made = await execGh(cwd, pr.draft ? [...args, '--draft'] : args, opts);
+    // Private repositories on a free plan have no drafts.
+    if (made.exitCode !== 0 && pr.draft && /draft/i.test(made.stderr)) made = await execGh(cwd, args, opts);
+    if (made.exitCode !== 0) throw new Error((made.stderr || made.stdout).trim().slice(-400) || 'gh pr create 失败');
+    const url = /https?:\/\/\S+\/(\d+)/.exec(made.stdout.split('\n').reverse().join('\n'));
+    if (!url) throw new Error(`看不懂 gh 的输出：${made.stdout.slice(0, 200)}`);
+    found = { number: Number(url[1]), url: url[0], state: 'open', draft: Boolean(pr.draft), mergeSha: null, headSha: null, ci: 'unknown', failedChecks: [] };
+  }
+  let warning: string | null = null;
+  if (found.state === 'open' && pr.labels?.length) {
+    const res = await execGh(cwd, ['pr', 'edit', String(found.number), '--add-label', pr.labels.join(',')], opts);
+    if (res.exitCode !== 0) warning = `标签 ${pr.labels.join('、')} 没加上：${(res.stderr || res.stdout).trim().slice(0, 200)}`;
+  }
+  return { ...found, warning };
+}
 
-  const boardedTaskIds = boardedTasks.map((t) => t.id);
-  const issueSet = new Set<number>();
-  for (const t of boardedTasks) {
-    for (const n of t.context?.issueNumbers ?? []) if (Number.isSafeInteger(n) && n > 0) issueSet.add(n);
-    if (
-      typeof t.github_issue_num === 'number' &&
-      Number.isInteger(t.github_issue_num) &&
-      t.github_issue_num > 0
-    ) {
-      issueSet.add(t.github_issue_num);
+/** Merge exactly the checked commit, within the branch's rules. Throws with GitHub's reason. */
+export async function mergePullRequest(cwd: string, pr: RemotePullRequest, sha: string, opts: GitHubOpts & { retryMs?: number } = {}): Promise<void> {
+  if (pr.draft) await execGhOrThrow(cwd, ['pr', 'ready', String(pr.number)], opts);
+  for (let attempt = 1; ; attempt += 1) {
+    const res = await execGh(cwd, ['pr', 'merge', String(pr.number), '--merge', '--match-head-commit', sha], opts);
+    if (res.exitCode === 0) return;
+    const text = (res.stderr || res.stdout).trim();
+    // Right after a push GitHub has not worked out yet whether it can merge.
+    if (attempt < 4 && /not mergeable|was modified|try again|unknown/i.test(text) && !/policy|prohibit|required|review|conflict/i.test(text)) {
+      await new Promise((r) => setTimeout(r, opts.retryMs ?? 4_000));
+      continue;
     }
+    throw new Error(text.slice(-500) || 'gh pr merge 失败');
   }
-  const closedIssues = Array.from(issueSet).sort((a, b) => a - b);
+}
 
-  const bodyParts: string[] = [
-    `## Release Train: ${train.name}`,
-    '',
-    `- **Train Branch**: \`${branchName}\` -> \`${baseBranch}\``,
-    `- **Boarded Carriages**: ${boardedTasks.length}`,
-    '',
-    '### Boarded Tasks',
-  ];
-
-  if (boardedTasks.length === 0) {
-    bodyParts.push('- _No boarded tasks recorded._');
-  } else {
-    for (const task of boardedTasks) {
-      const issueTag = task.github_issue_num ? ` (#${task.github_issue_num})` : '';
-      const shaTag = task.candidate_sha ? ` \`${task.candidate_sha.slice(0, 8)}\`` : '';
-      const gateTag = task.gate_report
-        ? task.gate_report.passed
-          ? 'Gate: PASS'
-          : 'Gate: FAIL'
-        : 'Gate: N/A';
-      bodyParts.push(`- [x] **${task.title}**${issueTag}${shaTag} — ${gateTag}`);
-      for (const item of task.context?.items ?? []) {
-        bodyParts.push(`  - ${item.title}${item.verify ? ` — 验证：${item.verify}` : ''}`);
-      }
-    }
+export async function listLabelled(cwd: string, labels: string[], opts: GitHubOpts = {}): Promise<Array<{ number: number; title: string; url: string }>> {
+  const seen = new Map<number, { number: number; title: string; url: string }>();
+  // One query per label: gh joins several --label with AND.
+  for (const label of labels) {
+    const rows = await ghJson(cwd, ['pr', 'list', '--state', 'open', '--label', label, '--limit', '100', '--json', 'number,title,url'], opts);
+    for (const x of Array.isArray(rows) ? rows as Array<{ number: number; title: string; url: string }> : []) seen.set(x.number, { number: x.number, title: x.title, url: x.url });
   }
+  return [...seen.values()];
+}
 
-  bodyParts.push('', '### 0-Token Gate Verification Proof');
-  if (boardedTasks.length === 0) {
-    bodyParts.push('- _No gate reports._');
-  } else {
-    for (const task of boardedTasks) {
-      bodyParts.push(`#### ${task.title} (\`${task.id}\`)`);
-      bodyParts.push(formatGateSummary(task.gate_report));
-    }
-  }
+// ---- Text that may end up in a public repository ----
 
-  if (closedIssues.length > 0) {
-    bodyParts.push('', ...closedIssues.map((num) => `Closes #${num}`));
-  }
+const LOCAL_PATH = /(?:file:\/\/)?(?<![\w.])(?:~|\/(?:Users|Volumes|home|root|private|tmp|var|opt|mnt|srv|etc))\/[^\s"'`<>()|，。；：！？、（）「」《》【】“”]*/g;
 
-  bodyParts.push(
-    '',
-    '---',
-    '_Consolidated Release Train Draft PR created by Relay Workbench. Human approval and manual merge required._',
-  );
-  const body = bodyParts.join('\n');
+/** Drops paths of this machine. `roots` (project, worktree) become repository paths. */
+export function publicText(text: string, roots: Array<string | null | undefined> = []): string {
+  const own = roots.filter((x): x is string => Boolean(x)).sort((a, b) => b.length - a.length);
+  return text.split(/(https?:\/\/[!-(*-~]+)/).map((part, i) => {
+    if (i % 2) return part;
+    for (const root of own) part = part.split(`${root}/`).join('').split(root).join('.');
+    return part.replace(/(^|[^\w-])(-[A-Za-z])(?=\/(?:Users|Volumes|home|tmp))/g, '$1$2 ')
+      .replace(LOCAL_PATH, '（本机路径）').replace(/\b[A-Za-z]:\\[^\s"']+/g, '（本机路径）');
+  }).join('');
+}
 
-  const existingUrl = await findExistingPrUrl(projectCwd, branchName, { ghExec, runner });
-  if (existingUrl) {
-    return {
-      prUrl: existingUrl,
-      alreadyExisted: true,
-      branchName,
-      baseBranch,
-      boardedTaskIds,
-      closedIssues,
-      body,
-    };
-  }
+export interface BodyItem { title: string; accept: string[]; verify: string | null; link?: string }
 
-  await pushBranchSafely(projectCwd, branchName, {
-    runner,
-    hasCustomGhExec: Boolean(ghExec),
-    skipPush,
-  });
-
-  const prTitle = `[Release Train] ${train.name} (${boardedTasks.length} tasks)`;
-  const createOut = await execGhOrThrow(
-    projectCwd,
-    [
-      'pr',
-      'create',
-      '--draft',
-      '--base',
-      baseBranch,
-      '--head',
-      branchName,
-      '--title',
-      prTitle,
-      '--body',
-      body,
-    ],
-    { ghExec, runner },
-  );
-
-  return {
-    prUrl: extractPrUrl(createOut),
-    alreadyExisted: false,
-    branchName,
-    baseBranch,
-    boardedTaskIds,
-    closedIssues,
-    body,
-  };
+/** Requirements, what changed, how it was verified, and the issues it closes. Nothing from the chat. */
+export function pullRequestBody(input: {
+  items: BodyItem[];
+  changes: string[];
+  report: GateReport | null;
+  issues: number[];
+  roots?: Array<string | null | undefined>;
+}): string {
+  const checks = (input.report?.checks ?? []).map((c) => `- ${c.label}：${{ pass: '通过', fail: '没通过', skipped: '没有配置，未检查' }[c.status]}`);
+  return publicText([
+    '## 需求',
+    ...input.items.flatMap((x) => [`- ${x.title}${x.link ? `（${x.link}）` : ''}`, ...x.accept.map((a) => `  - ${a}`)]),
+    '', '## 改动', ...input.changes.slice(0, 40).map((x) => `- ${x}`),
+    '', '## 验证', ...input.items.filter((x) => x.verify).map((x) => `- ${x.title}：${x.verify}`), ...checks,
+    ...(input.issues.length ? ['', ...[...new Set(input.issues)].sort((a, b) => a - b).map((n) => `Closes #${n}`)] : []),
+  ].join('\n'), input.roots).slice(0, 60_000);
 }
 
 function inferPriorityFromLabels(labels: string[]): 1 | 2 | 3 {

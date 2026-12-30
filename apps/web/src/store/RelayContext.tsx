@@ -23,14 +23,14 @@ import type {
   NeedsYouResolution,
   Project,
   RemoteHost,
-  RemoteHostProbeResult,
   RollbackSessionRequest,
   RollbackSessionResponse,
   Session,
   SessionDiffResponse,
   SessionEvent,
   SseEnvelope,
-  Task,
+  HomeEntry,
+  Run,
   Train,
   UpdateArtifactRequest,
   UpdateProjectRequest,
@@ -38,15 +38,24 @@ import type {
   UpdateSessionRequest,
   FlowMode,
 } from '@relay/shared';
-import {
-  apiClient,
-  getInitialMockMode,
-  mockBackend,
-  type SseConnectionState,
-} from '../api/client';
+import { apiClient, type SseConnectionState } from '../api/client';
+import { answerMenu as postMenuAnswer, getHome, listSessionRuns } from '../api/flowApi';
+import { errorText } from '../api/request';
+import { onceStore } from '../utils/attention';
+import type { AgentLimits, GitState } from '@relay/shared';
+import { useAttention } from './useAttention';
+import { useStatus } from './useStatus';
 
-export type PageKey = 'work' | 'inbox' | 'pool' | 'schedule' | 'insight' | 'runners';
-export type InspectorTab = 'files' | 'history' | 'diff' | 'tests' | 'art';
+export type PageKey = 'work' | 'home' | 'schedule' | 'settings';
+export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'usage';
+export type InspectorTab = 'progress' | 'files' | 'history' | 'diff' | 'tests' | 'art';
+
+/** The place in a chat to show: a tool call, or whatever was said around a moment. */
+export interface ChatAnchor {
+  sessionId: string;
+  at: number;
+  toolUseId?: string | null;
+}
 
 export interface FilePreviewModalData {
   path: string;
@@ -74,7 +83,6 @@ interface RelayContextValue {
   activeProjectId: string | null;
   activeProject: Project | null;
   remoteHosts: RemoteHost[];
-  probeResultsByHostId: Record<string, RemoteHostProbeResult>;
   sessions: Session[];
   activeSessionId: string | null;
   activeSession: Session | null;
@@ -89,15 +97,43 @@ interface RelayContextValue {
   loading: boolean;
   loadError: string | null;
 
-  // Connection & Mode
+  // Requirements, of all projects
+  home: HomeEntry[];
+  homeState: 'loading' | 'ready' | 'error';
+  homeError: string | null;
+  reloadHome: () => Promise<void>;
+  /** Counts up whenever a lane, train, pull request, run or requirement changed. */
+  flowVersion: number;
+  pipelinesVersion: number;
+  /** Runs seen on the stream or loaded by a view. */
+  runs: Record<string, Run>;
+  mergeRuns: (list: Run[]) => void;
+  /** The requirement shown in place of the page, if any. */
+  openItemId: string | null;
+  openItem: (id: string) => void;
+  closeItem: () => void;
+  /** The process of one run, shown on top of the page it was opened from. */
+  openRunId: string | null;
+  openRun: (id: string) => void;
+  closeRun: () => void;
+  /** Shows the process of a run beside the chat. */
+  panelRunId: string | null;
+  showRun: (id: string | null) => void;
+  limits: AgentLimits[];
+  gitBySession: Record<string, GitState>;
+  gitByProject: Record<string, GitState>;
+  refreshGit: (scope: 'sessions' | 'projects', id: string) => Promise<void>;
+  /** An empty composer in a project; the first message makes the chat. */
+  startChat: (projectId: string) => void;
+  settingsTab: SettingsTab;
+  openSettings: (tab: SettingsTab) => void;
+  /** Chats with something new since they were last open. */
+  sessionNews: Set<string>;
+  chatAnchor: ChatAnchor | null;
+  openChatAt: (anchor: ChatAnchor) => void;
+  clearChatAnchor: () => void;
+
   sseStatus: SseConnectionState;
-  lastTaskSse:
-    | { kind: 'task'; task: Task; nonce: number }
-    | { kind: 'task_deleted'; id: string; nonce: number }
-    | null;
-  lastTrainSse: { train: Train; nonce: number } | null;
-  useMock: boolean;
-  toggleMockMode: (next?: boolean) => void;
 
   // Layout & UI
   activePage: PageKey;
@@ -140,19 +176,9 @@ interface RelayContextValue {
 
   // Actions
   refreshAll: () => Promise<void>;
-  refreshRemoteHosts: () => Promise<RemoteHost[]>;
   addRemoteHost: (req: CreateRemoteHostRequest) => Promise<RemoteHost>;
   editRemoteHost: (id: string, req: UpdateRemoteHostRequest) => Promise<RemoteHost>;
   removeRemoteHost: (id: string) => Promise<void>;
-  testRemoteHost: (id: string) => Promise<RemoteHostProbeResult>;
-  installRemoteHooks: (
-    id: string,
-    cwd?: string,
-  ) => Promise<{ ok: boolean; path?: string; message?: string }>;
-  installProjectHooks: (
-    projectId: string,
-  ) => Promise<{ ok: boolean; path?: string; message?: string }>;
-  updateProjectInStore: (project: Project) => void;
   selectProject: (projectId: string) => void;
   createProject: (req: CreateProjectRequest) => Promise<Project>;
   updateProject: (projectId: string, req: UpdateProjectRequest) => Promise<Project | null>;
@@ -182,6 +208,7 @@ interface RelayContextValue {
     resolution: NeedsYouResolution,
     status?: 'resolved' | 'dismissed',
   ) => Promise<void>;
+  answerMenu: (needId: string, index: number) => Promise<void>;
   refreshDiff: (sessionId: string) => Promise<void>;
   revertSessionFile: (sessionId: string, path: string) => Promise<boolean>;
   refreshArtifacts: (sessionId: string) => Promise<void>;
@@ -201,24 +228,23 @@ function getNotifPermission(): NotificationPermission | 'unsupported' {
 }
 
 export function RelayProvider({ children }: { children: ReactNode }) {
-  const [useMock, setUseMock] = useState<boolean>(() => getInitialMockMode());
-  const [sseStatus, setSseStatus] = useState<SseConnectionState>(() =>
-    getInitialMockMode() ? 'mock' : 'connecting',
-  );
-  const [lastTaskSse, setLastTaskSse] = useState<
-    | { kind: 'task'; task: Task; nonce: number }
-    | { kind: 'task_deleted'; id: string; nonce: number }
-    | null
-  >(null);
-  const [lastTrainSse, setLastTrainSse] = useState<{ train: Train; nonce: number } | null>(null);
-  const sseNonceRef = useRef(0);
+  const [sseStatus, setSseStatus] = useState<SseConnectionState>('connecting');
+
+  const [home, setHome] = useState<HomeEntry[]>([]);
+  const [homeState, setHomeState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [homeError, setHomeError] = useState<string | null>(null);
+  const [flowVersion, setFlowVersion] = useState(0);
+  const [pipelinesVersion, setPipelinesVersion] = useState(0);
+  const [runs, setRuns] = useState<Record<string, Run>>({});
+  const [openItemId, setOpenItemId] = useState<string | null>(null);
+  const [openRunId, setOpenRunId] = useState<string | null>(null);
+  const [panelRunId, setPanelRunId] = useState<string | null>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('project');
+  const [chatAnchor, setChatAnchor] = useState<ChatAnchor | null>(null);
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [remoteHosts, setRemoteHosts] = useState<RemoteHost[]>([]);
-  const [probeResultsByHostId, setProbeResultsByHostId] = useState<
-    Record<string, RemoteHostProbeResult>
-  >({});
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [eventsBySession, setEventsBySession] = useState<Record<string, SessionEvent[]>>({});
@@ -236,7 +262,12 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // UI state
-  const [activePage, setActivePage] = useState<PageKey>('work');
+  const [activePage, setPage] = useState<PageKey>('work');
+  const setActivePage = useCallback((page: PageKey) => {
+    setOpenItemId(null);
+    setOpenRunId(null);
+    setPage(page);
+  }, []);
   const [sidebarFolded, setSidebarFolded] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [inspectorHidden, setInspectorHidden] = useState<boolean>(
@@ -268,6 +299,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
   const diffDebounceTimersRef = useRef<Record<string, number>>({});
+  // The stream is opened once; it reaches the current handlers through these.
+  const announceRef = useRef<(need: NeedsYouItem) => void>(() => {});
+  const trainRef = useRef<(train: Train) => void>(() => {});
+  const onceRef = useRef(onceStore('relay_announced', typeof window === 'undefined' ? null : window.localStorage));
 
   const openNewSessionModal = useCallback((presetGroup?: string | null) => {
     setNewSessionPresetGroup(presetGroup?.trim() || null);
@@ -343,9 +378,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       const perm = await Notification.requestPermission();
       setNotifPermission(perm);
       if (perm === 'granted') {
-        showToast('已开启桌面通知：新待办到达时将自动提醒');
+        showToast('桌面通知已开启');
         new Notification('Relay 桌面通知已就绪', {
-          body: '当有待授权、待澄清或阻塞任务时，将自动弹出提醒。',
+          body: '需要你、卡住、发布结束时会提醒。',
         });
       } else if (perm === 'denied') {
         showToast('桌面通知权限已被拒绝，可在浏览器站点设置中重新允许');
@@ -381,19 +416,12 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     }
   }, [showToast]);
 
-  const refreshRemoteHosts = useCallback(async (): Promise<RemoteHost[]> => {
-    try {
-      const res = await apiClient.listRemoteHosts();
-      const items = res.items ?? [];
-      setRemoteHosts(items);
-      if (apiClient.isMockMode()) {
-        setProbeResultsByHostId((prev) => ({ ...mockBackend.probeResults, ...prev }));
-      }
-      return items;
-    } catch {
-      return [];
-    }
+  const mergeRuns = useCallback((list: Run[]) => {
+    if (list.length) setRuns(prev => ({ ...prev, ...Object.fromEntries(list.map(run => [run.id, run])) }));
   }, []);
+  useEffect(() => {
+    if (activeSessionId) listSessionRuns(activeSessionId).then(mergeRuns, () => {});
+  }, [activeSessionId, mergeRuns]);
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
@@ -412,9 +440,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setHealth(healthRes);
       setProjects(projectList);
       setRemoteHosts(remoteHostsRes.items ?? []);
-      if (apiClient.isMockMode()) {
-        setProbeResultsByHostId({ ...mockBackend.probeResults });
-      }
       setSessions(sessionList);
       setNeedsYou(needsYouRes.items);
       setInsights(insightsRes);
@@ -446,17 +471,64 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     }
   }, [activeProjectId, activeSessionId, loadSessionDetails]);
 
-  // Initial load & reload on mock mode switch
   useEffect(() => {
-    apiClient.setMockMode(useMock);
-    setEventsBySession({});
-    setArtifactsBySession({});
-    setDiffBySession({});
-
-    setProbeResultsByHostId({});
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useMock]);
+  }, []);
+
+  const homeRequest = useRef(0);
+  const reloadHome = useCallback(async () => {
+    const request = ++homeRequest.current;
+    try {
+      const [entries, needs] = await Promise.all([getHome(), apiClient.listNeedsYou().catch(() => null)]);
+      if (request !== homeRequest.current) return;
+      if (needs) setNeedsYou(needs.items);
+      setHome(entries);
+      setHomeState('ready');
+      setHomeError(null);
+    } catch (err) {
+      if (request !== homeRequest.current) return;
+      // Keep showing what is known; the next change tries again.
+      setHomeState(prev => (prev === 'ready' ? prev : 'error'));
+      setHomeError(errorText(err));
+    }
+  }, []);
+
+  // One change often comes as several messages, so the list is read once they have settled.
+  useEffect(() => {
+    const timer = window.setTimeout(() => void reloadHome(), flowVersion ? 300 : 0);
+    return () => window.clearTimeout(timer);
+  }, [flowVersion, reloadHome]);
+
+  const openItem = useCallback((id: string) => {
+    setOpenItemId(id);
+    setOpenRunId(null);
+    setMobileMenuOpen(false);
+  }, []);
+  const closeItem = useCallback(() => setOpenItemId(null), []);
+  const openRun = useCallback((id: string) => setOpenRunId(id), []);
+  const closeRun = useCallback(() => setOpenRunId(null), []);
+  const showRun = useCallback((id: string | null) => {
+    setPanelRunId(id);
+    if (!id) return;
+    setInspectorTab('progress');
+    setInspectorHidden(false);
+  }, []);
+  useEffect(() => setPanelRunId(null), [activeSessionId]);
+  const startChat = useCallback((projectId: string) => {
+    setActiveProjectId(projectId);
+    setActiveSessionId(null);
+    setActivePage('work');
+    setMobileMenuOpen(false);
+  }, [setActivePage]);
+  const { limits, gitBySession, gitByProject, refreshGit, onLimits, onGit } = useStatus({
+    connected: sseStatus === 'connected', projects, activeProjectId, session: sessions.find(s => s.id === activeSessionId) ?? null,
+  });
+
+  const openSettings = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setActivePage('settings');
+  }, [setActivePage]);
 
   // Load session details when activeSessionId changes
   useEffect(() => {
@@ -478,7 +550,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId, useMock]);
+  }, [activeProjectId]);
 
   // Auto-open TerminalDrawer when switching to a native non-Claude agent session
   const lastAutoOpenedSessionIdRef = useRef<string | null>(null);
@@ -506,10 +578,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       hadSseDisconnectRef.current = true;
       return;
     }
-    if (sseStatus === 'mock') {
-      hadSseDisconnectRef.current = false;
-      return;
-    }
     if (sseStatus === 'connected' && (prev === 'disconnected' || hadSseDisconnectRef.current)) {
       hadSseDisconnectRef.current = false;
       void (async () => {
@@ -520,6 +588,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           ]);
           setSessions(sessionList);
           setNeedsYou(needsYouRes.items);
+          setFlowVersion(v => v + 1);
+          for (const item of needsYouRes.items) if (item.status === 'pending') announceRef.current(item);
           const curActiveId = activeSessionIdRef.current;
           if (curActiveId && sessionList.some((s) => s.id === curActiveId)) {
             await loadSessionDetails(curActiveId);
@@ -530,31 +600,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       })();
     }
   }, [sseStatus, loadSessionDetails]);
-
-  // Trigger desktop notification helper
-  const fireDesktopNotification = useCallback(
-    (item: NeedsYouItem) => {
-      if (typeof window === 'undefined' || !('Notification' in window)) return;
-      if (Notification.permission !== 'granted') return;
-      const kindLabel: Record<NeedsYouItem['kind'], string> = {
-        permission: '待授权',
-        question: '待澄清',
-        blocked: '阻塞',
-        review: '待验收',
-      };
-      const n = new Notification(`Relay · ${kindLabel[item.kind]}`, {
-        body: item.title,
-        tag: item.id,
-      });
-      n.onclick = () => {
-        window.focus();
-        setActiveSessionId(item.session_id);
-        setActivePage('work');
-        n.close();
-      };
-    },
-    [],
-  );
 
   const leaveArchived = useCallback((session: Session) => {
     if (!session.archived) return;
@@ -567,6 +612,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const disconnect = apiClient.connectStream(
       (env: SseEnvelope) => {
+        const { type, data } = env as { type: string; data: unknown };
+        if (type === 'limits') return onLimits(data as AgentLimits);
+        if (type === 'git') return onGit(data as Parameters<typeof onGit>[0]);
         switch (env.type) {
           case 'event': {
             const ev = env.data;
@@ -633,38 +681,34 @@ export function RelayProvider({ children }: { children: ReactNode }) {
             });
             break;
           }
-          case 'task': {
-            sseNonceRef.current += 1;
-            setLastTaskSse({ kind: 'task', task: env.data, nonce: sseNonceRef.current });
+          case 'run':
+            mergeRuns([env.data]);
+            setFlowVersion(v => v + 1);
             break;
-          }
-          case 'task_deleted': {
-            sseNonceRef.current += 1;
-            setLastTaskSse({ kind: 'task_deleted', id: env.data.id, nonce: sseNonceRef.current });
+          case 'train':
+            trainRef.current(env.data);
+            setFlowVersion(v => v + 1);
             break;
-          }
-          case 'train': {
-            sseNonceRef.current += 1;
-            setLastTrainSse({ train: env.data, nonce: sseNonceRef.current });
+          case 'task':
+          case 'task_deleted':
+          case 'item':
+          case 'pull_request':
+            setFlowVersion(v => v + 1);
             break;
-          }
+          case 'pipelines':
+            setPipelinesVersion(v => v + 1);
+            break;
           case 'needs_you': {
             const item = env.data;
-            let isBrandNewPending = false;
             setNeedsYou((prev) => {
               const idx = prev.findIndex((x) => x.id === item.id);
-              if (idx < 0) {
-                isBrandNewPending = item.status === 'pending';
-                return [item, ...prev];
-              }
+              if (idx < 0) return [item, ...prev];
               const next = [...prev];
               next[idx] = item;
               return next;
             });
-            if (isBrandNewPending) {
-              showToast(`新待办 · ${item.title}`);
-              fireDesktopNotification(item);
-            }
+            setFlowVersion(v => v + 1);
+            if (item.status === 'pending') announceRef.current(item);
             break;
           }
           case 'artifact': {
@@ -724,7 +768,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       (status) => setSseStatus(status),
     );
     return disconnect;
-  }, [useMock, fireDesktopNotification, scheduleDiffRefresh, showToast, leaveArchived]);
+  }, [scheduleDiffRefresh, leaveArchived, mergeRuns, onLimits, onGit]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+N, Escape)
   useEffect(() => {
@@ -746,17 +790,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [projectModalOpen, budgetModalOpen, promptDialog, openNewSessionModal]);
-
-  const toggleMockMode = useCallback(
-    (next?: boolean) => {
-      setUseMock((prev) => {
-        const target = typeof next === 'boolean' ? next : !prev;
-        showToast(target ? '已切换至本地 Mock 演示模式' : '已切换至实时本地后端 (/api)');
-        return target;
-      });
-    },
-    [showToast],
-  );
 
   const addRemoteHost = useCallback(
     async (req: CreateRemoteHostRequest): Promise<RemoteHost> => {
@@ -783,11 +816,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       const target = remoteHosts.find((h) => h.id === id);
       await apiClient.deleteRemoteHost(id);
       setRemoteHosts((prev) => prev.filter((h) => h.id !== id));
-      setProbeResultsByHostId((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
       setProjects((prev) =>
         prev.map((p) => (p.remote_host_id === id ? { ...p, remote_host_id: null } : p)),
       );
@@ -798,91 +826,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     },
     [remoteHosts, showToast],
   );
-
-  const testRemoteHost = useCallback(
-    async (id: string): Promise<RemoteHostProbeResult> => {
-      const result = await apiClient.probeRemoteHost(id);
-      setProbeResultsByHostId((prev) => ({ ...prev, [id]: result }));
-      // Refresh host list so status, last_seen_at, lease_generation, last_error stay in sync
-      const updatedList = await refreshRemoteHosts();
-      if (!updatedList.some((h) => h.id === id)) {
-        setRemoteHosts((prev) =>
-          prev.map((h) =>
-            h.id === id
-              ? {
-                  ...h,
-                  status: result.reachable ? 'online' : 'offline',
-                  last_seen_at: result.reachable ? result.checkedAt : h.last_seen_at,
-                  last_error: result.reachable ? null : (result.error ?? '连接失败'),
-                }
-              : h,
-          ),
-        );
-      }
-      const hostName =
-        updatedList.find((h) => h.id === id)?.name ??
-        remoteHosts.find((h) => h.id === id)?.name ??
-        id;
-      if (result.reachable) {
-        showToast(
-          `${hostName} 连接成功 (${result.latencyMs}ms${result.claudeVersion ? ` · ${result.claudeVersion}` : ''})`,
-        );
-      } else {
-        showToast(`${hostName} 连接失败：${result.error || '请检查 SSH 配置'}`);
-      }
-      return result;
-    },
-    [refreshRemoteHosts, remoteHosts, showToast],
-  );
-
-  const installRemoteHooks = useCallback(
-    async (
-      id: string,
-      cwd?: string,
-    ): Promise<{ ok: boolean; path?: string; message?: string }> => {
-      const res = await apiClient.installRemoteHostHooks(id, cwd);
-      const hostName = remoteHosts.find((h) => h.id === id)?.name ?? id;
-      if (res.ok) {
-        showToast(res.message || `已为 ${hostName} 安装远端 Hooks${res.path ? ` (${res.path})` : ''}`);
-      } else {
-        showToast(res.message || `安装 ${hostName} 远端 Hooks 失败`);
-      }
-      return res;
-    },
-    [remoteHosts, showToast],
-  );
-
-  const installProjectHooks = useCallback(
-    async (projectId: string): Promise<{ ok: boolean; path?: string; message?: string }> => {
-      try {
-        const res = await apiClient.installProjectHooks(projectId);
-        const resolvedPath = res.path ?? res.filePath;
-        const projName = projectsRef.current.find((p) => p.id === projectId)?.name ?? projectId;
-        if (res.ok) {
-          showToast(
-            res.message ||
-              `已为项目「${projName}」安装本地 Hooks${resolvedPath ? ` (${resolvedPath})` : ''}`,
-          );
-        } else {
-          showToast(res.message || `安装项目「${projName}」Hooks 失败`);
-        }
-        return { ok: res.ok, path: resolvedPath, message: res.message };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast(`安装项目 Hooks 失败：${msg}`);
-        return { ok: false, message: msg };
-      }
-    },
-    [showToast],
-  );
-
-  const updateProjectInStore = useCallback((project: Project) => {
-    setProjects((prev) => {
-      const exists = prev.some((p) => p.id === project.id);
-      if (!exists) return [project, ...prev];
-      return prev.map((p) => (p.id === project.id ? project : p));
-    });
-  }, []);
 
   const selectProject = useCallback(
     (projectId: string) => {
@@ -1022,8 +965,21 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setMobileMenuOpen(false);
       void loadSessionDetails(sessionId);
     },
-    [sessions, loadSessionDetails],
+    [sessions, loadSessionDetails, setActivePage],
   );
+
+  const openChatAt = useCallback((anchor: ChatAnchor) => {
+    selectSession(anchor.sessionId, true);
+    setChatAnchor(anchor);
+  }, [selectSession]);
+  const clearChatAnchor = useCallback(() => setChatAnchor(null), []);
+
+  const { news: sessionNews, announce, trainChanged } = useAttention({
+    sessions, needsYou, activeSessionId: activePage === 'work' && !openItemId && !openRunId ? activeSessionId : null,
+    openSession: selectSession, openHome: () => setActivePage('home'), showToast, once: onceRef.current,
+  });
+  announceRef.current = announce;
+  trainRef.current = trainChanged;
 
   const createSession = useCallback(
     async (req: CreateSessionRequest): Promise<Session | null> => {
@@ -1286,6 +1242,11 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
+  const answerMenu = useCallback(async (needId: string, index: number) => {
+    const updated = await postMenuAnswer(needId, index);
+    if (updated?.id) setNeedsYou(prev => prev.map(x => (x.id === updated.id ? updated : x)));
+  }, []);
+
   const refreshDiff = useCallback(
     async (sessionId: string) => {
       try {
@@ -1419,7 +1380,6 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     activeProjectId,
     activeProject,
     remoteHosts,
-    probeResultsByHostId,
     sessions,
     activeSessionId,
     activeSession,
@@ -1434,10 +1394,33 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     loading,
     loadError,
     sseStatus,
-    lastTaskSse,
-    lastTrainSse,
-    useMock,
-    toggleMockMode,
+    home,
+    homeState,
+    homeError,
+    reloadHome,
+    flowVersion,
+    pipelinesVersion,
+    runs,
+    mergeRuns,
+    openItemId,
+    openItem,
+    closeItem,
+    openRunId,
+    openRun,
+    closeRun,
+    panelRunId,
+    showRun,
+    limits,
+    gitBySession,
+    gitByProject,
+    refreshGit,
+    startChat,
+    settingsTab,
+    openSettings,
+    sessionNews,
+    chatAnchor,
+    openChatAt,
+    clearChatAnchor,
     activePage,
     setActivePage,
     sidebarFolded,
@@ -1472,14 +1455,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     notifPermission,
     requestDesktopNotification,
     refreshAll,
-    refreshRemoteHosts,
     addRemoteHost,
     editRemoteHost,
     removeRemoteHost,
-    testRemoteHost,
-    installRemoteHooks,
-    installProjectHooks,
-    updateProjectInStore,
     selectProject,
     createProject,
     updateProject,
@@ -1498,6 +1476,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     resizeTerminal,
 
     resolveNeedsYou,
+    answerMenu,
     refreshDiff,
     revertSessionFile,
     refreshArtifacts,

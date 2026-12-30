@@ -43,6 +43,11 @@ export function registerHookRoutes(app: FastifyInstance, ctx: RouteContext): voi
     }
 
     const runner = ctx.getRunnerForSession(session);
+    if (runner?.handleHookEvent && runner.persistent && !session.archived && !ctx.isSessionActive(session.id)) {
+      // Claude moved on while Relay was not attached, e.g. a background task finished.
+      void ctx.reattach(session).then(() => runner.handleHookEvent?.(session.id, payload)).catch(() => {});
+      return reply.code(200).send({ ok: true, matched: true, delegated: true });
+    }
     if (runner?.handleHookEvent) {
       runner.handleHookEvent(session.id, payload);
       return reply.code(200).send({ ok: true, matched: true, delegated: true });

@@ -1,31 +1,61 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useState } from 'react';
 import { computeCacheWarmth, type Session } from '@relay/shared';
 import { Icon } from './Icon';
-import { AGENT_META, buildResumeCommand } from './ModelEffortPicker';
+import { AGENT_META } from './ModelEffortPicker';
 import { useRelay } from '../store/RelayContext';
-import { copyToClipboard, formatCountdown, formatTokens } from '../utils/format';
+import { errorText } from '../api/request';
+import type { GitState } from '@relay/shared';
+import { formatCountdown, formatWan, formatWhen } from '../utils/format';
+import { contextUse, limitsOf } from '../utils/limits';
+import { useNow } from '../utils/useNow';
+import { QuotaPair } from './Quota';
 
 interface StatusBarProps {
   session: Session;
+  /** Known from the changes when the server cannot tell more. */
   branch?: string;
 }
 
+function gitDetail(git: GitState): string {
+  return [
+    git.error ? `读取失败：${git.error}` : git.detached ? `没有在分支上，停在 ${git.sha?.slice(0, 7) ?? '未知提交'}` : `分支 ${git.branch ?? '未知'}`,
+    git.upstream ? `和 ${git.upstream} 比：领先 ${git.ahead}，落后 ${git.behind}` : '没有对应的远端分支',
+    `没提交的：改了 ${git.changed} 个，新文件 ${git.untracked} 个${git.conflicted ? `，冲突 ${git.conflicted} 个` : ''}`,
+    git.lane_worktree ? '在 lane 自己的工作树里' : null, git.path, `${formatWhen(git.checked_at)} 读取，点击刷新`,
+  ].filter(Boolean).join('\n');
+}
+
+/** Where the chat works and what is not committed or pushed there. */
+function GitChip({ session, branch }: { session: Session; branch?: string }) {
+  const { gitBySession, refreshGit, showToast } = useRelay();
+  const [busy, setBusy] = useState(false);
+  const git = gitBySession[session.id];
+  if (!git && !branch) return null;
+  const dirty = git ? git.changed + git.untracked : 0;
+  const name = git ? (git.detached ? git.sha?.slice(0, 7) ?? '分离' : git.branch) ?? branch : branch;
+  const detail = git ? gitDetail(git) : `分支 ${branch}`;
+  return <button type="button" className="git-chip" title={detail} aria-label={detail.replace(/\n/g, '，')} disabled={busy} onClick={async () => {
+    setBusy(true);
+    try { await refreshGit('sessions', session.id); } catch (err) { showToast(`读取分支失败：${errorText(err)}`); } finally { setBusy(false); }
+  }}>
+    <Icon name={busy ? 'LoaderCircle' : 'GitBranch'} size={13} className={busy ? 'spin' : git?.error || git?.conflicted ? 'red' : ''} />
+    <span className="branch">{name}</span>
+    {git?.lane_worktree && <span className="git-tag">lane</span>}
+    {git?.detached && <span className="git-tag orange">分离</span>}
+    {git && git.ahead > 0 && <span>↑{git.ahead}</span>}
+    {git && git.behind > 0 && <span className="orange">↓{git.behind}</span>}
+    {git && git.conflicted > 0 ? <span className="red">冲突 {git.conflicted}</span> : dirty > 0 && <span>未提交 {dirty}</span>}
+  </button>;
+}
+
 export function StatusBar({ session, branch }: StatusBarProps) {
-  const { remoteHosts, setActivePage, setProjectModalOpen, showToast } = useRelay();
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [copied, setCopied] = useState(false);
+  const { openSettings, limits: quotas } = useRelay();
 
   const agentCli = session.agent_cli ?? 'claude';
   const isClaude = agentCli === 'claude';
 
-  // Live 1-second tick for Prompt Cache warmth countdown (Claude sessions only)
-  useEffect(() => {
-    if (!isClaude) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [isClaude]);
+  const nowMs = useNow(isClaude ? 1000 : 60_000);
+  const limits = limitsOf(quotas, agentCli, session.remote_host_id ?? null);
 
   const warmth = computeCacheWarmth(
     session.last_active_at,
@@ -37,7 +67,7 @@ export function StatusBar({ session, branch }: StatusBarProps) {
   const hitPct = Math.round(
     (warmth.hitRate > 1 ? warmth.hitRate : warmth.hitRate * 100),
   );
-  const clampedContext = Math.max(0, Math.min(100, Math.round(session.context_pct || 0)));
+  const context = contextUse(session);
   const totalTokens =
     session.total_input_tokens +
     session.total_output_tokens +
@@ -48,57 +78,23 @@ export function StatusBar({ session, branch }: StatusBarProps) {
     warmth.tier === '1h' ? 'warm-1h' : warmth.tier === '5m' ? 'warm-5m' : 'cold';
   const warmthLabel =
     warmth.tier === '1h'
-      ? `1h 温热 ${formatCountdown(warmth.remainingSec)}`
+      ? `缓存 ${formatCountdown(warmth.remainingSec)}`
       : warmth.tier === '5m'
-        ? `5m 温热 ${formatCountdown(warmth.remainingSec)}`
-        : '已冷却';
-
-  const remoteHost = session.remote_host_id
-    ? remoteHosts.find((h) => h.id === session.remote_host_id) ?? null
-    : null;
-  const resumeInfo = buildResumeCommand(session.agent_cli, session.claude_session_id);
-  const resumeCmd = resumeInfo
-    ? remoteHost
-      ? `ssh -t${remoteHost.port && remoteHost.port !== 22 ? ` -p ${remoteHost.port}` : ''} ${remoteHost.username}@${remoteHost.host} 'cd ${session.cwd} && ${resumeInfo.cmd}'`
-      : resumeInfo.cmd
-    : null;
-
-  const handleCopyResume = async () => {
-    if (!resumeCmd) {
-      showToast('当前会话尚未分配可恢复的会话 ID');
-      return;
-    }
-    const ok = await copyToClipboard(resumeCmd);
-    if (ok) {
-      setCopied(true);
-      showToast(`已复制：${resumeCmd}`);
-      window.setTimeout(() => setCopied(false), 1800);
-    } else {
-      showToast(`复制失败，请手动执行：${resumeCmd}`);
-    }
-  };
+        ? `缓存 ${formatCountdown(warmth.remainingSec)}`
+        : '缓存已过期';
 
   return (
     <div className="row meta">
-      {branch && (
-        <button
-          type="button"
-          title={`当前 Git 分支：${branch} · 工作目录：${session.cwd}`}
-          onClick={() => setProjectModalOpen(true)}
-        >
-          <Icon name="GitBranch" size={14} />
-          <span className="branch">{branch}</span>
-        </button>
-      )}
+      <GitChip session={session} branch={branch} />
 
-      {isClaude ? (
+      {isClaude && !session.last_active_at ? null : isClaude ? (
         <span
           className={`cache-lamp ${warmthClass}`}
-          title={`Prompt Cache 状态：${warmthLabel} · TTL ${Math.round(warmth.ttlSec / 60)} 分钟 · 命中率 ${hitPct}%`}
+          title={warmth.isWarm ? `这段时间内继续对话，上下文按缓存价算。上次命中 ${hitPct}%` : '缓存过期了，下一次回复要重新读入上下文，会多花 token'}
         >
           <span className={`dot ${warmth.isWarm ? 'live' : ''}`} />
           <span>{warmthLabel}</span>
-          {hitPct > 0 && <span style={{ opacity: 0.8 }}>· 命中 {hitPct}%</span>}
+          {hitPct > 0 && <span style={{ opacity: 0.8 }}>· {hitPct}%</span>}
         </span>
       ) : (
         <span
@@ -112,14 +108,16 @@ export function StatusBar({ session, branch }: StatusBarProps) {
 
       <span className="push" />
 
-      {isClaude && (
+      {limits && <span className="quota-pair"><QuotaPair limits={limits} now={nowMs} /></span>}
+
+      {context && (
         <button
           type="button"
-          title="查看今日用量与缓存明细"
-          onClick={() => setActivePage('insight')}
+          className={context.pct !== null && context.pct >= 80 ? 'orange' : ''}
+          title={`这段对话现在有 ${context.tokens.toLocaleString()} token 的上下文${context.window ? `，到约 ${formatWan(context.window)} 时会自动压缩` : ''}，每次请求都要读一遍`}
+          onClick={() => openSettings('usage')}
         >
-          <i className="ring" style={{ '--p': `${clampedContext}%` } as CSSProperties} />
-          <span>上下文 {clampedContext}%</span>
+          <span>{formatWan(context.tokens)}{context.window ? ` 上下文 · ${context.pct}%` : ' 上下文'}</span>
         </button>
       )}
 
@@ -127,38 +125,10 @@ export function StatusBar({ session, branch }: StatusBarProps) {
         <button
           type="button"
           className="compacthide"
-          title="查看 Token 统计"
-          onClick={() => setActivePage('insight')}
+          title={`这段对话一共用了 ${formatWan(totalTokens)} token${session.total_cost_usd > 0 ? `，折算约 $${session.total_cost_usd.toFixed(2)}` : ''}`}
+          onClick={() => openSettings('usage')}
         >
-          <Icon name="Zap" size={13} />
-          <span>{formatTokens(totalTokens)}</span>
-        </button>
-      )}
-
-      {session.total_cost_usd > 0 && (
-        <button
-          type="button"
-          className="compacthide"
-          title={`本会话累计估算费用：$${session.total_cost_usd.toFixed(2)}`}
-          onClick={() => setActivePage('insight')}
-        >
-          <Icon name="Wallet" size={13} />
-          <span className="mono">${session.total_cost_usd.toFixed(2)}</span>
-        </button>
-      )}
-
-      {resumeInfo && resumeCmd && (
-        <button
-          type="button"
-          className="resume-btn"
-          title={`一键复制原生终端逃生口命令：${resumeCmd}`}
-          onClick={() => void handleCopyResume()}
-        >
-          <Icon name={copied ? 'Check' : 'Copy'} size={13} className={copied ? 'green' : ''} />
-          <span className="compacthide">
-            {remoteHost ? `SSH · ${resumeInfo.shortLabel}` : resumeInfo.shortLabel}
-          </span>
-          <span className="mobile">resume</span>
+          <span>{session.total_cost_usd > 0 ? `$${session.total_cost_usd.toFixed(2)}` : formatWan(totalTokens)}</span>
         </button>
       )}
     </div>

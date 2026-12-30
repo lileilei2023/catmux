@@ -71,7 +71,7 @@ function TerminalView({ session, label }: { session: Session; label: string }) {
         import('@xterm/xterm'), import('@xterm/addon-fit'), apiClient.getTerminalScreen(id),
       ]);
       if (disposed || !el) return;
-      const active = snapshot.active && !ended && (sseStatus === 'connected' || sseStatus === 'mock');
+      const active = snapshot.active && !ended && sseStatus === 'connected';
       const term = new Terminal({
         cols: snapshot.cols, rows: snapshot.rows, scrollback: 3000,
         fontFamily: 'Menlo, Monaco, Consolas, monospace', fontSize: 13, lineHeight: 1.2,

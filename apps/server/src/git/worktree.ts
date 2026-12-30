@@ -568,3 +568,28 @@ export async function safeCleanWorktree(
     branchName,
   };
 }
+
+/** A disposable checkout of one commit, for checks and releases. Recreated when it points elsewhere. */
+export async function addDetachedWorktree(
+  projectCwd: string,
+  name: string,
+  sha: string,
+  opts: { runner?: CommandRunner } = {},
+): Promise<string> {
+  const { worktreePath } = getTaskWorktreePaths(projectCwd, name);
+  const at = await execGit(worktreePath, ['rev-parse', '--show-toplevel', 'HEAD'], { runner: opts.runner }).catch(() => null);
+  const [top, head] = at?.exitCode === 0 ? at.stdout.trim().split('\n') : [];
+  // Without the top-level check a leftover plain folder would answer for the main checkout.
+  if (head === sha && top?.endsWith(`/${path.basename(worktreePath)}`)) return worktreePath;
+  await removeDetachedWorktree(projectCwd, name, opts);
+  await ignoreWorktreeDir(projectCwd, opts.runner);
+  await execGitOrThrow(projectCwd, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', worktreePath, sha], { runner: opts.runner });
+  return worktreePath;
+}
+
+/** Only for checkouts made by addDetachedWorktree: build output in them is thrown away. */
+export async function removeDetachedWorktree(projectCwd: string, name: string, opts: { runner?: CommandRunner } = {}): Promise<void> {
+  const { worktreePath } = getTaskWorktreePaths(projectCwd, name);
+  await execGit(projectCwd, ['worktree', 'remove', '--force', worktreePath], { runner: opts.runner });
+  await execGit(projectCwd, ['worktree', 'prune'], { runner: opts.runner });
+}

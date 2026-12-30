@@ -1,0 +1,179 @@
+// Records behind the home page: requirements, pull requests and executions.
+// A `Task` is one lane. Field names follow the database columns.
+
+import type { BlockKind } from './pipeline.js';
+import type { AgentCli, Artifact, NeedsYouItem, Task, Train } from './types.js';
+
+/** ready: merged into the train, or its pull request waits for a person. */
+export type ItemStatus = 'todo' | 'doing' | 'blocked' | 'ready' | 'done' | 'cancelled';
+
+export interface Item {
+  id: string;
+  /** Counts up per project: #1, #2, ... */
+  number: number;
+  project_id: string;
+  title: string;
+  accept: string[];
+  /** The chat it was dictated in. */
+  session_id: string | null;
+  /** The lane it is built in. */
+  task_id: string | null;
+  train_id: string | null;
+  status: ItemStatus;
+  /** Why it is blocked, or the latest one-line result. */
+  note: string | null;
+  verify: string | null;
+  commit_sha: string | null;
+  /** News after this moment is shown with a dot. */
+  seen_at: number;
+  created_at: number;
+  updated_at: number;
+  closed_at: number | null;
+}
+
+export interface PullRequest {
+  id: string;
+  number: number;
+  project_id: string;
+  kind: 'lane' | 'train';
+  task_id: string | null;
+  train_id: string | null;
+  title: string;
+  body: string;
+  head_branch: string;
+  base_branch: string;
+  state: 'open' | 'merged' | 'closed';
+  head_sha: string | null;
+  merge_sha: string | null;
+  /** What GitHub has. Differs from head_sha when a push is still owed. */
+  pushed_sha: string | null;
+  remote_url: string | null;
+  remote_number: number | null;
+  sync_error: string | null;
+  created_at: number;
+  updated_at: number;
+  merged_at: number | null;
+}
+
+export type RunStatus =
+  | 'running' | 'waiting' | 'passed' | 'failed' | 'skipped' | 'interrupted';
+
+/** One execution: a pipeline block, a subagent of a chat, or another agent's CLI. */
+export interface Run {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  task_id: string | null;
+  train_id: string | null;
+  kind: 'block' | 'subagent' | 'agent';
+  block: BlockKind | null;
+  agent: AgentCli | null;
+  model: string | null;
+  title: string;
+  status: RunStatus;
+  /** One line. The full process is read from log_ref on demand. */
+  summary: string | null;
+  /** Absolute path of the transcript or output file on the executor. */
+  log_ref: string | null;
+  tool_use_id: string | null;
+  /** Claude's agent id or Codex's thread id. */
+  external_id: string | null;
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  requests: number;
+  /** null when the model has no known price. */
+  cost_usd: number | null;
+  /** Cost before the first file change; null while nothing was changed. */
+  before_edit_cost_usd?: number | null;
+  first_edit_at?: number | null;
+  /** Bytes of log_ref already accounted for. */
+  log_bytes?: number;
+  started_at: number;
+  ended_at: number | null;
+}
+
+export interface RunLogEntry {
+  kind: 'text' | 'tool' | 'result' | 'output';
+  text: string;
+  /** Tool name for kind "tool". */
+  name?: string;
+  at?: number;
+}
+
+export interface RunLogResponse {
+  entries: RunLogEntry[];
+  /** Pass back as ?after= to read on. */
+  next: number;
+  done: boolean;
+}
+
+export type HomeGroup = 'needs_you' | 'active' | 'ready' | 'done';
+
+export interface HomeEntry {
+  item: Item;
+  group: HomeGroup;
+  /** "正在检查", "等你确认发车", ... */
+  step: string;
+  unseen: boolean;
+  needs_you: NeedsYouItem[];
+}
+
+export interface ItemUsage {
+  cost_usd: number | null;
+  tokens: number;
+  /** 0..1, null when nothing has run yet. */
+  cache_hit_rate: number | null;
+  avg_context_tokens: number | null;
+  /** Share of the cost spent before the first file change. */
+  before_first_edit: number | null;
+}
+
+export interface ItemDetail {
+  item: Item;
+  entry: HomeEntry;
+  /** Other requirements built in the same lane; they share its runs and cost. */
+  lane_items: Item[];
+  task: Task | null;
+  train: Train | null;
+  runs: Run[];
+  pull_requests: PullRequest[];
+  artifacts: Artifact[];
+  usage: ItemUsage;
+}
+
+/** Shown before a train leaves, so that one click is an informed one. */
+export interface Departure {
+  train: Train;
+  items: Item[];
+  pull_requests: PullRequest[];
+  /** Open pull requests with the same label that Relay did not make. */
+  others: Array<{ number: number; title: string; url: string }>;
+  checks: Array<{ label: string; status: 'pass' | 'fail' | 'skipped' }>;
+  release_command: string | null;
+  target_branch: string;
+  /** False when there is no GitHub remote: everything stays local. */
+  github: boolean;
+  /** Reasons it cannot leave now. */
+  problems: string[];
+  /** Lanes that are not done yet; they take the next train if this one leaves now. */
+  later: Array<{ task_id: string; title: string }>;
+}
+
+export interface ToolStatus {
+  name: 'claude' | 'codex' | 'git' | 'gh' | 'tmux' | 'node';
+  found: boolean;
+  version: string | null;
+  /** null when signing in does not apply or could not be read. */
+  signed_in: boolean | null;
+  note: string | null;
+}
+
+export interface CommandSuggestions {
+  setupCmd?: string;
+  lintCmd?: string;
+  typecheckCmd?: string;
+  testCmd?: string;
+  releaseCmd?: string;
+}

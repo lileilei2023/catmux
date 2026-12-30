@@ -2,10 +2,13 @@
 // Relay Frozen Event & SSE Envelope Contracts (Wave 0 Baseline — v2.0)
 // ============================================================================
 
+import type { Item, PullRequest, Run } from './flow-types.js';
 import type {
+  AgentLimits,
   Artifact,
   EventKind,
   GateReport,
+  GitState,
   InsightsToday,
   NeedsYouItem,
   Session,
@@ -39,6 +42,8 @@ export interface ToolUseEventPayload {
   toolUseId: string;
   name: string;
   input: Record<string, unknown>;
+  /** The request that asked for it. */
+  messageId?: string;
 }
 
 export interface ToolResultEventPayload {
@@ -97,10 +102,16 @@ export type SseEventType =
   | 'task'
   | 'task_deleted'
   | 'train'
+  | 'item'
+  | 'run'
+  | 'pull_request'
+  | 'pipelines'
   | 'needs_you'
   | 'artifact'
   | 'artifact_deleted'
   | 'usage'
+  | 'limits'
+  | 'git'
   | 'terminal'
   | 'heartbeat';
 
@@ -112,10 +123,17 @@ export type SseEnvelope =
   | { type: 'task'; data: Task }
   | { type: 'task_deleted'; data: { id: string } }
   | { type: 'train'; data: Train }
+  | { type: 'item'; data: Item }
+  | { type: 'run'; data: Run }
+  | { type: 'pull_request'; data: PullRequest }
+  | { type: 'pipelines'; data: { projectId: string | null } }
   | { type: 'needs_you'; data: NeedsYouItem }
   | { type: 'artifact'; data: Artifact }
   | { type: 'artifact_deleted'; data: { id: number; sessionId: string } }
   | { type: 'usage'; data: { sessionId: string; delta: UsageDelta; today?: InsightsToday } }
+  | { type: 'limits'; data: AgentLimits }
+  /** sessionId is null for the project's own checkout. Chats that share a checkout are told apart by state.path. */
+  | { type: 'git'; data: { sessionId: string | null; projectId: string; state: GitState } }
   | { type: 'terminal'; data: TerminalOutputPayload }
   | { type: 'heartbeat'; data: { ts: number } };
 

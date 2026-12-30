@@ -38,6 +38,13 @@ export class TerminalScreen {
       data: this.serializer.serialize({ scrollback: 500 }) };
   }
 
+  /** The visible rows as text. */
+  async rows(): Promise<string[]> {
+    await this.pending;
+    const { active } = this.term.buffer;
+    return Array.from({ length: this.term.rows }, (_, i) => active.getLine(active.baseY + i)?.translateToString(true) ?? '');
+  }
+
   dispose() {
     this.term.dispose();
   }

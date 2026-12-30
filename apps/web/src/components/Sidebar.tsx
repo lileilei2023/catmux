@@ -1,169 +1,63 @@
-import { useMemo, useState, type MouseEvent } from 'react';
-import type { Session, SessionStatus } from '@relay/shared';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import type { Session } from '@relay/shared';
 import { Icon, RelayLogo } from './Icon';
 import type { IconName } from './icons';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
-import { buildResumeCommand } from './ModelEffortPicker';
+import { ProjectTree, type TreeActions } from './ProjectTree';
+import { QuotaOverview } from './Quota';
 import { useRelay, type PageKey } from '../store/RelayContext';
 import { copyToClipboard } from '../utils/format';
+import { buildProjectTree, type ProjectNode } from '../utils/projects';
+import { resumeCommand } from '../utils/resume';
+import { useFork, useRollback } from './useChatActions';
 
-const SESSION_ICON_MAP: Record<SessionStatus, { icon: IconName; tone: string; label: string }> = {
-  idle: { icon: 'CircleDashed', tone: 'dim', label: '空闲' },
-  running: { icon: 'LoaderCircle', tone: 'blue spin', label: '运行中' },
-  needs_you: { icon: 'ShieldAlert', tone: 'orange', label: '待我处理' },
-  done: { icon: 'CircleCheck', tone: 'green', label: '已完成' },
-  error: { icon: 'CircleAlert', tone: 'red', label: '出错' },
-  interrupted: { icon: 'CirclePause', tone: 'orange', label: '已中断' },
-};
+const PAGES: Array<[PageKey, string, IconName]> = [
+  ['work', '工作台', 'PanelsTopLeft'], ['home', '主页', 'House'], ['schedule', '自动化', 'CalendarClock'], ['settings', '设置', 'Settings2'],
+];
+
+interface TreeState { open: Record<string, boolean>; pinned: string[]; hidden: string[] }
+const TREE_KEY = 'relay_projects';
+
+function readTree(): TreeState {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TREE_KEY) ?? 'null') as Partial<TreeState> | null;
+    return { open: saved?.open ?? {}, pinned: saved?.pinned ?? [], hidden: saved?.hidden ?? [] };
+  } catch { return { open: {}, pinned: [], hidden: [] }; }
+}
 
 export function Sidebar() {
   const {
-    projects,
-    activeProject,
-    activeProjectId,
-    remoteHosts,
-    sessions,
-    activeSessionId,
-    pendingNeedsYouCount,
-    activePage,
-    setActivePage,
-    setSidebarFolded,
-    setMobileMenuOpen,
-    setProjectModalOpen,
-    openNewSessionModal,
-    selectSession,
-    updateSession,
-    deleteSession,
-    forkSession,
-    rollbackSession,
-    renameSessionGroup,
-    abortSession,
-    updateProject,
-    deleteProject,
-    openPromptDialog,
-    insertIntoComposer,
-    showToast,
-    sseStatus,
-    useMock,
-    toggleMockMode,
+    projects, activeProjectId, remoteHosts, sessions, activeSessionId, needsYou, home, sessionNews, pendingNeedsYouCount, gitByProject,
+    activePage, setActivePage, openItemId, openRunId, setSidebarFolded, setMobileMenuOpen, setProjectModalOpen, openNewSessionModal, openSettings,
+    selectProject, selectSession, startChat, updateSession, deleteSession, renameSessionGroup, abortSession, updateProject, deleteProject,
+    openPromptDialog, showToast,
   } = useRelay();
+  const askRollback = useRollback();
+  const fork = useFork();
+  const waiting = useMemo(
+    () => new Set(needsYou.filter((n) => n.status === 'pending').map((n) => n.session_id)),
+    [needsYou],
+  );
 
-  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [archivedOpen, setArchivedOpen] = useState(false);
-
+  const [tree, setTree] = useState(readTree);
+  useEffect(() => { try { localStorage.setItem(TREE_KEY, JSON.stringify(tree)); } catch { /* not kept */ } }, [tree]);
   const { menu, openMenu, openMenuAt, closeMenu } = useContextMenu();
 
-  const hostById = useMemo(
-    () => new Map(remoteHosts.map((h) => [h.id, h])),
-    [remoteHosts],
-  );
-
-  const projectById = useMemo(
-    () => new Map(projects.map((p) => [p.id, p])),
-    [projects],
-  );
-
-  const activeProjectHost = activeProject?.remote_host_id
-    ? hostById.get(activeProject.remote_host_id) ?? null
-    : null;
-
-  const allProjectSessions = useMemo(
-    () =>
-      activeProjectId
-        ? sessions.filter((s) => s.project_id === activeProjectId)
-        : sessions,
-    [sessions, activeProjectId],
-  );
-
-  const existingGroupNames = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of allProjectSessions) {
-      const g = s.group_name?.trim();
-      if (g) set.add(g);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-CN'));
-  }, [allProjectSessions]);
-
-  const projectSessions = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return allProjectSessions;
-    return allProjectSessions.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.group_name && s.group_name.toLowerCase().includes(q)),
-    );
-  }, [allProjectSessions, query]);
-
-  const { pinnedSessions, groupedSessions, ungroupedSessions, archivedSessions } = useMemo(() => {
-    const pinned: Session[] = [];
-    const groupsMap = new Map<string, Session[]>();
-    const ungrouped: Session[] = [];
-    const archived: Session[] = [];
-
-    for (const s of projectSessions) {
-      if (s.archived) {
-        archived.push(s);
-        continue;
-      }
-      if (s.pinned) {
-        pinned.push(s);
-        continue;
-      }
-      const g = s.group_name?.trim();
-      if (g) {
-        const list = groupsMap.get(g) ?? [];
-        list.push(s);
-        groupsMap.set(g, list);
-      } else if (!s.pinned) {
-        ungrouped.push(s);
-      }
-    }
-
-    const grouped = Array.from(groupsMap.entries())
-      .map(([name, list]): [string, Session[]] => [
-        name,
-        [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))),
-      ])
-      .sort(([a], [b]) => a.localeCompare(b, 'zh-CN'));
-
-    return {
-      pinnedSessions: pinned,
-      groupedSessions: grouped,
-      ungroupedSessions: ungrouped,
-      archivedSessions: archived,
-    };
-  }, [projectSessions]);
+  const { machines, hidden } = useMemo(() => buildProjectTree({
+    projects, hosts: remoteHosts, sessions, waiting, news: sessionNews, pinned: tree.pinned, hidden: tree.hidden, query,
+    waitingProjects: new Set(home.filter((e) => e.group === 'needs_you').map((e) => e.item.project_id)),
+  }), [projects, remoteHosts, sessions, waiting, sessionNews, tree.pinned, tree.hidden, query, home]);
 
   const navClick = (page: PageKey) => {
     setActivePage(page);
     setMobileMenuOpen(false);
   };
-
-  const toggleGroupCollapsed = (groupName: string) => {
-    setCollapsedGroups((prev) => ({ ...prev, [groupName]: !prev[groupName] }));
-  };
-
-  const handleForkSession = async (sessionId: string) => {
-    const res = await forkSession(sessionId);
-    if (res?.cacheExpiredWarning) {
-      openPromptDialog({
-        mode: 'confirm',
-        title: '父会话缓存已冷却',
-        description:
-          res.message ||
-          '父会话 Prompt Cache 已过期，继续 Fork 将重新计费缓存创建。是否仍要分叉新对话？',
-        confirmLabel: '仍要 Fork',
-        onConfirm: async () => {
-          await forkSession(sessionId, { confirmColdFork: true });
-        },
-      });
-    }
-  };
+  const groupNames = (projectId: string) =>
+    [...new Set(sessions.filter((s) => s.project_id === projectId).map((s) => s.group_name?.trim()).filter((g): g is string => Boolean(g)))];
 
   const buildSessionMenu = (s: Session): ContextMenuEntry[] => {
-    const resumeInfo = buildResumeCommand(s.agent_cli, s.claude_session_id);
+    const resume = resumeCommand(s, remoteHosts);
     const entries: ContextMenuEntry[] = [
       {
         id: 'open',
@@ -205,10 +99,10 @@ export function Sidebar() {
         onSelect: () => {
           openPromptDialog({
             title: '移动到分组 / 新建分组',
-            description: '点击下方已有分组或输入新分组名；留空则移回未分组。',
+            description: '选一个已有的，或者输入新名字；留空就移出分组。',
             defaultValue: s.group_name ?? '',
             placeholder: '例如：后端接口 / Bug 排查',
-            suggestions: existingGroupNames,
+            suggestions: groupNames(s.project_id),
             confirmLabel: '应用分组',
             onConfirm: async (val) => {
               await updateSession(s.id, { group_name: val.trim() || null });
@@ -218,31 +112,15 @@ export function Sidebar() {
       },
       {
         id: 'fork',
-        label: 'Fork 分叉新对话',
+        label: '分叉出新对话',
         icon: 'CopyPlus',
-        onSelect: () => handleForkSession(s.id),
+        onSelect: () => fork(s.id),
       },
       {
         id: 'rollback',
-        label: '回滚上一轮',
+        label: '撤回上一轮',
         icon: 'Undo2',
-        onSelect: () => {
-          openPromptDialog({
-            mode: 'confirm',
-            title: '回滚会话上一轮',
-            description: '将撤回最后一条用户消息及其后续回复，并把原指令填回输入框。',
-            checkboxLabel: '同时还原工作区未提交的 Git 修改（git checkout -- .）',
-            checkboxDefault: false,
-            confirmLabel: '确认回滚',
-            danger: true,
-            onConfirm: async (_v, revertGit) => {
-              const res = await rollbackSession(s.id, { steps: 1, revert_git: revertGit });
-              if (res?.restoredPrompt) {
-                insertIntoComposer(res.restoredPrompt, 'replace');
-              }
-            },
-          });
-        },
+        onSelect: () => askRollback(s, { steps: 1 }, '撤回上一轮？', '撤回最后一条消息和它后面的回复，原文放回输入框。'),
       },
       { type: 'separator', id: 'sep-1' },
     ];
@@ -264,12 +142,8 @@ export function Sidebar() {
         id: 'copy-resume',
         label: '复制接管命令',
         icon: 'Terminal',
-        disabled: !resumeInfo?.cmd,
-        onSelect: async () => {
-          if (!resumeInfo?.cmd) return;
-          const ok = await copyToClipboard(resumeInfo.cmd);
-          showToast(ok ? `已复制：${resumeInfo.cmd}` : '复制失败');
-        },
+        disabled: !resume,
+        onSelect: async () => { if (resume) showToast(await copyToClipboard(resume) ? `已复制：${resume}` : '复制失败'); },
       },
       {
         id: 'copy-id',
@@ -312,201 +186,66 @@ export function Sidebar() {
     return entries;
   };
 
-  const buildGroupMenu = (groupName: string): ContextMenuEntry[] => [
-    {
-      id: 'new-in-group',
-      label: '在此分组新建对话',
-      icon: 'Plus',
-      disabled: !activeProjectId,
-      onSelect: () => {
-        if (!activeProjectId) return;
-        openNewSessionModal(groupName);
-      },
-    },
-    {
-      id: 'rename-group',
-      label: '重命名分组',
-      icon: 'Pencil',
-      disabled: !activeProjectId,
-      onSelect: () => {
-        if (!activeProjectId) return;
-        openPromptDialog({
-          title: '重命名分组',
-          defaultValue: groupName,
-          placeholder: '输入新的分组名称…',
-          confirmLabel: '保存',
-          onConfirm: async (val) => {
-            const next = val.trim();
-            if (!next || next === groupName) return;
-            await renameSessionGroup(activeProjectId, groupName, next);
-          },
-        });
-      },
-    },
+  const buildGroupMenu = (projectId: string, group: string): ContextMenuEntry[] => [
+    { id: 'new-in-group', label: '在这个分组新建对话', icon: 'Plus', onSelect: () => { selectProject(projectId); openNewSessionModal(group); } },
+    { id: 'rename-group', label: '重命名分组', icon: 'Pencil', onSelect: () => openPromptDialog({
+      title: '重命名分组', defaultValue: group, confirmLabel: '保存',
+      onConfirm: async (value) => { if (value.trim() && value.trim() !== group) await renameSessionGroup(projectId, group, value.trim()); },
+    }) },
     { type: 'separator', id: 'sep-g' },
-    {
-      id: 'dissolve-group',
-      label: '解散分组',
-      icon: 'FolderOpen',
-      danger: true,
-      disabled: !activeProjectId,
-      onSelect: () => {
-        if (!activeProjectId) return;
-        openPromptDialog({
-          mode: 'confirm',
-          danger: true,
-          title: `解散分组「${groupName}」`,
-          description: '分组内的对话将全部移回未分组，不会删除对话内容。',
-          confirmLabel: '确认解散',
-          onConfirm: async () => {
-            await renameSessionGroup(activeProjectId, groupName, null);
-          },
-        });
-      },
-    },
+    { id: 'dissolve-group', label: '解散分组', icon: 'FolderOpen', danger: true, onSelect: () => openPromptDialog({
+      mode: 'confirm', danger: true, title: `解散分组「${group}」？`, description: '里面的对话都会留下，只是不再归在一起。', confirmLabel: '解散',
+      onConfirm: () => renameSessionGroup(projectId, group, null),
+    }) },
   ];
 
-  const handleProjectContextMenu = (e: MouseEvent<HTMLButtonElement>) => {
-    const items: ContextMenuEntry[] = [
-      {
-        id: 'manage-projects',
-        label: '切换 / 管理项目',
-        icon: 'Box',
-        onSelect: () => setProjectModalOpen(true),
-      },
+  const buildProjectMenu = ({ project }: ProjectNode): ContextMenuEntry[] => {
+    const pinned = tree.pinned.includes(project.id);
+    const away = tree.hidden.includes(project.id);
+    const flip = (key: 'pinned' | 'hidden', on: boolean) => setTree((prev) => ({
+      ...prev, [key]: on ? [...prev[key], project.id] : prev[key].filter((id) => id !== project.id),
+    }));
+    return [
+      { id: 'new', label: '新建对话', icon: 'Plus', onSelect: () => startChat(project.id) },
+      { id: 'pin', label: pinned ? '取消置顶' : '置顶', icon: pinned ? 'PinOff' : 'Pin', onSelect: () => flip('pinned', !pinned) },
+      { id: 'hide', label: away ? '不再隐藏' : '隐藏', icon: 'Eye', onSelect: () => flip('hidden', !away) },
+      { type: 'separator', id: 'sep-p1' },
+      { id: 'settings', label: '项目设置', icon: 'Settings2', onSelect: () => { selectProject(project.id); openSettings('project'); } },
+      { id: 'rename', label: '重命名', icon: 'Pencil', onSelect: () => openPromptDialog({
+        title: '重命名项目', defaultValue: project.name, confirmLabel: '保存',
+        onConfirm: async (value) => { if (value.trim() && value.trim() !== project.name) await updateProject(project.id, { name: value.trim() }); },
+      }) },
+      { id: 'copy', label: '复制路径', icon: 'Copy', onSelect: async () => showToast(await copyToClipboard(project.cwd) ? '已复制路径' : '复制失败') },
+      { type: 'separator', id: 'sep-p2' },
+      { id: 'delete', label: '移除项目', icon: 'Trash2', danger: true, onSelect: () => openPromptDialog({
+        mode: 'confirm', danger: true, title: `移除「${project.name}」？`, description: '只从 Relay 里移除，它的对话也会一起删掉；磁盘上的代码不动。', confirmLabel: '移除',
+        onConfirm: async () => { await deleteProject(project.id); },
+      }) },
     ];
-    if (activeProject) {
-      items.push(
-        {
-          id: 'rename-project',
-          label: '重命名当前项目',
-          icon: 'Pencil',
-          onSelect: () => {
-            openPromptDialog({
-              title: '重命名项目',
-              defaultValue: activeProject.name,
-              placeholder: '输入新的项目名称…',
-              confirmLabel: '保存',
-              onConfirm: async (val) => {
-                const name = val.trim();
-                if (!name || name === activeProject.name) return;
-                await updateProject(activeProject.id, { name });
-              },
-            });
-          },
-        },
-        {
-          id: 'copy-cwd',
-          label: '复制仓库路径',
-          icon: 'Copy',
-          onSelect: async () => {
-            const ok = await copyToClipboard(activeProject.cwd);
-            showToast(ok ? `已复制路径：${activeProject.cwd}` : '复制失败');
-          },
-        },
-        { type: 'separator', id: 'sep-p' },
-        {
-          id: 'delete-project',
-          label: '删除当前项目',
-          icon: 'Trash2',
-          danger: true,
-          onSelect: () => {
-            openPromptDialog({
-              mode: 'confirm',
-              danger: true,
-              title: '删除项目',
-              description: `确定要从 Relay 移除项目「${activeProject.name}」吗？（不会删除磁盘上的代码仓库）`,
-              confirmLabel: '确认删除',
-              onConfirm: async () => {
-                await deleteProject(activeProject.id);
-              },
-            });
-          },
-        },
-      );
-    }
-    openMenu(e, items);
   };
 
-  const renderSessionItem = (s: Session) => {
-    const meta = SESSION_ICON_MAP[s.status] ?? SESSION_ICON_MAP.idle;
-    const isSel = activePage === 'work' && activeSessionId === s.id;
-    const effectiveHostId =
-      s.remote_host_id !== undefined
-        ? s.remote_host_id
-        : (projectById.get(s.project_id)?.remote_host_id ?? null);
-    const remoteHost = effectiveHostId ? hostById.get(effectiveHostId) : undefined;
-    const hostLabel = effectiveHostId ? `SSH · ${remoteHost?.name ?? '远端'}` : null;
-
-    return (
-      <div
-        key={s.id}
-        className={`task-row ${isSel ? 'sel' : ''} ${s.archived ? 'is-archived' : ''}`}
-        onContextMenu={(e) => openMenu(e, buildSessionMenu(s))}
-      >
-        <button
-          type="button"
-          className={`task ${isSel ? 'sel' : ''}`}
-          title={`${s.title} · ${meta.label}${s.group_name ? ` · 分组: ${s.group_name}` : ''}${hostLabel ? ` · ${hostLabel}` : ''}`}
-          onClick={() => selectSession(s.id, true)}
-        >
-          <Icon name={meta.icon} size={15} className={meta.tone} />
-          {s.pinned && <Icon name="Pin" size={11} className="task-pin-icon" />}
-          <span className="cut grow">{s.title}</span>
-          {hostLabel && (
-            <span
-              className="ssh-pill mini"
-              title={
-                remoteHost
-                  ? `${remoteHost.username}@${remoteHost.host}:${remoteHost.port}`
-                  : hostLabel
-              }
-            >
-              {hostLabel}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          className="icon task-more-btn"
-          aria-label="对话更多操作"
-          title="更多操作（右键同样可打开）"
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = e.currentTarget.getBoundingClientRect();
-            openMenuAt(rect.right - 4, rect.bottom + 4, buildSessionMenu(s));
-          }}
-        >
-          <Icon name="MoreHorizontal" size={14} />
-        </button>
-      </div>
-    );
+  const show = (e: MouseEvent, items: ContextMenuEntry[], atButton: boolean) => {
+    if (!atButton) return openMenu(e, items);
+    const at = e.currentTarget.getBoundingClientRect();
+    openMenuAt(at.right - 4, at.bottom + 4, items);
   };
-
-  const hasAnySessions =
-    pinnedSessions.length > 0 ||
-    groupedSessions.length > 0 ||
-    ungroupedSessions.length > 0 ||
-    archivedSessions.length > 0;
-  const showUngroupedHeader =
-    ungroupedSessions.length > 0 && (pinnedSessions.length > 0 || groupedSessions.length > 0);
-
-  const statusDotColor =
-    sseStatus === 'connected'
-      ? 'green'
-      : sseStatus === 'mock'
-        ? 'blue'
-        : sseStatus === 'connecting'
-          ? 'orange'
-          : 'red';
-  const statusText =
-    sseStatus === 'connected'
-      ? 'SSE 实时连接'
-      : sseStatus === 'mock'
-        ? 'Mock 演示模式'
-        : sseStatus === 'connecting'
-          ? '正在连接…'
-          : '已断开（重试中）';
+  const latest: TreeActions = {
+    toggle: (id, open) => setTree((prev) => ({ ...prev, open: { ...prev.open, [id]: open } })),
+    pickProject: (id) => { selectProject(id); setActivePage(activePage); },
+    newChat: startChat,
+    pickSession: (id) => selectSession(id, true),
+    projectMenu: (e, node, at) => show(e, buildProjectMenu(node), at),
+    sessionMenu: (e, session, at) => show(e, buildSessionMenu(session), at),
+    groupMenu: (e, projectId, group, at) => show(e, buildGroupMenu(projectId, group), at),
+  };
+  // Every message of the stream renders this bar; the tree must not follow when nothing in it changed.
+  const live = useRef(latest);
+  live.current = latest;
+  const call = useCallback(<K extends keyof TreeActions>(key: K) => ((...args: unknown[]) => (live.current[key] as (...a: unknown[]) => void)(...args)) as TreeActions[K], []);
+  const actions = useMemo<TreeActions>(() => ({
+    toggle: call('toggle'), pickProject: call('pickProject'), newChat: call('newChat'), pickSession: call('pickSession'),
+    projectMenu: call('projectMenu'), sessionMenu: call('sessionMenu'), groupMenu: call('groupMenu'),
+  }), [call]);
 
   return (
     <aside className="sidebar">
@@ -529,35 +268,6 @@ export function Sidebar() {
 
       <button
         type="button"
-        className="project"
-        title={
-          activeProject
-            ? `${activeProject.name} (${activeProject.cwd})${
-                activeProjectHost
-                  ? ` · SSH ${activeProjectHost.username}@${activeProjectHost.host}:${activeProjectHost.port}`
-                  : ''
-              } · 右键可管理项目`
-            : '选择或新建项目'
-        }
-        onClick={() => setProjectModalOpen(true)}
-        onContextMenu={handleProjectContextMenu}
-      >
-        <span className="cube">
-          <Icon name={activeProject?.remote_host_id ? 'Server' : 'Box'} size={15} />
-        </span>
-        <span className="project-name-wrap">
-          <span className="cut">{activeProject ? activeProject.name : '新建项目'}</span>
-          {activeProject?.remote_host_id && (
-            <span className="ssh-pill mini">
-              SSH · {activeProjectHost?.name ?? '远端'}
-            </span>
-          )}
-        </span>
-        <Icon name="ChevronsUpDown" size={15} className="push dim" />
-      </button>
-
-      <button
-        type="button"
         className="btn primary new"
         onClick={() => openNewSessionModal(null)}
       >
@@ -567,235 +277,25 @@ export function Sidebar() {
       </button>
 
       <nav className="nav" aria-label="主导航">
-        <button
-          type="button"
-          className={`navitem ${activePage === 'work' ? 'sel' : ''}`}
-          onClick={() => navClick('work')}
-        >
-          <Icon name="PanelsTopLeft" size={18} />
-          工作台
-        </button>
-
-        <button
-          type="button"
-          className={`navitem ${activePage === 'inbox' ? 'sel' : ''}`}
-          onClick={() => navClick('inbox')}
-        >
-          <Icon name="Inbox" size={18} />
-          待我处理
-          {pendingNeedsYouCount > 0 && (
-            <span className="push counter">{pendingNeedsYouCount}</span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          className={`navitem ${activePage === 'pool' ? 'sel' : ''}`}
-          onClick={() => navClick('pool')}
-        >
-          <Icon name="Layers3" size={18} />
-          需求池
-        </button>
-
-        <button
-          type="button"
-          className={`navitem ${activePage === 'schedule' ? 'sel' : ''}`}
-          onClick={() => navClick('schedule')}
-        >
-          <Icon name="CalendarClock" size={18} />
-          自动化
-        </button>
+        {PAGES.map(([page, label, icon]) => <button key={page} type="button" className={`navitem ${activePage === page ? 'sel' : ''}`} onClick={() => navClick(page)}>
+          <Icon name={icon} size={17} />{label}
+          {page === 'home' && pendingNeedsYouCount > 0 &&
+            <span className="push counter" aria-label={`${pendingNeedsYouCount} 件事需要你`}>{pendingNeedsYouCount}</span>}
+        </button>)}
       </nav>
 
-      <div className="row sidehead">
-        <span>当前项目对话</span>
-        <button
-          type="button"
-          className="icon push"
-          aria-label="筛选对话"
-          title="筛选对话"
-          onClick={() => {
-            setSearchOpen((v) => !v);
-            if (searchOpen) setQuery('');
-          }}
-        >
-          <Icon name="Search" size={15} />
-        </button>
+      <div className="tree-search">
+        <Icon name="Search" size={13} className="dim" />
+        <input type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索项目和对话" aria-label="搜索项目和对话"
+          onKeyDown={(e) => { if (e.key === 'Escape') setQuery(''); }} />
+        {query && <button type="button" className="icon" aria-label="清除搜索" onClick={() => setQuery('')}><Icon name="X" size={12} /></button>}
+        <button type="button" className="icon" aria-label="添加项目" title="添加项目" onClick={() => setProjectModalOpen(true)}><Icon name="FolderPlus" size={15} /></button>
       </div>
 
-      {searchOpen && (
-        <input
-          type="text"
-          className="side-search"
-          placeholder="搜索会话标题或分组…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          autoFocus
-        />
-      )}
-
-      <div className="recent">
-        {hasAnySessions ? (
-          <>
-            {/* 1. Pinned Sessions */}
-            {pinnedSessions.length > 0 && (
-              <div className="side-group">
-                <div className="side-group-head is-static">
-                  <Icon name="Pin" size={12} className="blue" />
-                  <span className="cut grow">置顶对话</span>
-                  <span className="side-group-count">{pinnedSessions.length}</span>
-                </div>
-                <div className="side-group-items">
-                  {pinnedSessions.map(renderSessionItem)}
-                </div>
-              </div>
-            )}
-
-            {/* 2. Custom Groups */}
-            {groupedSessions.map(([groupName, groupItems]) => {
-              const collapsed = Boolean(collapsedGroups[groupName]);
-              return (
-                <div key={groupName} className="side-group">
-                  <div
-                    className="side-group-head"
-                    onContextMenu={(e) => openMenu(e, buildGroupMenu(groupName))}
-                  >
-                    <button
-                      type="button"
-                      className="side-group-toggle"
-                      onClick={() => toggleGroupCollapsed(groupName)}
-                      title={`分组「${groupName}」· 点击折叠/展开，右键可管理分组`}
-                    >
-                      <Icon
-                        name={collapsed ? 'ChevronRight' : 'ChevronDown'}
-                        size={12}
-                        className="dim"
-                      />
-                      <Icon
-                        name={collapsed ? 'Folder' : 'FolderOpen'}
-                        size={13}
-                        className="muted"
-                      />
-                      <span className="cut grow">{groupName}</span>
-                      <span className="side-group-count">{groupItems.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon side-group-more"
-                      aria-label={`分组 ${groupName} 操作`}
-                      title="分组操作"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        openMenuAt(rect.right - 4, rect.bottom + 4, buildGroupMenu(groupName));
-                      }}
-                    >
-                      <Icon name="MoreHorizontal" size={13} />
-                    </button>
-                  </div>
-                  {!collapsed && (
-                    <div className="side-group-items">
-                      {groupItems.map(renderSessionItem)}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
-            {/* 3. Ungrouped Sessions */}
-            {ungroupedSessions.length > 0 && (
-              <div className="side-group">
-                {showUngroupedHeader && (
-                  <div className="side-group-head is-static">
-                    <Icon name="Folder" size={12} className="dim" />
-                    <span className="cut grow">未分组对话</span>
-                    <span className="side-group-count">{ungroupedSessions.length}</span>
-                  </div>
-                )}
-                <div className="side-group-items">
-                  {ungroupedSessions.map(renderSessionItem)}
-                </div>
-              </div>
-            )}
-
-            {/* 4. Archived Sessions (collapsed by default) */}
-            {archivedSessions.length > 0 && (
-              <div className="side-group side-archived">
-                <button
-                  type="button"
-                  className="side-archived-toggle"
-                  onClick={() => setArchivedOpen((v) => !v)}
-                >
-                  <Icon
-                    name={archivedOpen ? 'ChevronDown' : 'ChevronRight'}
-                    size={12}
-                    className="dim"
-                  />
-                  <Icon name="Archive" size={12} className="dim" />
-                  <span className="cut grow">已归档</span>
-                  <span className="side-group-count">{archivedSessions.length}</span>
-                </button>
-                {archivedOpen && (
-                  <div className="side-group-items">
-                    {archivedSessions.map(renderSessionItem)}
-                  </div>
-                )}
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="small" style={{ padding: '10px 12px' }}>
-            {query ? '未匹配到对话' : '暂无对话，点击上方新建'}
-          </div>
-        )}
-      </div>
-
-      <div className="foot">
-        <button
-          type="button"
-          className={`navitem ${activePage === 'insight' ? 'sel' : ''}`}
-          onClick={() => navClick('insight')}
-        >
-          <Icon name="ChartNoAxesColumn" size={18} />
-          用量统计
-        </button>
-        <button
-          type="button"
-          className={`navitem ${activePage === 'runners' ? 'sel' : ''}`}
-          onClick={() => navClick('runners')}
-        >
-          <Icon name="MonitorCog" size={18} />
-          执行器
-          {remoteHosts.length > 0 && (
-            <span className="push badge-mini">SSH {remoteHosts.length}</span>
-          )}
-        </button>
-
-        <div className="row profile">
-          <div className="avatar">RL</div>
-          <div className="grow">
-            <b className="cut" style={{ display: 'block' }}>
-              本地工作台
-            </b>
-            <div className="row" style={{ gap: 6 }}>
-              <span
-                className={`dot ${statusDotColor} ${
-                  sseStatus === 'connected' || sseStatus === 'connecting' ? 'live' : ''
-                }`}
-              />
-              <small className="cut">{statusText}</small>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="btn tiny"
-            title={useMock ? '当前为 Mock 模式，点击切回真实后端' : '当前对接本地后端，点击切换 Mock 演示'}
-            onClick={() => toggleMockMode()}
-          >
-            {useMock ? 'Mock' : '实时'}
-          </button>
-        </div>
-      </div>
+      <ProjectTree machines={machines} hidden={hidden} activeProjectId={activeProjectId}
+        activeSessionId={activePage === 'work' && !openItemId && !openRunId ? activeSessionId : null}
+        waiting={waiting} news={sessionNews} open={tree.open} pinned={tree.pinned} searching={Boolean(query.trim())} git={gitByProject} actions={actions} />
+      <QuotaOverview />
 
       <ContextMenu menu={menu} onClose={closeMenu} />
     </aside>

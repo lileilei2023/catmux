@@ -1,0 +1,35 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Pro
+ ▝▝   ▝▝   /home/me/demo
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ❯ /review                             Review the current changes
+    /claude-api                         Build and debug apps that use the Claude API
+    /dataviz                            Chart and dashboard design guidance
+    /remotion:remotion-best-practices   Router for all Remotion skills (claude.ai sync)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle)

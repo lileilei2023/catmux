@@ -1,7 +1,6 @@
 import { listRemoteDirectories } from '../runners/remote/directories.js';
 import type { FastifyInstance } from 'fastify';
 import {
-  RELAY_SERVER_HOST,
   type AgentCli,
   type CreateRemoteHostRequest,
   type RemoteHost,
@@ -11,7 +10,6 @@ import {
 } from '@relay/shared';
 import {
   closeControlMaster,
-  installRemoteClaudeHooks,
   probeRemoteHost,
   validateRemoteHost,
 } from '../runners/remote/index.js';
@@ -235,36 +233,10 @@ export function registerRemoteHostRoutes(app: FastifyInstance, ctx: RouteContext
     return reply.code(200).send(result);
   });
 
-  app.post<{ Params: { id: string }; Body: { cwd?: string } }>(
-    '/api/remote-hosts/:id/install-hooks',
-    async (req, reply) => {
-      const existing = ctx.db.getRemoteHost(req.params.id);
-      if (!existing) {
-        return reply.code(404).send({ error: 'Remote host not found' });
-      }
-
-      const targetCwd = req.body?.cwd?.trim() || existing.default_cwd?.trim() || '~';
-
-      const hookUrl = `http://${RELAY_SERVER_HOST}:${ctx.port}/api/hooks/claude`;
-      try {
-        const result = await installRemoteClaudeHooks(
-          existing,
-          targetCwd,
-          { hookUrl, hookToken: ctx.hookToken },
-          ctx.remoteSshOpts,
-        );
-        return reply.code(200).send({
-          ok: true,
-          hostId: existing.id,
-          filePath: result.filePath,
-          path: result.filePath,
-          updated: result.updated,
-        });
-      } catch (err) {
-        return reply.code(502).send({
-          error: err instanceof Error ? err.message : 'Failed to install remote Claude hooks',
-        });
-      }
-    },
-  );
+  // Hooks now come with every start (`claude --settings`); nothing is written into the project.
+  app.post<{ Params: { id: string } }>('/api/remote-hosts/:id/install-hooks', async (req, reply) => {
+    const existing = ctx.db.getRemoteHost(req.params.id);
+    if (!existing) return reply.code(404).send({ error: 'Remote host not found' });
+    return { ok: true, hostId: existing.id, updated: false, message: '不用安装：提醒会随每次启动自动带上，不再写入项目文件。' };
+  });
 }

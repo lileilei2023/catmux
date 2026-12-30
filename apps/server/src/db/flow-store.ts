@@ -1,0 +1,240 @@
+// Pipelines, requirements, pull requests and runs. Only new tables and columns
+// live here, so an older build can still open the database after a rollback.
+
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import {
+  BUILTIN_PIPELINES,
+  pipelineIdForTemplate,
+  type Item,
+  type Pipeline,
+  type PipelineDraft,
+  type Project,
+  type PullRequest,
+  type Run,
+  type Task,
+  type Train,
+} from '@relay/shared';
+
+type Row = Record<string, unknown>;
+type New<T, Required extends keyof T> = Pick<T, Required> & Partial<T>;
+
+/** brief: the lane's own requirements (only `items` when given). text: a ready message. */
+export type OutboxEntry = { kind: 'brief'; items?: number[] } | { kind: 'text'; text: string };
+
+const newId = (prefix: string) => `${prefix}_${randomUUID().slice(0, 8)}`;
+
+const ITEM_COLUMNS = ['title', 'accept', 'session_id', 'task_id', 'train_id', 'status', 'note', 'verify',
+  'commit_sha', 'seen_at', 'closed_at'] as const;
+const PR_COLUMNS = ['title', 'body', 'head_branch', 'base_branch', 'state', 'head_sha', 'merge_sha', 'pushed_sha',
+  'remote_url', 'remote_number', 'sync_error', 'merged_at', 'task_id', 'train_id'] as const;
+const RUN_COLUMNS = ['session_id', 'task_id', 'train_id', 'agent', 'model', 'title', 'status', 'summary', 'log_ref',
+  'tool_use_id', 'external_id', 'input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens',
+  'requests', 'cost_usd', 'before_edit_cost_usd', 'first_edit_at', 'log_bytes', 'started_at', 'ended_at'] as const;
+
+function item(row: Row): Item {
+  const { accept_json, ...rest } = row;
+  return { ...rest, accept: JSON.parse(String(accept_json)) } as unknown as Item;
+}
+
+function pipeline(row: Row): Pipeline {
+  const { lane_json, train_json, ...rest } = row;
+  return { ...rest, lane: JSON.parse(String(lane_json)), train: JSON.parse(String(train_json)) } as unknown as Pipeline;
+}
+
+export class FlowStore {
+  constructor(private readonly db: DatabaseSync) {}
+
+  private rows<T>(sql: string, args: SQLInputValue[] = []): T[] {
+    return (this.db.prepare(sql).all(...args) as Row[]).map((r) => ({ ...r }) as T);
+  }
+
+  /** Only the columns named in `patch` change. */
+  private patch(table: string, id: string, columns: readonly string[], patch: Row, stamp: boolean): void {
+    const keys = columns.filter((c) => patch[c] !== undefined);
+    const sets = keys.map((k) => `${k === 'accept' ? 'accept_json' : k} = ?`);
+    const values = keys.map((k) => (k === 'accept' ? JSON.stringify(patch[k]) : patch[k]) as SQLInputValue);
+    if (stamp) { sets.push('updated_at = ?'); values.push(Date.now()); }
+    if (sets.length) this.db.prepare(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
+  }
+
+  private nextNumber(table: 'items' | 'pull_requests', projectId: string): number {
+    return this.rows<{ n: number }>(`SELECT COALESCE(MAX(number), 0) + 1 AS n FROM ${table} WHERE project_id = ?`, [projectId])[0].n;
+  }
+
+  // ---- Pipelines ----
+
+  listPipelines(projectId?: string): Pipeline[] {
+    const own = projectId
+      ? this.rows<Row>('SELECT * FROM pipelines WHERE project_id = ? OR project_id IS NULL ORDER BY created_at', [projectId])
+      : this.rows<Row>('SELECT * FROM pipelines ORDER BY created_at');
+    return [...BUILTIN_PIPELINES, ...own.map(pipeline)];
+  }
+
+  getPipeline(id: string): Pipeline | null {
+    return this.listPipelines().find((p) => p.id === id) ?? null;
+  }
+
+  /** The pipeline a project uses; a deleted choice falls back to its template. */
+  pipelineFor(project: Pick<Project, 'pipeline_id' | 'workflow_template'>): Pipeline {
+    return (project.pipeline_id && this.getPipeline(project.pipeline_id)) ||
+      this.getPipeline(pipelineIdForTemplate(project.workflow_template))!;
+  }
+
+  createPipeline(projectId: string | null, draft: PipelineDraft): Pipeline {
+    const id = newId('pip'); const now = Date.now();
+    this.db.prepare('INSERT INTO pipelines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, projectId, draft.name.trim(),
+      draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), now, now);
+    return this.getPipeline(id)!;
+  }
+
+  updatePipeline(id: string, draft: PipelineDraft): Pipeline | null {
+    this.db.prepare('UPDATE pipelines SET name = ?, description = ?, lane_json = ?, train_json = ?, updated_at = ? WHERE id = ?')
+      .run(draft.name.trim(), draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), Date.now(), id);
+    return this.getPipeline(id);
+  }
+
+  deletePipeline(id: string): void {
+    this.db.prepare('UPDATE projects SET pipeline_id = NULL WHERE pipeline_id = ?').run(id);
+    this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(id);
+  }
+
+  setProjectPipeline(projectId: string, pipelineId: string | null): void {
+    this.db.prepare('UPDATE projects SET pipeline_id = ? WHERE id = ?').run(pipelineId, projectId);
+  }
+
+  // ---- Lanes and trains: position in the pipeline ----
+
+  setLane(taskId: string, patch: Partial<Pick<Task, 'batch_id' | 'lane_key' | 'block_index'>>): void {
+    this.patch('tasks', taskId, ['batch_id', 'lane_key', 'block_index'], patch as Row, true);
+  }
+
+  setTrain(trainId: string, patch: Partial<Pick<Train, 'block_index' | 'merged_sha' | 'released_at'>>): void {
+    this.patch('trains', trainId, ['block_index', 'merged_sha', 'released_at'], patch as Row, true);
+  }
+
+  // ---- Items ----
+
+  listItems(filter: { projectId?: string; taskId?: string; trainId?: string; sessionId?: string } = {}): Item[] {
+    const where: string[] = []; const args: SQLInputValue[] = [];
+    for (const [column, value] of [['project_id', filter.projectId], ['task_id', filter.taskId],
+      ['train_id', filter.trainId], ['session_id', filter.sessionId]] as const) {
+      if (value !== undefined) { where.push(`${column} = ?`); args.push(value); }
+    }
+    return this.rows<Row>(`SELECT * FROM items ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY project_id, number`, args).map(item);
+  }
+
+  getItem(id: string): Item | null {
+    const row = this.rows<Row>('SELECT * FROM items WHERE id = ?', [id])[0];
+    return row ? item(row) : null;
+  }
+
+  createItem(input: New<Item, 'project_id' | 'title'>): Item {
+    const id = newId('itm'); const now = Date.now();
+    this.db.prepare(`INSERT INTO items (id, number, project_id, title, accept_json, session_id, task_id, train_id, status, seen_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, this.nextNumber('items', input.project_id), input.project_id, input.title,
+      JSON.stringify(input.accept ?? []), input.session_id ?? null, input.task_id ?? null, input.train_id ?? null,
+      input.status ?? 'todo', now, now, now);
+    return this.getItem(id)!;
+  }
+
+  updateItem(id: string, patch: Partial<Item>): Item | null {
+    const closed = patch.status === undefined ? patch
+      : { closed_at: patch.status === 'done' || patch.status === 'cancelled' ? Date.now() : null, ...patch };
+    this.patch('items', id, ITEM_COLUMNS, closed as Row, true);
+    return this.getItem(id);
+  }
+
+  /** Looking at an item is not news about it, so updated_at stays. */
+  markSeen(id: string): Item | null {
+    this.patch('items', id, ['seen_at'], { seen_at: Date.now() }, false);
+    return this.getItem(id);
+  }
+
+  // ---- Pull requests ----
+
+  listPullRequests(filter: { projectId?: string; taskId?: string; trainId?: string } = {}): PullRequest[] {
+    const where: string[] = []; const args: SQLInputValue[] = [];
+    for (const [column, value] of [['project_id', filter.projectId], ['task_id', filter.taskId], ['train_id', filter.trainId]] as const) {
+      if (value !== undefined) { where.push(`${column} = ?`); args.push(value); }
+    }
+    return this.rows<PullRequest>(`SELECT * FROM pull_requests ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY number DESC`, args);
+  }
+
+  getPullRequest(id: string): PullRequest | null {
+    return this.rows<PullRequest>('SELECT * FROM pull_requests WHERE id = ?', [id])[0] ?? null;
+  }
+
+  createPullRequest(input: New<PullRequest, 'project_id' | 'kind' | 'title' | 'head_branch' | 'base_branch'>): PullRequest {
+    const id = newId('pr'); const now = Date.now();
+    this.db.prepare(`INSERT INTO pull_requests (id, number, project_id, kind, task_id, train_id, title, body, head_branch, base_branch, head_sha, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, this.nextNumber('pull_requests', input.project_id), input.project_id, input.kind,
+      input.task_id ?? null, input.train_id ?? null, input.title, input.body ?? '', input.head_branch, input.base_branch, input.head_sha ?? null, now, now);
+    return this.getPullRequest(id)!;
+  }
+
+  updatePullRequest(id: string, patch: Partial<PullRequest>): PullRequest | null {
+    this.patch('pull_requests', id, PR_COLUMNS, patch as Row, true);
+    return this.getPullRequest(id);
+  }
+
+  // ---- Runs ----
+
+  listRuns(filter: { taskId?: string; trainId?: string; sessionId?: string; status?: Run['status'] } = {}): Run[] {
+    const where: string[] = []; const args: SQLInputValue[] = [];
+    for (const [column, value] of [['task_id', filter.taskId], ['train_id', filter.trainId],
+      ['session_id', filter.sessionId], ['status', filter.status]] as const) {
+      if (value !== undefined) { where.push(`${column} = ?`); args.push(value); }
+    }
+    return this.rows<Run>(`SELECT * FROM runs ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY started_at, rowid`, args);
+  }
+
+  getRun(id: string): Run | null {
+    return this.rows<Run>('SELECT * FROM runs WHERE id = ?', [id])[0] ?? null;
+  }
+
+  findRun(sessionId: string, toolUseId: string): Run | null {
+    return this.rows<Run>('SELECT * FROM runs WHERE session_id = ? AND tool_use_id = ?', [sessionId, toolUseId])[0] ?? null;
+  }
+
+  createRun(input: New<Run, 'project_id' | 'kind' | 'title'>): Run {
+    const id = newId('run');
+    this.db.prepare('INSERT INTO runs (id, project_id, kind, block, title, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, input.project_id, input.kind, input.block ?? null, input.title, input.status ?? 'running', input.started_at ?? Date.now());
+    return this.updateRun(id, input)!;
+  }
+
+  updateRun(id: string, patch: Partial<Run>): Run | null {
+    this.patch('runs', id, RUN_COLUMNS, patch as Row, false);
+    return this.getRun(id);
+  }
+
+  // ---- Engine state ----
+
+  /** The pipeline a lane or train started with; later edits apply to new ones only. */
+  pinnedPipeline(table: 'tasks' | 'trains', id: string): Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'> | null {
+    const json = this.rows<{ pipeline_json: string | null }>(`SELECT pipeline_json FROM ${table} WHERE id = ?`, [id])[0]?.pipeline_json;
+    return json ? JSON.parse(json) : null;
+  }
+
+  pinPipeline(table: 'tasks' | 'trains', id: string, p: Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'>): void {
+    this.db.prepare(`UPDATE ${table} SET pipeline_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ id: p.id, name: p.name, lane: p.lane, train: p.train }), id);
+  }
+
+  /** What a lane still has to tell its chat; survives a restart until it was sent. */
+  outbox(taskId: string): OutboxEntry | null {
+    const json = this.rows<{ outbox_json: string | null }>('SELECT outbox_json FROM tasks WHERE id = ?', [taskId])[0]?.outbox_json;
+    return json ? JSON.parse(json) : null;
+  }
+
+  setOutbox(taskId: string, entry: OutboxEntry | null): void {
+    this.db.prepare('UPDATE tasks SET outbox_json = ? WHERE id = ?').run(entry ? JSON.stringify(entry) : null, taskId);
+  }
+
+  deleteProject(projectId: string): void {
+    for (const table of ['items', 'pull_requests', 'runs', 'pipelines']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
+    }
+  }
+}

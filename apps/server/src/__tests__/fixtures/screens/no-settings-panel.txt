@@ -1,0 +1,36 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Pro
+ ▝▝   ▝▝   /home/me/demo
+
+
+
+❯ /model
+  ⎿  Kept model as Haiku 5.5
+
+❯ /login
+  ⎿  Login interrupted
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Permissions  Recently blocked   Allow   Ask   Deny   Auto mode   Workspace
+
+  Claude Code won't ask to use these tools. Rules off in auto mode are hidden.
+
+  ⌕ type to search
+
+  ❯ Add a new rule…
+    mcp__computer-use__computer_batch
+    mcp__computer-use__cursor_position
+    mcp__computer-use__double_click
+    mcp__computer-use__hold_key
+    mcp__computer-use__key
+    mcp__computer-use__left_click
+    mcp__computer-use__left_click_drag
+    mcp__computer-use__left_mouse_down
+    ↓ 16 more
+
+  ↓ to navigate · ←/→ to switch · / to search · esc to close

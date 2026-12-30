@@ -13,16 +13,19 @@ import {
   type SystemEventPayload,
 } from '@relay/shared';
 import {
-  type GenerateClaudeHooksOptions,
   type HookBridgeState,
-  type InstallHooksResult,
-  RELAY_CLAUDE_HOOK_EVENTS,
+  type RemoveHooksResult,
   createHookBridgeState,
-  generateClaudeHooksConfig,
   handleClaudeHookEvent,
+  withoutRelayHooks,
 } from '../native/hooks-bridge.js';
-import { PromptQueue } from '../prompt-queue.js';
+import { claudeSettingsArg } from '../claude-settings.js';
+import type { HookRoute } from '../hook-route.js';
+import {
+  CliLink, claudeResumeCommand, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type TmuxOptions,
+} from '../tmux.js';
 import { PtyProcess } from '../native/pty-process.js';
+import { STATUS_LINE_INSTALL } from '../status-line.js';
 import {
   RemoteJsonlObserver,
   type RemoteTailExecutor,
@@ -63,8 +66,12 @@ export interface RemoteNativeCliRunnerOptions {
   jsonlPollIntervalMs?: number;
   /** Optional readiness timeout. Claude waits for its input prompt by default. */
   initialPromptDelayMs?: number;
-  /** Optional auto-install of official Relay Claude hooks onto B-machine `.claude/settings.local.json`. */
-  autoInstallHooks?: GenerateClaudeHooksOptions;
+  /** Run CLIs in tmux on the executor, so that a dropped connection does not end them. */
+  tmux?: TmuxOptions;
+  /** Reports Claude's hook events to Relay. */
+  hooks?: HookRoute;
+  /** Give Claude a status line command that keeps the plan's limits for Relay, then runs the user's. */
+  statusLine?: boolean;
   /** Injectable remote command executor for RemoteJsonlObserver. */
   execRemoteFn?: RemoteTailExecutor;
   /** Injectable execFileFn for SSH control commands (hooks install / observer fallback). */
@@ -80,12 +87,10 @@ interface ManagedRemoteSession {
   host: RemoteHost;
   leaseGeneration: number;
   cwd: string;
-  pty: PtyProcess;
+  link: CliLink;
   observer: RemoteJsonlObserver | null;
   callbacks: RunnerCallbacks;
   hookState: HookBridgeState;
-  disposing: boolean;
-  prompts: PromptQueue;
 }
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
@@ -279,165 +284,24 @@ export function buildRemoteClaudeCliCommand(
   return buildRemoteAgentCliCommand(host, input, claudeSessionId);
 }
 
-const REMOTE_INSTALL_HOOKS_PY = `
-import base64, json, os, sys, uuid
-
-payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
-cwd = os.path.expanduser(payload["projectCwd"])
-marker = payload["hookMarker"]
-generated = payload["hooks"]
-events = payload["events"]
-
-claude_dir = os.path.join(cwd, ".claude")
-os.makedirs(claude_dir, exist_ok=True)
-file_path = os.path.join(claude_dir, "settings.local.json")
-
-existing = {}
-if os.path.exists(file_path):
-    with open(file_path, "r", encoding="utf-8") as f:
-        raw = f.read().strip()
-    if raw:
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise SystemExit(f"Invalid JSON object in {file_path}")
-        existing = parsed
-
-existing_hooks = existing.get("hooks")
-if not isinstance(existing_hooks, dict):
-    existing_hooks = {}
-else:
-    existing_hooks = dict(existing_hooks)
-
-def strip_relay(groups):
-    if not isinstance(groups, list):
-        return []
-    cleaned = []
-    for group in groups:
-        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-            cleaned.append(group)
-            continue
-        rem = [
-            entry for entry in group["hooks"]
-            if not (isinstance(entry, dict) and isinstance(entry.get("command"), str) and marker in entry["command"])
-        ]
-        if rem:
-            g = dict(group)
-            g["hooks"] = rem
-            cleaned.append(g)
-    return cleaned
-
-for ev in events:
-    cleaned = strip_relay(existing_hooks.get(ev))
-    existing_hooks[ev] = cleaned + generated.get(ev, [])
-
-merged = dict(existing)
-merged["hooks"] = existing_hooks
-
-tmp_path = f"{file_path}.{uuid.uuid4().hex}.tmp"
-try:
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps(merged, indent=2, ensure_ascii=False) + "\\n")
-    os.replace(tmp_path, file_path)
-finally:
-    if os.path.exists(tmp_path):
-        os.unlink(tmp_path)
-
-print(file_path)
-`.trim();
-
-const REMOTE_INSTALL_HOOKS_JS = `
-const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
-const payload = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
-const cwd = payload.projectCwd === '~' ? os.homedir() : payload.projectCwd.startsWith('~/') ? path.join(os.homedir(), payload.projectCwd.slice(2)) : payload.projectCwd;
-const claudeDir = path.join(cwd, '.claude');
-fs.mkdirSync(claudeDir, { recursive: true });
-const filePath = path.join(claudeDir, 'settings.local.json');
-let existing = {};
-if (fs.existsSync(filePath)) {
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  if (raw) {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid JSON object in ' + filePath);
-    existing = parsed;
-  }
-}
-const existingHooks = existing.hooks && typeof existing.hooks === 'object' && !Array.isArray(existing.hooks) ? { ...existing.hooks } : {};
-for (const ev of payload.events) {
-  const groups = Array.isArray(existingHooks[ev]) ? existingHooks[ev] : [];
-  const cleaned = [];
-  for (const g of groups) {
-    if (!g || typeof g !== 'object' || !Array.isArray(g.hooks)) { cleaned.push(g); continue; }
-    const rem = g.hooks.filter(e => !(e && typeof e === 'object' && typeof e.command === 'string' && e.command.includes(payload.hookMarker)));
-    if (rem.length) cleaned.push({ ...g, hooks: rem });
-  }
-  existingHooks[ev] = [...cleaned, ...(payload.hooks[ev] || [])];
-}
-const tmp = filePath + '.' + crypto.randomUUID() + '.tmp';
-try {
-  fs.writeFileSync(tmp, JSON.stringify({ ...existing, hooks: existingHooks }, null, 2) + '\\n', 'utf8');
-  fs.renameSync(tmp, filePath);
-} finally {
-  if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-}
-console.log(filePath);
-`.trim();
-
-/**
- * Safely and idempotently install official Relay Claude Hooks into `<projectCwd>/.claude/settings.local.json`
- * on remote host B over SSH ControlMaster without modifying unrelated user settings or custom hooks.
- */
-export async function installRemoteClaudeHooks(
+/** Removes the hooks Relay used to write into a project on the executor; the rest stays. */
+export async function removeRemoteClaudeHooks(
   host: RemoteHost,
   projectCwd: string,
-  options: GenerateClaudeHooksOptions,
   execOpts: ExecRemoteCommandOptions = {},
-): Promise<InstallHooksResult> {
-  validateRemoteHost(host);
-  if (!projectCwd || CONTROL_CHARS_RE.test(projectCwd)) {
-    throw new Error('installRemoteClaudeHooks: projectCwd must be non-empty without control characters');
-  }
-  if (!options.hookUrl || !options.hookToken) {
-    throw new Error('installRemoteClaudeHooks: hookUrl and hookToken are required');
-  }
-
-  const generated = generateClaudeHooksConfig(options);
-  const payload = {
-    projectCwd,
-    hookMarker: 'X-Relay-Hook-Token:',
-    events: [...RELAY_CLAUDE_HOOK_EVENTS],
-    hooks: generated.hooks,
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
-
-  const remoteCmd = [
-    `if command -v python3 >/dev/null 2>&1; then`,
-    `python3 -c ${shellQuote(REMOTE_INSTALL_HOOKS_PY)} ${shellQuote(payloadB64)};`,
-    `elif command -v node >/dev/null 2>&1; then`,
-    `node -e ${shellQuote(REMOTE_INSTALL_HOOKS_JS)} ${shellQuote(payloadB64)};`,
-    `else`,
-    `echo "Neither python3 nor node is available on remote host" >&2; exit 127;`,
-    `fi`,
-  ].join(' ');
-
-  const res = await execRemoteCommand(host, remoteCmd, {
-    ...execOpts,
-    timeoutMs: execOpts.timeoutMs ?? 15_000,
-  });
-
-  if (res.exitCode !== 0) {
-    throw new Error(
-      `Failed to install remote Claude hooks on ${host.host}: ${(res.stderr || res.stdout || `exit ${res.exitCode}`).trim()}`,
-    );
-  }
-
-  const lines = res.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const filePath =
-    lines[lines.length - 1] ?? `${projectCwd.replace(/\/+$/, '')}/.claude/settings.local.json`;
-
-  return { filePath, updated: true };
+): Promise<RemoveHooksResult> {
+  const filePath = `${projectCwd.replace(/\/+$/, '') || projectCwd}/.claude/settings.local.json`;
+  const exec = shellExec(host, execOpts);
+  const read = await exec(`F=${shellQuoteRemotePath(filePath)}; [ -f "$F" ] || exit 44; cat "$F"`);
+  if (read.exitCode === 44) return { filePath, removed: false };
+  const next = read.exitCode === 0 ? withoutRelayHooks(read.stdout) : null;
+  if (read.exitCode === 0 && next === null) return { filePath, removed: false };
+  // Written through the existing file, so that its mode and any link stay.
+  const wrote = next === null ? read : await exec(
+    `F=${shellQuoteRemotePath(filePath)}; umask 077; cat > "$F.relay" && cat "$F.relay" > "$F" && rm -f "$F.relay"`, { stdin: next },
+  );
+  if (wrote.exitCode !== 0) throw new Error(`清理执行机 ${host.host} 上的 Claude 钩子失败：${wrote.stderr.trim()}`);
+  return { filePath, removed: true };
 }
 
 /**
@@ -456,15 +320,78 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
   private readonly options: RemoteNativeCliRunnerOptions;
   private readonly sessions = new Map<string, ManagedRemoteSession>();
   private readonly hostLeaseGenerations = new Map<string, number>();
+  readonly needsCli = true;
+  readonly persistent: boolean;
+  /** CLIs that could not be ended because the executor was out of reach. */
+  private readonly toEnd = new Map<string, NodeJS.Timeout>();
 
   constructor(options: RemoteNativeCliRunnerOptions = {}) {
     this.options = options;
+    this.persistent = Boolean(options.tmux);
   }
 
   async start(
     input: StartSessionInput,
     cb: RunnerCallbacks,
   ): Promise<{ claudeSessionId: string }> {
+    if (this.sessions.has(input.sessionId)) {
+      await this.dispose(input.sessionId);
+    }
+    const managed = this.manage(input, cb);
+    const pending = this.toEnd.get(input.sessionId);
+    if (pending) clearTimeout(pending);
+    const fresh = this.toEnd.delete(input.sessionId);
+    managed.link.start({
+      cwd: managed.cwd, command: this.cliCommand(input, managed), fresh,
+      prepare: managed.agentCli === 'claude' && this.options.statusLine ? STATUS_LINE_INSTALL : undefined,
+    }, input.prompt);
+    managed.observer?.start();
+    cb.onStatus(input.prompt ? 'running' : 'idle');
+    return { claudeSessionId: managed.claudeSessionId };
+  }
+
+  async reattach(input: StartSessionInput, cb: RunnerCallbacks): Promise<'alive' | 'gone' | 'waiting'> {
+    if (this.sessions.has(input.sessionId)) return 'alive';
+    const managed = this.manage(input, cb);
+    managed.observer?.start();
+    return managed.link.reattach();
+  }
+
+  private sshOptions(): ExecRemoteCommandOptions {
+    return {
+      sshBinary: this.options.sshBinary,
+      controlDir: this.options.controlDir,
+      connectTimeoutSec: this.options.connectTimeoutSec,
+      controlPersist: this.options.controlPersist,
+      execFileFn: this.options.execFileFn,
+      env: this.options.env ? { ...process.env, ...this.options.env } : undefined,
+    };
+  }
+
+  private cliCommand(input: StartSessionInput, managed: ManagedRemoteSession): string {
+    const { host, cwd, agentCli, claudeSessionId } = managed;
+    const json = agentCli === 'claude' ? claudeSettingsArg(this.options) : null;
+    const settings = json ? ` --settings ${shellQuote(json)}` : '';
+    const line = (resume: boolean) => buildRemoteAgentCliCommand(
+      host, { ...input, cwd, agentCli, ...(resume ? {} : { claudeSessionId: undefined }) }, claudeSessionId,
+    ) + settings;
+    if (agentCli !== 'claude' || !input.claudeSessionId || input.forkFromClaudeSessionId) return line(true);
+    if (this.options.tmux) return claudeResumeCommand(claudeSessionId, line(true), line(false), this.options.remoteClaudeProjectsRoot);
+    // Relay reserves a UUID before the PTY starts. A failed launch may never
+    // create the transcript that Claude requires for --resume.
+    if (!input.retryFailedStart) return line(true);
+    const transcript = resolveRemoteClaudeTranscriptPath(cwd, claudeSessionId, this.options.remoteClaudeProjectsRoot);
+    return `if [ -f ${shellQuoteRemotePath(transcript)} ]; then ${line(true)}; else ${line(false)}; fi`;
+  }
+
+  /** Without tmux everything has to fit into the one command of this connection. */
+  private plainCommand(input: StartSessionInput, managed: ManagedRemoteSession): string {
+    const command = this.cliCommand(input, managed);
+    return managed.agentCli === 'claude' && this.options.statusLine
+      ? `/bin/sh -c ${shellQuote(STATUS_LINE_INSTALL)} </dev/null >/dev/null 2>&1; ${command}` : command;
+  }
+
+  private manage(input: StartSessionInput, cb: RunnerCallbacks): ManagedRemoteSession {
     const host = input.remoteHost;
     if (!host) {
       throw new Error('RemoteNativeCliRunner.start requires input.remoteHost');
@@ -480,10 +407,6 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     }
     this.hostLeaseGenerations.set(host.id, host.lease_generation);
 
-    if (this.sessions.has(input.sessionId)) {
-      await this.dispose(input.sessionId);
-    }
-
     const cwd = (input.cwd || host.default_cwd || '').trim();
     if (!cwd) {
       throw new Error('RemoteNativeCliRunner.start requires input.cwd or remoteHost.default_cwd');
@@ -494,50 +417,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       agentCli === 'claude'
         ? (input.claudeSessionId ?? randomUUID())
         : (input.claudeSessionId ?? '');
-
-    if (agentCli === 'claude' && this.options.autoInstallHooks) {
-      await installRemoteClaudeHooks(host, cwd, this.options.autoInstallHooks, {
-        sshBinary: this.options.sshBinary,
-        controlDir: this.options.controlDir,
-        connectTimeoutSec: this.options.connectTimeoutSec,
-        controlPersist: this.options.controlPersist,
-        execFileFn: this.options.execFileFn,
-      });
-    }
-
     const controlPath = resolveControlPath(host, this.options.controlDir);
-    const sshBinary = this.options.sshBinary ?? 'ssh';
-    const sshBaseArgs = buildSshBaseArgs(host, {
-      controlPath,
-      interactivePty: true,
-      batchMode: false,
-      connectTimeoutSec: this.options.connectTimeoutSec,
-      controlPersist: this.options.controlPersist,
-      reverseTunnel: this.options.reverseTunnel,
-    });
-    let remoteCliCommand = buildRemoteAgentCliCommand(
-      host,
-      { ...input, cwd, agentCli },
-      claudeSessionId,
-    );
-    // Relay reserves a UUID before the PTY starts. A failed launch may never
-    // create the transcript that Claude requires for --resume.
-    if (agentCli === 'claude' && input.retryFailedStart && input.claudeSessionId && !input.forkFromClaudeSessionId) {
-      const transcript = resolveRemoteClaudeTranscriptPath(cwd, claudeSessionId, this.options.remoteClaudeProjectsRoot);
-      const fresh = buildRemoteAgentCliCommand(host, { ...input, cwd, agentCli, claudeSessionId: undefined }, claudeSessionId);
-      remoteCliCommand = `if [ -f ${shellQuoteRemotePath(transcript)} ]; then ${remoteCliCommand}; else ${fresh}; fi`;
-    }
-    const sshArgs = [...sshBaseArgs, formatSshDestination(host), loginCommand(remoteCliCommand)];
-
-    const pty = new PtyProcess({
-      command: sshBinary,
-      args: sshArgs,
-      cwd: this.options.localSpawnCwd ?? os.tmpdir(),
-      cols: input.cols ?? 120,
-      rows: input.rows ?? 36,
-      pythonBinary: this.options.pythonBinary,
-      env: this.options.env,
-    });
 
     const hookState = createHookBridgeState();
     const observer =
@@ -559,11 +439,12 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
               transcriptCursor: cb.transcriptCursor,
               onTranscriptOffset: cb.onTranscriptOffset,
               onTurnEnd: () => {
-                if (!pty.exited && this.sessions.get(input.sessionId)?.pty === pty) cb.onStatus('idle');
+                if (!managed.link.closed && this.sessions.get(input.sessionId) === managed) cb.onStatus('idle');
               },
               onEvent: (event) => cb.onEvent(event),
               onUsage: (usage) => cb.onUsage(usage),
               onArtifact: (artifact) => cb.onArtifact?.(artifact),
+              onTaskNotice: (notice) => cb.onTaskNotice?.(notice),
               onSubagentCount: (count) => {
                 const combined = Math.max(count, hookState.activeSubagents);
                 cb.onSubagentCount?.(combined);
@@ -579,95 +460,103 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       host,
       leaseGeneration: host.lease_generation,
       cwd,
-      pty,
       observer,
       callbacks: cb,
       hookState,
-      disposing: false,
-      prompts: new PromptQueue(pty, agentCli, cb, {
-        first: input.prompt, readyAfterMs: this.options.initialPromptDelayMs,
+      link: new CliLink({
+        sessionId: input.sessionId,
+        agentCli,
+        tmux: this.options.tmux,
+        exec: shellExec(host, this.sshOptions()),
+        open: (script, size) => new PtyProcess({
+          command: this.options.sshBinary ?? 'ssh',
+          args: [
+            ...buildSshBaseArgs(host, {
+              controlPath,
+              interactivePty: true,
+              batchMode: false,
+              connectTimeoutSec: this.options.connectTimeoutSec,
+              controlPersist: this.options.controlPersist,
+              reverseTunnel: this.options.reverseTunnel,
+            }),
+            formatSshDestination(host),
+            script === null ? loginCommand(this.plainCommand(input, managed)) : posixCommand(script),
+          ],
+          cwd: this.options.localSpawnCwd ?? os.tmpdir(),
+          ...size,
+          pythonBinary: this.options.pythonBinary,
+          env: { ...this.options.env, ...(script === null ? {} : { TERM: 'xterm-256color' }) },
+        }),
+        callbacks: cb,
+        cols: input.cols,
+        rows: input.rows,
+        readyAfterMs: this.options.initialPromptDelayMs,
+        // Signal the remote CLI through the PTY. Killing the local ssh client
+        // would turn an ordinary stop into an exit-255 transport failure.
+        interruptDirect: (pty) => pty.write(agentCli === 'claude' ? '\x1b' : '\x03'),
+        onConnected: () => { if (agentCli === 'claude') void this.options.hooks?.prepare(host); },
+        onEnd: (end) => this.onEnd(managed, end),
       }),
     };
     this.sessions.set(input.sessionId, managed);
+    return managed;
+  }
 
-    pty.onData((chunk) => {
-      cb.onTerminalData?.(chunk);
-      managed.prompts.feed(chunk);
-    });
+  private onEnd(managed: ManagedRemoteSession, end: LinkEnd): void {
+    const { observer, callbacks: cb } = managed;
+    // Drain any final remote JSONL lines before stopping the observer (Claude only)
+    if (observer) void observer.pollNow().finally(() => observer.stop());
+    if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
+    if (end.kind === 'session') return reportEnd(cb, managed.agentCli, end.exitCode);
 
-    pty.onExit((info) => {
-      managed.prompts.close();
-
-      // Drain any final remote JSONL lines before stopping the observer (Claude only)
-      if (observer) {
-        void observer.pollNow().finally(() => {
-          observer.stop();
-        });
-      }
-
-      const current = this.sessions.get(input.sessionId);
-      if (current === managed) {
-        this.sessions.delete(input.sessionId);
-      }
-
-      // Red Line 3: never auto-restart or auto-redispatch a remote session on disconnect.
-      if (!managed.disposing) {
-        if (info.exitCode === 0) {
-          cb.onStatus('done', `remote ssh session exited cleanly (lease gen ${managed.leaseGeneration})`);
-        } else if (info.exitCode === 255 || info.signal !== null) {
-          const detail =
-            info.signal !== null
-              ? `remote ssh connection interrupted by signal ${info.signal} (lease gen ${managed.leaseGeneration}; no auto-redispatch)`
-              : `remote ssh transport disconnected (exit 255, lease gen ${managed.leaseGeneration}; no auto-redispatch)`;
-          const sysPayload: SystemEventPayload = {
-            level: 'warn',
-            message: detail,
-            code: 'remote_ssh_disconnected',
-            meta: {
-              remoteHostId: managed.host.id,
-              leaseGeneration: managed.leaseGeneration,
-              exitCode: info.exitCode,
-              signal: info.signal,
-            },
-          };
-          cb.onEvent({
-            kind: 'system',
-            payload: sysPayload as unknown as Record<string, unknown>,
-            createdAt: Date.now(),
-          });
-          cb.onStatus('interrupted', detail);
-        } else {
-          const detail = `remote ssh session exited with code ${info.exitCode ?? 'unknown'} (lease gen ${managed.leaseGeneration})`;
-          cb.onStatus('error', detail);
-        }
-      }
-    });
-
-    observer?.start();
-    cb.onStatus(input.prompt ? 'running' : 'idle');
-
-    return { claudeSessionId };
+    // Red Line 3: never auto-restart or auto-redispatch a remote session on disconnect.
+    if (end.exitCode === 0) {
+      cb.onStatus('done', `remote ssh session exited cleanly (lease gen ${managed.leaseGeneration})`);
+    } else if (end.exitCode === 255 || end.signal !== null) {
+      const detail =
+        end.signal !== null
+          ? `remote ssh connection interrupted by signal ${end.signal} (lease gen ${managed.leaseGeneration}; no auto-redispatch)`
+          : `remote ssh transport disconnected (exit 255, lease gen ${managed.leaseGeneration}; no auto-redispatch)`;
+      const sysPayload: SystemEventPayload = {
+        level: 'warn',
+        message: detail,
+        code: 'remote_ssh_disconnected',
+        meta: {
+          remoteHostId: managed.host.id,
+          leaseGeneration: managed.leaseGeneration,
+          exitCode: end.exitCode,
+          signal: end.signal,
+        },
+      };
+      cb.onEvent({
+        kind: 'system',
+        payload: sysPayload as unknown as Record<string, unknown>,
+        createdAt: Date.now(),
+      });
+      cb.onStatus('interrupted', detail);
+    } else {
+      const detail = `remote ssh session exited with code ${end.exitCode ?? 'unknown'} (lease gen ${managed.leaseGeneration})`;
+      cb.onStatus('error', detail);
+    }
   }
 
   async sendMessage(sessionId: string, text: string): Promise<void> {
     const managed = this.requireSession(sessionId);
     const currentGen = this.hostLeaseGenerations.get(managed.host.id);
-    if (currentGen !== undefined && managed.leaseGeneration < currentGen) {
+    // In tmux there is exactly one CLI per chat, whatever happened to the connection since.
+    if (!managed.link.persistent && currentGen !== undefined && managed.leaseGeneration < currentGen) {
       throw new Error(
         `RemoteNativeCliRunner: session "${sessionId}" belongs to stale lease_generation ${managed.leaseGeneration} (current: ${currentGen})`,
       );
     }
-    managed.prompts.send(text);
+    managed.link.send(text);
     managed.callbacks.onStatus('running');
   }
 
   async abort(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId);
     if (!managed) return;
-    managed.prompts.clear();
-    // Signal the remote CLI through the PTY. Killing the local ssh client
-    // would turn an ordinary stop into an exit-255 transport failure.
-    managed.pty.write(managed.agentCli === 'claude' ? '\x1b' : '\x03');
+    await managed.link.interrupt();
     const agentLabel = managed.agentCli === 'claude' ? 'Claude' : managed.agentCli;
     const sysPayload: SystemEventPayload = {
       level: 'info',
@@ -686,24 +575,49 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
   }
 
   async dispose(sessionId: string): Promise<void> {
-    const managed = this.sessions.get(sessionId);
-    if (!managed) return;
-    managed.disposing = true;
-    this.sessions.delete(sessionId);
+    const managed = this.release(sessionId);
+    if (managed && !(await managed.link.end())) this.endLater(sessionId, managed.host);
+  }
 
-    managed.prompts.close();
-    managed.observer?.stop();
-    await managed.pty.kill();
+  async detach(sessionId: string): Promise<void> {
+    await this.release(sessionId)?.link.detach();
+  }
+
+  async end(sessionId: string, host: RemoteHost | null): Promise<void> {
+    if (this.sessions.has(sessionId)) return this.dispose(sessionId);
+    if (!this.options.tmux || !host) return;
+    const res = await shellExec(host, this.sshOptions())(endScript(this.options.tmux, sessionId));
+    if (res.exitCode !== 0) this.endLater(sessionId, host);
+  }
+
+  /** `start` for the same chat takes over: it replaces the old CLI. */
+  private endLater(sessionId: string, host: RemoteHost): void {
+    const timer = setTimeout(() => {
+      if (this.toEnd.get(sessionId) !== timer) return;
+      this.toEnd.delete(sessionId);
+      void this.end(sessionId, host);
+    }, 30_000);
+    timer.unref?.();
+    this.toEnd.set(sessionId, timer);
+  }
+
+  private release(sessionId: string): ManagedRemoteSession | undefined {
+    const managed = this.sessions.get(sessionId);
+    this.sessions.delete(sessionId);
+    managed?.observer?.stop();
+    return managed;
   }
 
   async writeTerminal(sessionId: string, data: string): Promise<void> {
-    const managed = this.requireSession(sessionId);
-    managed.pty.write(data);
+    this.requireSession(sessionId).link.write(data);
   }
 
   async resizeTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
-    const managed = this.requireSession(sessionId);
-    managed.pty.resize(cols, rows);
+    this.requireSession(sessionId).link.resize(cols, rows);
+  }
+
+  async answerPermission(sessionId: string, allow: boolean): Promise<boolean> {
+    return this.requireSession(sessionId).link.answer(allow);
   }
 
   handleHookEvent(sessionId: string, payload: ClaudeHookPayload): void {
@@ -753,11 +667,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     for (const [sessionId, managed] of this.sessions.entries()) {
       if (managed.host.id === hostId && managed.leaseGeneration < nextGeneration) {
         interruptedIds.push(sessionId);
-        managed.disposing = true;
-        this.sessions.delete(sessionId);
-        managed.prompts.close();
-        managed.observer?.stop();
-        await managed.pty.kill();
+        await this.detach(sessionId);
 
         const detail = `host "${hostId}" lease_generation advanced (${managed.leaseGeneration} -> ${nextGeneration}); session interrupted without auto-redispatch`;
         const sysPayload: SystemEventPayload = {
@@ -793,9 +703,10 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     return this.sessions.has(sessionId);
   }
 
+  /** Relay is closing: CLIs in tmux go on, the others end. */
   async disposeAll(): Promise<void> {
     const ids = [...this.sessions.keys()];
-    await Promise.all(ids.map((id) => this.dispose(id)));
+    await Promise.all(ids.map((id) => (this.persistent ? this.detach(id) : this.dispose(id))));
   }
 
   private requireSession(sessionId: string): ManagedRemoteSession {
@@ -835,6 +746,7 @@ export {
   ensureControlDir,
   execRemoteCommand,
   formatSshDestination,
+  openReversePort,
   probeRemoteHost,
   resolveControlPath,
   shellQuote,

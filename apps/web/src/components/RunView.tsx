@@ -1,0 +1,144 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { BLOCK_INFO, type Run, type RunLogEntry, type RunStatus } from '@relay/shared';
+import { getRunLog } from '../api/flowApi';
+import { ApiError, errorText } from '../api/request';
+import { useRelay } from '../store/RelayContext';
+import { formatDuration, formatTokens, formatWhen } from '../utils/format';
+import { foldLog } from '../utils/runLog';
+import { runTokens } from '../utils/timeline';
+import { AGENT_META } from './ModelEffortPicker';
+import { Icon } from './Icon';
+import type { IconName } from './icons';
+import { MarkdownBlock } from './MarkdownBlock';
+
+export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone: string }> = {
+  running: { label: '进行中', icon: 'LoaderCircle', tone: 'blue spin' },
+  waiting: { label: '等待中', icon: 'Clock3', tone: 'orange' },
+  passed: { label: '完成', icon: 'CircleCheck', tone: 'green' },
+  failed: { label: '失败', icon: 'CircleX', tone: 'red' },
+  skipped: { label: '跳过', icon: 'CircleDashed', tone: 'dim' },
+  interrupted: { label: '中断', icon: 'CirclePause', tone: 'orange' },
+};
+
+/** The same block can run for a lane and again for the whole train. */
+export const runTitle = (run: Run) =>
+  (run.block ? (run.train_id && !run.task_id ? '班车' : '') + BLOCK_INFO[run.block].label : run.title || '子任务');
+
+export function RunMeta({ run }: { run: Run }) {
+  const tokens = runTokens(run);
+  return <span className="small">
+    {[
+      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${run.model}` : ''),
+      run.ended_at && formatDuration(run.ended_at - run.started_at),
+      tokens > 0 && `${formatTokens(tokens)} token`,
+      run.cost_usd !== null && tokens > 0 && `约 $${run.cost_usd.toFixed(2)}`,
+    ].filter(Boolean).join(' · ')}
+  </span>;
+}
+
+const POLL_MS = 2000;
+
+/** Reads the transcript of a run from the start and keeps reading while it runs. */
+export function RunLog({ runId, live }: { runId: string; live: boolean }) {
+  const { showToast } = useRelay();
+  const [entries, setEntries] = useState<RunLogEntry[]>([]);
+  const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const next = useRef(0);
+  const end = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const liveRef = useRef(live);
+  liveRef.current = live;
+
+  useEffect(() => {
+    next.current = 0;
+    setEntries([]);
+    setState('loading');
+  }, [runId]);
+
+  useEffect(() => {
+    let stopped = false;
+    let timer = 0;
+    async function read() {
+      try {
+        const res = await getRunLog(runId, next.current);
+        if (stopped) return;
+        next.current = res.next;
+        if (res.entries.length) setEntries(prev => [...prev, ...res.entries]);
+        setError(null);
+        setState(res.done ? 'done' : 'open');
+        // A page full of entries may have more behind it; an ended run is read to its end, then left alone.
+        if (res.entries.length) timer = window.setTimeout(read, res.done ? 0 : 300);
+        else if (!res.done) timer = window.setTimeout(read, document.hidden ? POLL_MS * 5 : POLL_MS);
+      } catch (err) {
+        if (stopped) return;
+        const gone = err instanceof ApiError && err.status === 404;
+        setError(gone ? '读不到这次执行的过程，记录可能已经被清理。' : `读取失败：${errorText(err)}`);
+        if (!gone && liveRef.current) timer = window.setTimeout(read, POLL_MS * 3);
+      }
+    }
+    void read();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [runId, attempt]);
+
+  useEffect(() => {
+    const box = end.current?.closest<HTMLElement>('.page, .insbody');
+    if (!box) return;
+    const onScroll = () => { follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 90; };
+    box.addEventListener('scroll', onScroll);
+    return () => box.removeEventListener('scroll', onScroll);
+  }, []);
+  // A finished run is read from the top; only a live one is followed.
+  useEffect(() => { if (live && follow.current) end.current?.scrollIntoView({ block: 'end' }); }, [entries.length, live]);
+
+  const blocks = useMemo(() => foldLog(entries), [entries]);
+  return <div className="runlog">
+    {blocks.map((block, i) => {
+      if (block.kind === 'text') return <div key={i} className="answer"><MarkdownBlock text={block.text} onCopy={showToast} /></div>;
+      if (block.kind === 'output') return <pre key={i} className="runlog-out">{block.text}</pre>;
+      return <details key={i} className="runlog-tool">
+        <summary>
+          <Icon name={block.name === 'Bash' ? 'Terminal' : 'Wrench'} size={14} className="dim" />
+          <b>{block.name}</b><span className="cut dim">{block.text.split('\n')[0]}</span>
+          <Icon name="ChevronRight" size={13} className="chev dim push" />
+        </summary>
+        <pre className="runlog-out">{block.text}{block.result !== null && `\n\n${block.result || '（没有输出）'}`}</pre>
+      </details>;
+    })}
+    {state === 'loading' && !error && <p className="small row"><Icon name="LoaderCircle" size={14} className="spin" />正在读取过程…</p>}
+    {state === 'done' && !blocks.length && <p className="small">没有留下过程记录。</p>}
+    {state === 'open' && live && !error && <p className="small row"><Icon name="LoaderCircle" size={14} className="spin blue" />进行中，自动更新</p>}
+    {error && <div className="row wrap notice err">
+      <Icon name="CircleAlert" size={15} /><span className="grow">{error}</span>
+      <button type="button" className="btn tiny" onClick={() => { setError(null); setAttempt(n => n + 1); }}>重试</button>
+    </div>}
+    <div ref={end} />
+  </div>;
+}
+
+export function RunHeader({ run, onBack, back }: { run: Run | undefined; onBack: () => void; back: string }) {
+  const { openChatAt, sessions } = useRelay();
+  const status = run && RUN_STATUS[run.status];
+  return <header className="detail-head">
+    <button type="button" className="backlink" onClick={onBack}><Icon name="ArrowLeft" size={15} />{back}</button>
+    <h2>{run ? runTitle(run) : '执行记录'}</h2>
+    {run && status && <div className="row wrap">
+      <span className="row state"><Icon name={status.icon} size={15} className={status.tone} />{status.label}</span>
+      <span className="small">{formatWhen(run.started_at)}</span>
+      <RunMeta run={run} />
+      {run.kind !== 'block' && run.session_id && sessions.some(s => s.id === run.session_id) &&
+        <button type="button" className="textbtn" onClick={() => openChatAt({ sessionId: run.session_id!, at: run.started_at, toolUseId: run.tool_use_id })}>在对话里看</button>}
+    </div>}
+    {run?.summary && <p>{run.summary}</p>}
+  </header>;
+}
+
+/** The whole process of a run as a page of its own. */
+export function RunPage({ runId, onBack, back }: { runId: string; onBack: () => void; back: string }) {
+  const run = useRelay().runs[runId];
+  return <section className="page"><div className="pageinner narrow">
+    <RunHeader run={run} onBack={onBack} back={back} />
+    <RunLog key={runId} runId={runId} live={!run || run.status === 'running' || run.status === 'waiting'} />
+  </div></section>;
+}

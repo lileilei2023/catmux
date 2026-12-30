@@ -60,3 +60,22 @@ export function describeTool(name: string, input: Record<string, unknown>): stri
   const first = Object.values(input).find(v => typeof v === 'string' && v.trim());
   return typeof first === 'string' ? first.replace(/\s+/g, ' ').trim().slice(0, 300) : name;
 }
+
+const isAgentCall = (block: SessionEvent[]) => block.length === 1 && block[0].kind === 'tool_use';
+
+/** Subtasks started one after another are shown as one list. Bookkeeping between them does not split it. */
+export function joinSubagents(blocks: SessionEvent[][], isSubagent: (ev: SessionEvent) => boolean): SessionEvent[][] {
+  const out: SessionEvent[][] = [];
+  let open: SessionEvent[] | null = null;
+  for (const block of blocks) {
+    if (block.length === 1 && block[0].kind === 'subagent') continue;   // told by the list itself
+    if (isAgentCall(block) && isSubagent(block[0])) {
+      if (open) open.push(block[0]);
+      else out.push((open = [block[0]]));
+    } else {
+      open = null;
+      out.push(block);
+    }
+  }
+  return out;
+}

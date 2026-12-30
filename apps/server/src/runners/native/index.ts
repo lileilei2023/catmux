@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import os from 'node:os';
 import {
   normalizePermissionModeForAgent,
   type AgentCli,
@@ -11,17 +12,21 @@ import {
   type SystemEventPayload,
 } from '@relay/shared';
 import {
-  type GenerateClaudeHooksOptions,
   type HookBridgeState,
   createHookBridgeState,
   handleClaudeHookEvent,
-  installProjectClaudeHooks,
 } from './hooks-bridge.js';
 import {
   JsonlSessionObserver,
   resolveClaudeTranscriptPath,
 } from './jsonl-observer.js';
-import { PromptQueue } from '../prompt-queue.js';
+import { claudeSettingsArg } from '../claude-settings.js';
+import type { HookRoute } from '../hook-route.js';
+import { shellQuote } from '../remote/ssh-control.js';
+import { installStatusLine, STATUS_LINE_INSTALL } from '../status-line.js';
+import {
+  CliLink, claudeResumeCommand, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type ShellExec, type TmuxOptions,
+} from '../tmux.js';
 import { PtyProcess } from './pty-process.js';
 
 export interface NativeAgentBinaries {
@@ -50,8 +55,12 @@ export interface NativeCliObserverRunnerOptions extends NativeAgentBinaries {
   jsonlPollIntervalMs?: number;
   /** Optional readiness timeout. Claude waits for its input line by default. */
   initialPromptDelayMs?: number;
-  /** Optional auto-install of official Relay Claude hooks into project `.claude/settings.local.json`. */
-  autoInstallHooks?: GenerateClaudeHooksOptions;
+  /** Run CLIs in tmux, so that they survive Relay. Without it they end with Relay. */
+  tmux?: TmuxOptions;
+  /** Reports Claude's hook events to Relay. */
+  hooks?: HookRoute;
+  /** Give Claude a status line command that keeps the plan's limits for Relay, then runs the user's. */
+  statusLine?: boolean;
   /** Extra environment variables passed to spawned CLI (never alters OAuth or systemPrompt). */
   env?: NodeJS.ProcessEnv;
 }
@@ -61,12 +70,10 @@ interface ManagedNativeSession {
   agentCli: AgentCli;
   claudeSessionId: string;
   cwd: string;
-  pty: PtyProcess;
+  link: CliLink;
   observer: JsonlSessionObserver | null;
   callbacks: RunnerCallbacks;
   hookState: HookBridgeState;
-  disposing: boolean;
-  prompts: PromptQueue;
 }
 
 const VALID_NON_DEFAULT_EFFORTS = new Set<EffortLevel>([
@@ -245,12 +252,17 @@ export function buildNativeAgentInvocation(
 export class NativeCliObserverRunner implements RunnerAdapter {
   readonly mode = 'native' as const;
   readonly supportsUnattended = false as const;
+  readonly needsCli = true;
+  readonly persistent: boolean;
 
   private readonly options: NativeCliObserverRunnerOptions;
   private readonly sessions = new Map<string, ManagedNativeSession>();
+  private readonly exec: ShellExec;
 
   constructor(options: NativeCliObserverRunnerOptions = {}) {
     this.options = options;
+    this.persistent = Boolean(options.tmux);
+    this.exec = shellExec(null, {}, options.env);
   }
 
   async start(
@@ -261,32 +273,53 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       await this.dispose(input.sessionId);
     }
 
-    const agentCli: AgentCli = input.agentCli ?? 'claude';
-    const claudeSessionId =
-      agentCli === 'claude'
-        ? (input.claudeSessionId ?? randomUUID())
-        : (input.claudeSessionId ?? '');
+    const managed = this.manage(input, cb);
+    const statusLine = managed.agentCli === 'claude' && this.options.statusLine;
+    if (statusLine && !this.options.tmux) await installStatusLine(this.options.env);
+    managed.link.start({
+      cwd: input.cwd, command: this.shellCommand(input, managed), prepare: statusLine ? STATUS_LINE_INSTALL : undefined,
+    }, input.prompt);
+    managed.observer?.start();
+    cb.onStatus(input.prompt ? 'running' : 'idle');
+    return { claudeSessionId: managed.claudeSessionId };
+  }
 
-    if (agentCli === 'claude' && this.options.autoInstallHooks) {
-      installProjectClaudeHooks(input.cwd, this.options.autoInstallHooks);
-    }
+  async reattach(input: StartSessionInput, cb: RunnerCallbacks): Promise<'alive' | 'gone' | 'waiting'> {
+    if (this.sessions.has(input.sessionId)) return 'alive';
+    const managed = this.manage(input, cb);
+    managed.observer?.start();
+    return managed.link.reattach();
+  }
 
+  private invocation(input: StartSessionInput, claudeSessionId: string): NativeAgentInvocation {
     const invocation = buildNativeAgentInvocation(input, claudeSessionId, {
       claudeBinary: this.options.claudeBinary,
       codexBinary: this.options.codexBinary,
       agyBinary: this.options.agyBinary,
       customBinary: this.options.customBinary,
     });
+    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg(this.options) : null;
+    if (settings) invocation.args.push('--settings', settings);
+    return invocation;
+  }
 
-    const pty = new PtyProcess({
-      command: invocation.command,
-      args: invocation.args,
-      cwd: input.cwd,
-      cols: input.cols ?? 120,
-      rows: input.rows ?? 36,
-      pythonBinary: this.options.pythonBinary,
-      env: this.options.env,
-    });
+
+  private shellCommand(input: StartSessionInput, managed: ManagedNativeSession): string {
+    const line = (next: StartSessionInput) => {
+      const { command, args } = this.invocation(next, managed.claudeSessionId);
+      return `cd ${shellQuote(input.cwd)} && exec ${[command, ...args].map(shellQuote).join(' ')}`;
+    };
+    return managed.agentCli === 'claude' && input.claudeSessionId && !input.forkFromClaudeSessionId
+      ? claudeResumeCommand(input.claudeSessionId, line(input), line({ ...input, claudeSessionId: undefined }), this.options.claudeProjectsRoot)
+      : line(input);
+  }
+
+  private manage(input: StartSessionInput, cb: RunnerCallbacks): ManagedNativeSession {
+    const agentCli: AgentCli = input.agentCli ?? 'claude';
+    const claudeSessionId =
+      agentCli === 'claude'
+        ? (input.claudeSessionId ?? randomUUID())
+        : (input.claudeSessionId ?? '');
 
     const hookState = createHookBridgeState();
     const observer =
@@ -303,11 +336,12 @@ export class NativeCliObserverRunner implements RunnerAdapter {
               transcriptCursor: cb.transcriptCursor,
               onTranscriptOffset: cb.onTranscriptOffset,
               onTurnEnd: () => {
-                if (!pty.exited && this.sessions.get(input.sessionId)?.pty === pty) cb.onStatus('idle');
+                if (!managed.link.closed && this.sessions.get(input.sessionId) === managed) cb.onStatus('idle');
               },
               onEvent: (event) => cb.onEvent(event),
               onUsage: (usage) => cb.onUsage(usage),
               onArtifact: (artifact) => cb.onArtifact?.(artifact),
+              onTaskNotice: (notice) => cb.onTaskNotice?.(notice),
               onSubagentCount: (count) => {
                 const combined = Math.max(count, hookState.activeSubagents);
                 cb.onSubagentCount?.(combined);
@@ -321,63 +355,61 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       agentCli,
       claudeSessionId,
       cwd: input.cwd,
-      pty,
       observer,
       callbacks: cb,
       hookState,
-      disposing: false,
-      prompts: new PromptQueue(pty, agentCli, cb, {
-        first: input.prompt, readyAfterMs: this.options.initialPromptDelayMs,
+      link: new CliLink({
+        sessionId: input.sessionId,
+        agentCli,
+        tmux: this.options.tmux,
+        exec: this.exec,
+        open: (script, size) => {
+          const direct = this.invocation(input, claudeSessionId);
+          return new PtyProcess({
+            command: script === null ? direct.command : '/bin/sh',
+            args: script === null ? direct.args : ['-c', posixCommand(script)],
+            cwd: script === null ? input.cwd : os.homedir(),
+            ...size,
+            pythonBinary: this.options.pythonBinary,
+            env: { ...this.options.env, ...(script === null ? {} : { TERM: 'xterm-256color' }) },
+          });
+        },
+        callbacks: cb,
+        cols: input.cols,
+        rows: input.rows,
+        readyAfterMs: this.options.initialPromptDelayMs,
+        interruptDirect: (pty) => pty.sendInterrupt(),
+        onConnected: () => { if (agentCli === 'claude') void this.options.hooks?.prepare(null); },
+        onEnd: (end) => this.onEnd(managed, end),
       }),
     };
     this.sessions.set(input.sessionId, managed);
+    return managed;
+  }
 
-    pty.onData((chunk) => {
-      cb.onTerminalData?.(chunk);
-      managed.prompts.feed(chunk);
-    });
-
-    pty.onExit((info) => {
-      managed.prompts.close();
-      // Perform one final JSONL drain before stopping the observer (Claude only)
-      if (observer) {
-        void observer.pollNow().finally(() => {
-          observer.stop();
-        });
-      }
-
-      const current = this.sessions.get(input.sessionId);
-      if (current === managed) {
-        this.sessions.delete(input.sessionId);
-      }
-
-      if (!managed.disposing) {
-        const cleanExit = info.exitCode === 0;
-        const detail =
-          info.signal !== null
-            ? `pty exited by signal ${info.signal}`
-            : `pty exited with code ${info.exitCode ?? 'unknown'}`;
-        cb.onStatus(cleanExit ? 'done' : 'error', detail);
-      }
-    });
-
-    observer?.start();
-    cb.onStatus(input.prompt ? 'running' : 'idle');
-
-    return { claudeSessionId };
+  private onEnd(managed: ManagedNativeSession, end: LinkEnd): void {
+    const { observer } = managed;
+    // Perform one final JSONL drain before stopping the observer (Claude only)
+    if (observer) void observer.pollNow().finally(() => observer.stop());
+    if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
+    if (end.kind === 'session') return reportEnd(managed.callbacks, managed.agentCli, end.exitCode);
+    const detail =
+      end.signal !== null
+        ? `pty exited by signal ${end.signal}`
+        : `pty exited with code ${end.exitCode ?? 'unknown'}`;
+    managed.callbacks.onStatus(end.exitCode === 0 ? 'done' : 'error', detail);
   }
 
   async sendMessage(sessionId: string, text: string): Promise<void> {
     const managed = this.requireSession(sessionId);
-    managed.prompts.send(text);
+    managed.link.send(text);
     managed.callbacks.onStatus('running');
   }
 
   async abort(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId);
     if (!managed) return;
-    managed.prompts.clear();
-    managed.pty.sendInterrupt();
+    await managed.link.interrupt();
     const agentLabel = managed.agentCli === 'claude' ? 'Claude' : managed.agentCli;
     const sysPayload: SystemEventPayload = {
       level: 'info',
@@ -392,24 +424,36 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   }
 
   async dispose(sessionId: string): Promise<void> {
-    const managed = this.sessions.get(sessionId);
-    if (!managed) return;
-    managed.disposing = true;
-    this.sessions.delete(sessionId);
+    const managed = this.release(sessionId);
+    if (managed) await managed.link.end();
+  }
 
-    managed.prompts.close();
-    managed.observer?.stop();
-    await managed.pty.kill();
+  async detach(sessionId: string): Promise<void> {
+    await this.release(sessionId)?.link.detach();
+  }
+
+  async end(sessionId: string): Promise<void> {
+    if (this.sessions.has(sessionId)) return this.dispose(sessionId);
+    if (this.options.tmux) await this.exec(endScript(this.options.tmux, sessionId));
+  }
+
+  private release(sessionId: string): ManagedNativeSession | undefined {
+    const managed = this.sessions.get(sessionId);
+    this.sessions.delete(sessionId);
+    managed?.observer?.stop();
+    return managed;
   }
 
   async writeTerminal(sessionId: string, data: string): Promise<void> {
-    const managed = this.requireSession(sessionId);
-    managed.pty.write(data);
+    this.requireSession(sessionId).link.write(data);
   }
 
   async resizeTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
-    const managed = this.requireSession(sessionId);
-    managed.pty.resize(cols, rows);
+    this.requireSession(sessionId).link.resize(cols, rows);
+  }
+
+  async answerPermission(sessionId: string, allow: boolean): Promise<boolean> {
+    return this.requireSession(sessionId).link.answer(allow);
   }
 
   handleHookEvent(sessionId: string, payload: ClaudeHookPayload): void {
@@ -445,10 +489,10 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     void managed.observer?.pollNow();
   }
 
-  /** Helper for shutdown cleanup (e.g. daemon exit). */
+  /** Relay is closing: CLIs in tmux go on, the others end. */
   async disposeAll(): Promise<void> {
     const ids = [...this.sessions.keys()];
-    await Promise.all(ids.map((id) => this.dispose(id)));
+    await Promise.all(ids.map((id) => (this.persistent ? this.detach(id) : this.dispose(id))));
   }
 
   hasSession(sessionId: string): boolean {
@@ -504,19 +548,12 @@ export {
 
 export {
   RELAY_CLAUDE_HOOK_EVENTS,
-  buildRelayHookCommand,
   createHookBridgeState,
-  generateClaudeHooksConfig,
   handleClaudeHookEvent,
-  installProjectClaudeHooks,
   isRelayHookCommand,
-  uninstallProjectClaudeHooks,
-  type ClaudeHookCommandEntry,
-  type ClaudeHookMatcherGroup,
-  type ClaudeHooksConfig,
-  type GenerateClaudeHooksOptions,
+  withoutRelayHooks,
+  removeProjectClaudeHooks,
   type HookBridgeState,
-  type InstallHooksResult,
   type RelayClaudeHookEventName,
-  type UninstallHooksResult,
+  type RemoveHooksResult,
 } from './hooks-bridge.js';

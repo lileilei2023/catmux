@@ -18,6 +18,7 @@ import type {
   StartSessionInput,
   Task,
 } from '@relay/shared';
+import { replied, said, transcriptFile, writeTranscript } from './helpers/transcript.js';
 import { createRelayApp, type RelayAppHandle } from '../app.js';
 import {
   ApiSdkComplianceError,
@@ -647,6 +648,7 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
       dbPath,
       runners: { native: stub.runner },
       seedDefaultProject: false,
+      claudeProjectsRoot: workDir,
     });
     handles.push(handle);
 
@@ -675,7 +677,7 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
     const e2 = handle.db.appendEvent({
       session_id: parent.id,
       kind: 'assistant',
-      payload: { text: 'answer 1' },
+      payload: { text: 'answer 1', messageId: 'msg_1' },
     });
     handle.db.appendEvent({
       session_id: parent.id,
@@ -687,6 +689,11 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
       kind: 'assistant',
       payload: { text: 'answer 2' },
     });
+
+    writeTranscript(workDir, workDir, parent.claude_session_id!, [
+      said(parent.claude_session_id!, 'turn 1'), replied(parent.claude_session_id!, 'answer 1', 'msg_1'),
+      said(parent.claude_session_id!, 'turn 2'), replied(parent.claude_session_id!, 'answer 2', 'msg_2'),
+    ]);
 
     // Make parent cold (last_active_at long ago)
     handle.db.updateSession(parent.id, {
@@ -723,9 +730,14 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
     expect(child.effort).toBe('high');
     expect(child.permission_mode).toBe('accept_edits');
 
-    // Runner received forkFromClaudeSessionId
+    // The CLI resumes a shortened copy of the parent's transcript
     const forkStartInput = stub.starts[stub.starts.length - 1]!;
-    expect(forkStartInput.forkFromClaudeSessionId).toBe(parent.claude_session_id);
+    expect(forkStartInput.forkFromClaudeSessionId).toBeUndefined();
+    expect(forkStartInput.claudeSessionId).toBe(child.claude_session_id);
+    expect(child.claude_session_id).not.toBe(parent.claude_session_id);
+    const copy = fs.readFileSync(transcriptFile(workDir, workDir, child.claude_session_id!), 'utf8');
+    expect(copy).toContain('answer 1');
+    expect(copy).not.toContain('turn 2');
     expect(forkStartInput.permissionMode).toBe('accept_edits');
 
     // Cloned events: e1, e2 + 1 system fork notice (turn 2 & answer 2 excluded)
@@ -739,7 +751,7 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
     expect(String(childEvents[2]!.payload.message)).toContain('Main Thread');
   });
 
-  it('supports POST /api/sessions/:id/rollback by steps, by to_event_id, and with revert_git in a real git repo', async () => {
+  it('supports POST /api/sessions/:id/rollback by steps and by to_event_id, and never reverts the main checkout', async () => {
     const repoDir = makeTempDir('relay-rollback-repo-');
     initGitRepo(repoDir);
     const dbPath = path.join(makeTempDir('relay-rollback-db-'), 'relay.sqlite');
@@ -749,6 +761,7 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
       dbPath,
       runners: { native: stub.runner },
       seedDefaultProject: false,
+      claudeProjectsRoot: path.dirname(dbPath),
     });
     handles.push(handle);
     const sseEvents = captureSseBroadcasts(handle);
@@ -769,7 +782,7 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
     const a1 = handle.db.appendEvent({
       session_id: session.id,
       kind: 'assistant',
-      payload: { text: 'first reply' },
+      payload: { text: 'first reply', messageId: 'msg_1' },
     });
     const u2 = handle.db.appendEvent({
       session_id: session.id,
@@ -782,28 +795,44 @@ describe('BE-Core — 2: Session CRUD, Grouping, Fork, Rollback, Revert File & A
       payload: { text: 'second reply' },
     });
 
+    const sid = session.claude_session_id!;
+    writeTranscript(path.dirname(dbPath), repoDir, sid, [
+      said(sid, 'first prompt'), replied(sid, 'first reply', 'msg_1'), said(sid, 'second prompt'), replied(sid, 'second reply', 'msg_2'),
+    ]);
+
     // Dirty the working tree (modify tracked file + create untracked file)
     fs.writeFileSync(path.join(repoDir, 'app.ts'), 'export const v = 999;\n', 'utf8');
     fs.writeFileSync(path.join(repoDir, 'scratch.tmp'), 'temp\n', 'utf8');
 
-    // 1. Rollback last 1 step + revert_git: true
-    const rb1Res = await handle.app.inject({
+    // 0. The main checkout may hold the user's own work: refused, and nothing changes
+    const refused = await handle.app.inject({
       method: 'POST',
       url: `/api/sessions/${session.id}/rollback`,
       payload: { steps: 1, revert_git: true },
+    });
+    expect(refused.statusCode).toBe(409);
+    expect(handle.db.listEvents(session.id)).toHaveLength(4);
+    expect(stub.disposes).toEqual([]);
+
+    // 1. Rollback last 1 step
+    const rb1Res = await handle.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${session.id}/rollback`,
+      payload: { steps: 1 },
     });
     expect(rb1Res.statusCode).toBe(200);
     const rb1 = rb1Res.json() as RollbackSessionResponse;
     expect(rb1.ok).toBe(true);
     expect(rb1.removedEventsCount).toBe(2); // u2 + a2 removed
     expect(rb1.restoredPrompt).toBe('second prompt');
-    expect(rb1.revertedGit).toBe(true);
+    expect(rb1.revertedGit).toBe(false);
     expect(rb1.session.status).toBe('idle');
-    expect(stub.aborts).toContain(session.id);
+    expect(rb1.session.claude_session_id).not.toBeNull();
+    expect(stub.disposes).toContain(session.id);
 
-    // Git working tree restored cleanly
-    expect(fs.readFileSync(path.join(repoDir, 'app.ts'), 'utf8')).toBe('export const v = 1;\n');
-    expect(fs.existsSync(path.join(repoDir, 'scratch.tmp'))).toBe(false);
+    // The user's files are all still there
+    expect(fs.readFileSync(path.join(repoDir, 'app.ts'), 'utf8')).toBe('export const v = 999;\n');
+    expect(fs.existsSync(path.join(repoDir, 'scratch.tmp'))).toBe(true);
 
     // Remaining events: u1, a1, + system rollback summary
     expect(rb1.events).toHaveLength(3);

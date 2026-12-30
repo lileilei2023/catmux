@@ -255,6 +255,10 @@ def main():
                     break
     finally:
         if exit_status is None or shutdown:
+            # On macOS a process cannot finish exiting while its terminal holds unread output.
+            try: os.close(master_fd)
+            except OSError: pass
+            master_fd = -1
             st_after = terminate(child_pid)
             if exit_status is None:
                 exit_status = st_after

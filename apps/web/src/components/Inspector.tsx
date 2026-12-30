@@ -17,11 +17,14 @@ import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMen
 import { useRelay } from '../store/RelayContext';
 import { FilesPanel } from './FilesPanel';
 import { HistoryPanel } from './HistoryPanel';
+import { ProgressPanel } from './ProgressPanel';
+import { isLive, isSubtask } from '../utils/timeline';
 import {
   basename,
   copyToClipboard,
   dirname,
   formatClockTime,
+  formatDuration,
   highlightCodeLine,
 } from '../utils/format';
 
@@ -181,7 +184,7 @@ const ARTIFACT_META: Record<Artifact['kind'], { label: string; icon: IconName }>
   file_create: { label: '新建文件', icon: 'FilePenLine' },
   file_edit: { label: '修改文件', icon: 'FileDiff' },
   diff: { label: '变更补丁', icon: 'Diff' },
-  gate_report: { label: '门禁报告', icon: 'ClipboardCheck' },
+  gate_report: { label: '检查报告', icon: 'ClipboardCheck' },
   doc: { label: '文档产物', icon: 'FileText' },
   pr: { label: 'Draft PR', icon: 'GitPullRequest' },
 };
@@ -276,7 +279,9 @@ export function Inspector({
     createArtifact,
     updateArtifact,
     deleteArtifact,
+    runs,
   } = useRelay();
+  const liveRuns = Object.values(runs).filter(run => run.session_id === session.id && isSubtask(run) && isLive(run)).length;
 
   const { menu, openMenu, openMenuAt, closeMenu } = useContextMenu();
 
@@ -423,7 +428,7 @@ export function Inspector({
     if (!latestGateReport) return;
     const text = buildCompactDiagJson(latestGateReport);
     const ok = await copyToClipboard(text);
-    showToast(ok ? '已复制压缩诊断 JSON（≤ 2KB 结构化门禁报告）' : '复制失败');
+    showToast(ok ? '已复制检查结果' : '复制失败');
   };
 
   // ---- Diff Context Menus ----
@@ -722,14 +727,14 @@ export function Inspector({
     entries.push(
       {
         id: 'copy-diag-json',
-        label: '复制完整诊断 JSON',
+        label: '复制检查结果',
         icon: 'Code',
         onSelect: async () => {
           const text = latestGateReport
             ? buildCompactDiagJson(latestGateReport)
             : JSON.stringify(check, null, 2);
           const ok = await copyToClipboard(text);
-          showToast(ok ? '已复制门禁诊断 JSON' : '复制失败');
+          showToast(ok ? '已复制检查结果' : '复制失败');
         },
       },
       { type: 'separator', id: 'sep-gate' },
@@ -738,7 +743,7 @@ export function Inspector({
         label: '发送到对话让 AI 修复',
         icon: 'WandSparkles',
         onSelect: () => {
-          const prompt = `请修复门禁检查 [${check.label}] 的失败问题：\n${check.summary}${
+          const prompt = `请修复没通过的检查「${check.label}」：\n${check.summary}${
             check.tailError ? `\n\`\`\`\n${check.tailError.slice(0, 800)}\n\`\`\`` : ''
           }`;
           insertIntoComposer(prompt, 'replace');
@@ -854,6 +859,9 @@ export function Inspector({
   return (
     <aside className="inspect">
       <div className="tabs">
+        <button type="button" className={inspectorTab === 'progress' ? 'sel' : ''} onClick={() => setInspectorTab('progress')}>
+          进展{liveRuns > 0 && <span className="num">{liveRuns}</span>}
+        </button>
         <ProjectTabs />
         <button
           type="button"
@@ -861,7 +869,7 @@ export function Inspector({
           onClick={() => setInspectorTab('diff')}
         >
           变更
-          <span className="num">{files.length}</span>
+          {files.length > 0 && <span className="num">{files.length}</span>}
         </button>
 
         <button
@@ -904,6 +912,7 @@ export function Inspector({
           else if (inspectorTab === 'art') openArtifactsBlankMenu(e);
         }}
       >
+        {inspectorTab === 'progress' && <ProgressPanel session={session} />}
         {inspectorTab === 'files' && <FilesPanel scope="sessions" id={session.id}
           title={basename((worktree ?? session.cwd).replace(/\/+$/, '')) + (worktree ? '（工作树）' : '')}
           workspace={worktree ?? session.cwd} changed={files.map(f => f.path)} />}
@@ -989,7 +998,7 @@ export function Inspector({
                               className="muted"
                             />
                             <span className="mono cut grow">{dir}</span>
-                            <span className="side-group-count">{dirFiles.length}</span>
+                            <span className="tree-count">{dirFiles.length}</span>
                           </button>
                           {!collapsed && (
                             <div className="ins-group-items">
@@ -1061,7 +1070,7 @@ export function Inspector({
 
                   <div className="row spread wrap" style={{ gap: 8 }}>
                     <small>
-                      0-Token 门禁 · 总耗时 {totalDurationMs}ms
+                      共用时 {formatDuration(totalDurationMs)}
                       {latestGateReport.checkedAt
                         ? ` · ${formatClockTime(latestGateReport.checkedAt)}`
                         : ''}
@@ -1069,11 +1078,11 @@ export function Inspector({
                     <button
                       type="button"
                       className="btn tiny"
-                      title="复制结构化压缩诊断 JSON，便于排查或喂给同会话修复"
+                      title="复制检查结果，方便发给别人看"
                       onClick={() => void handleCopyDiagnosticJson()}
                     >
                       <Icon name="Copy" size={12} />
-                      复制诊断 JSON
+                      复制结果
                     </button>
                   </div>
                 </div>
@@ -1098,13 +1107,8 @@ export function Inspector({
               </>
             ) : (
               <div className="box">
-                <div className="row spread">
-                  <h3>0-Token 确定性验证门禁</h3>
-                  <span className="tag blue">4 项必测</span>
-                </div>
-                <p>
-                  当前会话暂无门禁报告。执行候选提交验证时，工作台将以 0 Token 纯代码运行以下 4 项确定性门禁并输出结构化诊断。
-                </p>
+                <h3>还没有检查</h3>
+                <p>做完后会自动跑下面几项，不花 token。</p>
                 {CANONICAL_GATES.map((def) => (
                   <div key={def.checkId} className="gate">
                     <div className="row">
@@ -1280,7 +1284,7 @@ export function Inspector({
                             className={group.isCustom ? 'blue' : 'muted'}
                           />
                           <span className="cut grow">{group.label}</span>
-                          <span className="side-group-count">{group.items.length}</span>
+                          <span className="tree-count">{group.items.length}</span>
                         </button>
                         {!collapsed && (
                           <div className="stack ins-group-items" style={{ gap: 8 }}>
@@ -1302,7 +1306,7 @@ export function Inspector({
                 <p>
                   {artQuery
                     ? '请调整搜索关键词，或清空搜索框查看全部产物。'
-                    : '文件创建/编辑（0 Token 自动提取）、计划与文档将实时归档于此。你也可以点击「新建产物」手动添加并分组管理。'}
+                    : '改过的文件、计划和文档会列在这里。'}
                 </p>
               </div>
             )}
@@ -1310,43 +1314,21 @@ export function Inspector({
         )}
       </div>
 
-      <div className="row insfoot">
-        <Icon
-          name={
-            latestGateReport?.passed
-              ? 'CircleCheck'
-              : hasGateFail
-                ? 'CircleAlert'
-                : 'ShieldCheck'
-          }
-          size={16}
-          className={latestGateReport?.passed ? 'green' : hasGateFail ? 'red' : 'dim'}
-        />
-        <span className={`cut ${latestGateReport?.passed ? 'green' : hasGateFail ? 'red' : ''}`}>
-          {latestGateReport?.passed
-            ? `${passedCount} 项通过${skippedCount ? ` · ${skippedCount} 项未配置，已跳过` : ''}`
-            : hasGateFail
-              ? `门禁存在 ${failedCount} 项失败`
-              : session.runner_mode === 'native'
-                ? '订阅安全 · 只读 JSONL 观察'
-                : 'API Key · 隔离工作区'}
+      {latestGateReport && <div className="row insfoot">
+        <Icon name={latestGateReport.passed ? 'CircleCheck' : 'CircleAlert'} size={16} className={latestGateReport.passed ? 'green' : 'red'} />
+        <span className={`cut ${latestGateReport.passed ? 'green' : 'red'}`}>
+          {latestGateReport.passed
+            ? `检查通过 ${passedCount} 项${skippedCount ? `，${skippedCount} 项没配置` : ''}`
+            : `检查有 ${failedCount} 项没通过`}
         </span>
-        <button
-          type="button"
-          className="btn tiny"
-          onClick={() => void refreshDiff(session.id)}
-        >
-          <Icon name="RotateCcw" size={12} />
-          同步
-        </button>
-      </div>
+      </div>}
 
       <ContextMenu menu={menu} onClose={closeMenu} />
     </aside>
   );
 }
 
-function GateCheckCard({
+export function GateCheckCard({
   check,
   onOpenFile,
   onCopyError,
@@ -1420,7 +1402,7 @@ function GateCheckCard({
         <details className="gate-tail" open={check.status === 'fail'}>
           <summary>
             <Icon name="Terminal" size={13} className="dim" />
-            <span>错误输出详情 (tailError)</span>
+            <span>错误输出</span>
             <span className="push" />
             <button
               type="button"

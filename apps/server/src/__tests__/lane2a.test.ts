@@ -1,10 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { GateReport } from '@relay/shared';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
-  boardTrainCarriage,
   buildSafeGitEnv,
   commitCandidate,
   createTrainBranch,
@@ -14,8 +12,6 @@ import {
   getGitDiff,
   importGitHubIssues,
   isContentMerged,
-  publishTaskDraftPr,
-  publishTrainPr,
   readFileSafe,
   resolveBaseRef,
   safeCleanWorktree,
@@ -48,45 +44,6 @@ async function initTempRepo(defaultBranch = 'main'): Promise<string> {
     'chore: initial commit',
   ]);
   return repoDir;
-}
-
-function makePassGateReport(): GateReport {
-  return {
-    passed: true,
-    checkedAt: Date.now(),
-    checks: [
-      { checkId: 'scope', label: '变更范围', status: 'pass', durationMs: 5, summary: 'ok' },
-      { checkId: 'static_anti_gaming', label: '静态反作弊', status: 'pass', durationMs: 8, summary: 'ok' },
-      { checkId: 'typecheck', label: '类型检查', status: 'pass', durationMs: 120, summary: '0 errors' },
-      { checkId: 'test', label: '单元测试', status: 'pass', durationMs: 240, summary: '12 passed' },
-    ],
-  };
-}
-
-function makeFailGateReport(): GateReport {
-  return {
-    passed: false,
-    checkedAt: Date.now(),
-    checks: [
-      { checkId: 'scope', label: '变更范围', status: 'pass', durationMs: 4, summary: 'ok' },
-      {
-        checkId: 'test',
-        label: '单元测试',
-        status: 'fail',
-        durationMs: 180,
-        summary: '1 test failed',
-        file: 'src/broken.test.ts',
-        line: 14,
-        tailError: 'AssertionError: expected 1 to equal 2',
-      },
-    ],
-    compactFailureJson: JSON.stringify({
-      checkId: 'test',
-      file: 'src/broken.test.ts',
-      line: 14,
-      summary: '1 test failed',
-    }),
-  };
 }
 
 afterEach(() => {
@@ -187,7 +144,7 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     expect(byPath.get('src/draft.ts')?.patch).toContain('+export const draft = true;');
   });
 
-  it('2. Release Train E2E: 2 healthy carriages board cleanly & auto-clean, conflict and gate-fail carriages eject without poisoning train', async () => {
+  it('2. numbers train branches per day without touching the checkout', async () => {
     const repoDir = await initTempRepo('main');
     const mainBefore = (await execGitOrThrow(repoDir, ['rev-parse', 'refs/heads/main'])).trim();
 
@@ -200,135 +157,6 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     const train2 = await createTrainBranch(repoDir, 'main', '2026-12-30');
     expect(train2.branchName).toBe('train/2026-12-30-02');
     expect(train2.seq).toBe(2);
-
-    // Spawn 4 parallel worktrees all starting from train1's initial SHA
-    const wt1 = await createWorktree(repoDir, 'carriage-1', train1.branchName);
-    const wt2 = await createWorktree(repoDir, 'carriage-2', train1.branchName);
-    const wtConflict = await createWorktree(repoDir, 'carriage-conflict', train1.branchName);
-    const wtGateFail = await createWorktree(repoDir, 'carriage-gate-fail', train1.branchName);
-
-    // Carriage 1: edits src/app.ts + adds src/feature1.ts
-    fs.writeFileSync(
-      path.join(wt1.worktreePath, 'src', 'app.ts'),
-      'export const version = 101;\n',
-      'utf8',
-    );
-    fs.writeFileSync(
-      path.join(wt1.worktreePath, 'src', 'feature1.ts'),
-      'export const f1 = "ok";\n',
-      'utf8',
-    );
-    await commitCandidate(wt1.worktreePath, 'feat: carriage 1');
-
-    // Carriage 2: adds independent src/feature2.ts
-    fs.writeFileSync(
-      path.join(wt2.worktreePath, 'src', 'feature2.ts'),
-      'export const f2 = "ok";\n',
-      'utf8',
-    );
-    await commitCandidate(wt2.worktreePath, 'feat: carriage 2');
-
-    // Carriage 3 (Conflict): edits src/app.ts in an incompatible way
-    fs.writeFileSync(
-      path.join(wtConflict.worktreePath, 'src', 'app.ts'),
-      'export const version = 999; // conflicting edit\n',
-      'utf8',
-    );
-    const conflictCommit = await commitCandidate(wtConflict.worktreePath, 'feat: conflicting edit');
-
-    // Carriage 4 (Gate failure): clean rebase onto train, but fails 0-Token gate
-    fs.writeFileSync(
-      path.join(wtGateFail.worktreePath, 'src', 'broken.ts'),
-      'export const broken = true;\n',
-      'utf8',
-    );
-    await commitCandidate(wtGateFail.worktreePath, 'feat: broken tests');
-
-    // Board Carriage 1 -> succeeds, advances train, cleans worktree & branch
-    const res1 = await boardTrainCarriage({
-      projectCwd: repoDir,
-      trainBranch: train1.branchName,
-      taskWorktreePath: wt1.worktreePath,
-      taskBranch: wt1.branchName,
-      runGateFn: async () => makePassGateReport(),
-    });
-    expect(res1.ok).toBe(true);
-    expect(res1.ejected).toBe(false);
-    expect(res1.cleaned).toBe(true);
-    expect(res1.newTrainSha).toMatch(/^[0-9a-f]{40}$/);
-    expect(fs.existsSync(wt1.worktreePath)).toBe(false);
-
-    // Board Carriage 2 -> trial-rebases on top of Carriage 1, gate passes, advances train, cleans worktree
-    const res2 = await boardTrainCarriage({
-      projectCwd: repoDir,
-      trainBranch: train1.branchName,
-      taskWorktreePath: wt2.worktreePath,
-      taskBranch: wt2.branchName,
-      runGateFn: async (wtPath) => {
-        // Verify trial rebase actually brought Carriage 1's file into Carriage 2's worktree before gate ran
-        expect(fs.existsSync(path.join(wtPath, 'src', 'feature1.ts'))).toBe(true);
-        expect(fs.existsSync(path.join(wtPath, 'src', 'feature2.ts'))).toBe(true);
-        return makePassGateReport();
-      },
-    });
-    expect(res2.ok).toBe(true);
-    expect(res2.ejected).toBe(false);
-    expect(res2.cleaned).toBe(true);
-    expect(fs.existsSync(wt2.worktreePath)).toBe(false);
-
-    const healthyTrainSha = (
-      await execGitOrThrow(repoDir, ['rev-parse', `refs/heads/${train1.branchName}`])
-    ).trim();
-    expect(healthyTrainSha).toBe(res2.newTrainSha);
-
-    // Verify train branch tree contains both feature1.ts and feature2.ts
-    const trainFiles = (
-      await execGitOrThrow(repoDir, ['ls-tree', '-r', '--name-only', train1.branchName])
-    )
-      .trim()
-      .split('\n');
-    expect(trainFiles).toContain('src/feature1.ts');
-    expect(trainFiles).toContain('src/feature2.ts');
-
-    // Board Carriage 3 (Conflict) -> ejected cleanly, rebase aborted, worktree preserved, train untouched!
-    const gateSpy = vi.fn(async () => makePassGateReport());
-    const resConflict = await boardTrainCarriage({
-      projectCwd: repoDir,
-      trainBranch: train1.branchName,
-      taskWorktreePath: wtConflict.worktreePath,
-      taskBranch: wtConflict.branchName,
-      runGateFn: gateSpy,
-    });
-    expect(resConflict.ok).toBe(false);
-    expect(resConflict.ejected).toBe(true);
-    expect(resConflict.reason).toBe('merge_conflict');
-    expect(gateSpy).not.toHaveBeenCalled();
-    // Worktree is preserved & restored to its candidate commit without leftover rebase conflict state
-    expect(fs.existsSync(wtConflict.worktreePath)).toBe(true);
-    const conflictHead = (
-      await execGitOrThrow(wtConflict.worktreePath, ['rev-parse', 'HEAD'])
-    ).trim();
-    expect(conflictHead).toBe(conflictCommit.sha);
-    expect(
-      (await execGitOrThrow(repoDir, ['rev-parse', `refs/heads/${train1.branchName}`])).trim(),
-    ).toBe(healthyTrainSha);
-
-    // Board Carriage 4 (Gate fail) -> ejected, worktree preserved, train untouched!
-    const resGateFail = await boardTrainCarriage({
-      projectCwd: repoDir,
-      trainBranch: train1.branchName,
-      taskWorktreePath: wtGateFail.worktreePath,
-      taskBranch: wtGateFail.branchName,
-      runGateFn: async () => makeFailGateReport(),
-    });
-    expect(resGateFail.ok).toBe(false);
-    expect(resGateFail.ejected).toBe(true);
-    expect(resGateFail.reason).toBe('gate_failed');
-    expect(resGateFail.gateReport?.passed).toBe(false);
-    expect(fs.existsSync(wtGateFail.worktreePath)).toBe(true);
-    expect(
-      (await execGitOrThrow(repoDir, ['rev-parse', `refs/heads/${train1.branchName}`])).trim(),
-    ).toBe(healthyTrainSha);
 
     // Main repo checkout remained untouched on `main` at its original commit!
     expect((await execGitOrThrow(repoDir, ['branch', '--show-current'])).trim()).toBe('main');
@@ -443,34 +271,9 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     expect(() => readFileSafe(workspace, 'certs/ca.pem')).toThrow(/protected/i);
   });
 
-  it('5. publishTrainPr / publishTaskDraftPr idempotency, importGitHubIssues, and syncPrSignals trusted reviewer whitelist', async () => {
+  it('5. importGitHubIssues, and syncPrSignals trusted reviewer whitelist', async () => {
     const repoDir = await initTempRepo('main');
-    const train = await createTrainBranch(repoDir, 'main', '2026-12-30');
-
-    // Stateful mock ghExec to verify idempotency across repeated calls
-    const createdPrs = new Map<string, { url: string; title: string; body: string; args: string[] }>();
-    let createCallCount = 0;
-
     const mockGhExec: GhExecFn = async (args) => {
-      if (args[0] === 'pr' && args[1] === 'list' && args.includes('--json') && args.includes('url')) {
-        const headIdx = args.indexOf('--head');
-        const head = headIdx >= 0 ? args[headIdx + 1] : '';
-        const existing = createdPrs.get(head);
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify(existing ? [{ url: existing.url }] : []),
-          stderr: '',
-        };
-      }
-      if (args[0] === 'pr' && args[1] === 'create') {
-        createCallCount++;
-        const head = args[args.indexOf('--head') + 1];
-        const title = args[args.indexOf('--title') + 1];
-        const body = args[args.indexOf('--body') + 1];
-        const url = `https://github.com/org/relay/pull/${100 + createCallCount}`;
-        createdPrs.set(head, { url, title, body, args });
-        return { exitCode: 0, stdout: `${url}\n`, stderr: '' };
-      }
       if (args[0] === 'issue' && args[1] === 'list') {
         return {
           exitCode: 0,
@@ -493,94 +296,6 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
       }
       return { exitCode: 1, stdout: '', stderr: `Unexpected gh args: ${args.join(' ')}` };
     };
-
-    const gatePass = makePassGateReport();
-    const boardedTasks = [
-      {
-        id: 't1',
-        title: 'Fix OAuth token refresh',
-        github_issue_num: 42,
-        gate_report: gatePass,
-        candidate_sha: 'abcdef1234567890abcdef1234567890abcdef12',
-      },
-      {
-        id: 't2',
-        title: 'Add health metrics',
-        github_issue_num: 55,
-        gate_report: gatePass,
-        candidate_sha: '1234567890abcdef1234567890abcdef12345678',
-      },
-    ];
-
-    // First call creates Draft PR
-    const first = await publishTrainPr({
-      projectCwd: repoDir,
-      train: {
-        id: 'train-1',
-        name: '2026-12-30 班车 #1',
-        base_branch: 'main',
-        branch_name: train.branchName,
-      },
-      boardedTasks,
-      ghExec: mockGhExec,
-    });
-    expect(first.alreadyExisted).toBe(false);
-    expect(first.prUrl).toBe('https://github.com/org/relay/pull/101');
-    expect(first.closedIssues).toEqual([42, 55]);
-    expect(first.body).toContain('Closes #42');
-    expect(first.body).toContain('Closes #55');
-    expect(first.body).toContain('0-Token Gate Verification Proof');
-    expect(createdPrs.get(train.branchName)?.args).toContain('--draft');
-
-    // Second call is strictly idempotent (does NOT create a duplicate PR)
-    const second = await publishTrainPr({
-      projectCwd: repoDir,
-      train: {
-        id: 'train-1',
-        name: '2026-12-30 班车 #1',
-        base_branch: 'main',
-        branch_name: train.branchName,
-      },
-      boardedTasks,
-      ghExec: mockGhExec,
-    });
-    expect(second.alreadyExisted).toBe(true);
-    expect(second.prUrl).toBe(first.prUrl);
-    expect(createCallCount).toBe(1);
-
-    // Single-task Draft PR also attaches Closes # and is idempotent
-    const taskPr1 = await publishTaskDraftPr({
-      projectCwd: repoDir,
-      task: {
-        id: 'task-hotfix',
-        title: 'Hotfix crash',
-        description: 'Avoid null deref',
-        branch_name: 'relay/task-hotfix',
-        github_issue_num: 99,
-        gate_report: gatePass,
-      },
-      targetBranch: 'main',
-      ghExec: mockGhExec,
-    });
-    expect(taskPr1.alreadyExisted).toBe(false);
-    expect(taskPr1.body).toContain('Closes #99');
-    expect(createdPrs.get('relay/task-hotfix')?.args).toContain('--draft');
-
-    const taskPr2 = await publishTaskDraftPr({
-      projectCwd: repoDir,
-      task: {
-        id: 'task-hotfix',
-        title: 'Hotfix crash',
-        description: 'Avoid null deref',
-        branch_name: 'relay/task-hotfix',
-        github_issue_num: 99,
-        gate_report: gatePass,
-      },
-      targetBranch: 'main',
-      ghExec: mockGhExec,
-    });
-    expect(taskPr2.alreadyExisted).toBe(true);
-    expect(taskPr2.prUrl).toBe(taskPr1.prUrl);
 
     // importGitHubIssues parses priority & acceptance checkboxes deterministically
     const imported = await importGitHubIssues({
@@ -645,7 +360,7 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
 
     const signals = await syncPrSignals({
       projectCwd: repoDir,
-      headBranch: train.branchName,
+      headBranch: 'train/2026-12-30-01',
       trustedReviewers: ['aliceowner', '@Bob-Maintainer'],
       ghExec: signalsGhExec,
     });
@@ -666,7 +381,7 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     // Empty whitelist MUST ignore all comments (fail-closed)
     const zeroTrust = await syncPrSignals({
       projectCwd: repoDir,
-      headBranch: train.branchName,
+      headBranch: 'train/2026-12-30-01',
       trustedReviewers: [],
       ghExec: signalsGhExec,
     });

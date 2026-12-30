@@ -27,6 +27,7 @@ export interface ExecFileFnOptions {
   maxBuffer?: number;
   encoding?: BufferEncoding | 'buffer';
   env?: NodeJS.ProcessEnv;
+  stdin?: string;
 }
 
 export interface ExecFileFnOutput {
@@ -51,6 +52,8 @@ export interface ExecRemoteCommandOptions {
   controlPersist?: string;
   env?: NodeJS.ProcessEnv;
   execFileFn?: ExecFileFn;
+  /** Text the command reads; keeps long or secret text off the command line. */
+  stdin?: string;
 }
 
 export interface ExecRemoteCommandResult {
@@ -305,7 +308,7 @@ export function buildSshBaseArgs(
 
 const defaultExecFileFn: ExecFileFn = (file, args, options) =>
   new Promise((resolve, reject) => {
-    nodeExecFile(
+    const child = nodeExecFile(
       file,
       args,
       {
@@ -330,6 +333,10 @@ const defaultExecFileFn: ExecFileFn = (file, args, options) =>
         resolve({ stdout, stderr, exitCode: 0 });
       },
     );
+    if (options.stdin !== undefined) {
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(options.stdin);
+    }
   });
 
 function toBuffer(value: string | Buffer | undefined): Buffer {
@@ -375,6 +382,7 @@ export async function execRemoteCommand(
       maxBuffer: opts.maxBuffer ?? 16 * 1024 * 1024,
       encoding: 'buffer',
       env: opts.env,
+      stdin: opts.stdin,
     });
     const stdoutBuffer = toBuffer(res.stdout);
     const stdout = typeof res.stdout === 'string' ? res.stdout : stdoutBuffer.toString('utf8');
@@ -527,6 +535,26 @@ export async function probeRemoteHost(
     ...(hasDefaultCwd ? { defaultCwdExists: fields.CWD_EXISTS === '1' } : {}),
     checkedAt,
   };
+}
+
+/**
+ * Asks the shared connection for a port on the executor that leads back to
+ * 127.0.0.1:<localPort>. The executor picks a free one: a fixed port can stay
+ * taken for a long time by a connection that dropped.
+ */
+export async function openReversePort(host: RemoteHost, localPort: number, opts: ExecRemoteCommandOptions = {}): Promise<number | null> {
+  const controlPath = opts.controlPath ?? resolveControlPath(host, opts.controlDir);
+  const args = ['-o', `ControlPath=${controlPath}`, '-o', 'BatchMode=yes', '-O', 'forward',
+    '-R', `0:127.0.0.1:${Math.floor(localPort)}`, formatSshDestination(host)];
+  try {
+    const res = await (opts.execFileFn ?? defaultExecFileFn)(opts.sshBinary ?? 'ssh', args, {
+      timeout: opts.timeoutMs ?? 8000, maxBuffer: 1024 * 1024, encoding: 'buffer', env: opts.env,
+    });
+    const port = Number(/^\s*(\d+)\s*$/m.exec(toUtf8String(res.stdout))?.[1]);
+    return port > 0 && port < 65536 ? port : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

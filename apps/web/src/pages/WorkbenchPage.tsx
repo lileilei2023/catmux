@@ -1,9 +1,11 @@
 import { useAttachments } from '../components/Attachments';
-import { createTask, startTask, listTasks } from '../api/wave23Api';
+import { createItem, listPipelines, listTasks } from '../api/flowApi';
 import type { FlowMode, Task } from '@relay/shared';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   normalizePermissionModeForAgent,
+  BUILTIN_PIPELINES,
+  pipelineIdForTemplate,
   type AgentCli,
   type PermissionMode,
 } from '@relay/shared';
@@ -12,7 +14,7 @@ import { ChatFeed } from '../components/ChatFeed';
 import { TerminalDrawer } from '../components/TerminalDrawer';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
-import { FlowPanel } from '../components/FlowPanel';
+import { ChatProgress } from '../components/ProgressPanel';
 import {
   AGENT_META,
   AgentBadge,
@@ -33,9 +35,12 @@ function isSameModelConfig(a: ModelEffortValue, b: ModelEffortValue): boolean {
   );
 }
 
+/** Kept over a visit to another page. */
+let keptDrafts: Record<string, string> = {};
+
 export function WorkbenchPage() {
   const {
-    activeProject, projects, selectProject, selectSession, setActivePage, lastTaskSse,
+    activeProject, projects, flowVersion, pipelinesVersion, reloadHome,
     activeSession,
     remoteHosts,
     eventsBySession,
@@ -53,12 +58,11 @@ export function WorkbenchPage() {
     loading,
     loadError,
     refreshAll,
-    toggleMockMode,
-    useMock,
     showToast,
   } = useRelay();
 
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState(keptDrafts);
+  keptDrafts = drafts;
   const draftKey = activeSession?.id ?? 'project:' + activeProject?.id;
   const draft = drafts[draftKey] ?? '';
   function setDraft(value: string | ((prev: string) => string)) {
@@ -68,19 +72,20 @@ export function WorkbenchPage() {
   const [switchingSession, setSwitchingSession] = useState(false);
   const busy = sending || switchingSession;
   const attachments = useAttachments(draftKey, busy, setDraft);
-  const [template, setTemplate] = useState<'' | 'train' | 'direct_pr' | 'plain'>('');
+  /** For this message only: as the project does it, surely as requirements, or just talk. */
+  const [template, setTemplate] = useState<'' | 'train' | 'plain'>('');
   const [linked, setLinked] = useState<Task>();
   useEffect(() => { setTemplate(''); }, [draftKey]);
   useEffect(() => {
     let stale = false;
     setLinked(prev => prev?.id === activeSession?.task_id ? prev : undefined);
     if (activeSession?.task_id) {
-      listTasks(activeSession.project_id, useMock).then(items => {
+      listTasks(activeSession.project_id).then(items => {
         if (!stale) setLinked(items.find(t => t.id === activeSession.task_id));
-      }).catch(() => { if (!stale) showToast('无法读取关联需求'); });
+      }).catch(() => {});
     }
     return () => { stale = true; };
-  }, [activeSession?.task_id, lastTaskSse, useMock]);
+  }, [activeSession?.task_id, flowVersion]);
 
   const hostId = activeSession ? activeSession.remote_host_id : activeProject?.remote_host_id;
   const target = activeSession && activeProject?.remote_host_id !== hostId
@@ -91,43 +96,17 @@ export function WorkbenchPage() {
     setDraft(current => current === draft ? '' : current);
     setTemplate('');
   }
-  async function submitTask(saveOnly: boolean) {
-    if (busy || (!draft.trim() && !attachments.hasFiles)) return;
-    if (!target) return showToast('请先把当前执行器和仓库路径绑定为项目，再创建需求');
-    const config = pendingSwitch ?? sessionConfig ?? quickPicker;
+  /** The first line is the title, the others say when it is done. */
+  async function saveAsItem() {
+    if (busy || !target || (!draft.trim() && !attachments.hasFiles)) return;
     setSending(true);
-    let saved = false;
     try {
-      const description = await attachments.prepare(draft.trim(), hostId);
-      const task = await createTask({
-        project_id: target.id, title: description.split('\n')[0].slice(0, 72),
-        description, status: 'backlog', runner_mode: 'native',
-        context: {
-          template: template === 'train' || template === 'direct_pr' ? template : undefined, agent: config.agentCli,
-          sourceSessionId: target.id === activeSession?.project_id ? activeSession.id : undefined,
-          cwd: target.id === activeSession?.project_id ? activeSession.cwd : target.cwd,
-          remoteHostId: hostId ?? null, model: config.model, effort: config.effort,
-          permission: normalizePermissionModeForAgent(config.agentCli,
-            activeSession ? pendingPermission ?? activeSession.permission_mode ?? 'ask' : quickPerm),
-          fast: config.fastMode,
-        },
-      }, useMock);
-      saved = true;
+      const [title, ...rest] = (await attachments.prepare(draft.trim(), hostId)).split('\n').map(line => line.trim()).filter(Boolean);
+      const item = await createItem(target.id, title.slice(0, 200), rest);
       clearSent();
-      if (target.id !== activeProject?.id) selectProject(target.id);
-      if (saveOnly) {
-        setActivePage('pool');
-        showToast('已存入需求池，尚未启动');
-        return;
-      }
-      const result = await startTask(task.id, {}, useMock);
-      await refreshAll();
-      if (result.sessionId) selectSession(result.sessionId);
-      else setActivePage('pool');
-    } catch (err) {
-      if (saved) setActivePage('pool');
-      showToast((saved ? '需求已保存，请从需求池继续。' : '') + String(err));
-    } finally { setSending(false); }
+      showToast(`已登记为 #${item.number}，在主页可以开始`);
+      void reloadHome();
+    } catch (err) { showToast(`没有登记上：${String(err)}`); } finally { setSending(false); }
   }
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSeedNonceRef = useRef<number | null>(null);
@@ -207,28 +186,31 @@ export function WorkbenchPage() {
   const atProjectRoot = !!target && (!activeSession || (activeSession.project_id === target.id && activeSession.cwd === target.cwd));
   /** The chat itself can split requirements and board them, no extra session. */
   const inChat = agentNow === 'claude' && atProjectRoot;
-  const autoFlow = inChat && target?.workflow_template === 'train';
+  const [pipelines, setPipelines] = useState(BUILTIN_PIPELINES);
+  const pipelineId = target ? target.pipeline_id ?? pipelineIdForTemplate(target.workflow_template) : null;
+  useEffect(() => {
+    if (target && pipelineId && !pipelineId.startsWith('builtin:')) listPipelines(target.id).then(setPipelines, () => {});
+  }, [target?.id, pipelineId, pipelinesVersion]);
+  /** Only work that ends in a pull request is split by itself. */
+  const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge')));
+  const autoFlow = inChat && ships;
   const flow: FlowMode | undefined = !inChat ? undefined
     : template === 'train' ? 'train' : template === '' && autoFlow ? 'auto' : undefined;
-  /** These choices still need their own worktree session. */
-  const separateTask = template === 'direct_pr' || (template === 'train' && !inChat);
   const actions = <>
     {attachments.picker}
-    <select className="template-select" aria-label="本次任务模板" disabled={busy} value={template}
+    {inChat && <select className="template-select" aria-label="这条消息怎么处理" disabled={busy} value={template}
       onChange={e => setTemplate(e.target.value as typeof template)}>
-      <option value="">{autoFlow ? '自动' : '普通对话'}</option>
-      <option value="train">发布班车</option>
-      <option value="direct_pr">独立 PR</option>
-      {autoFlow && <option value="plain">只对话</option>}
-    </select>
-    <button className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
-      title="只保存当前输入，稍后从需求池启动" onClick={() => void submitTask(true)}>存为需求</button>
+      <option value="">{autoFlow ? '自动拆需求' : '普通对话'}</option>
+      <option value="train">按需求做完并发布</option>
+      {autoFlow && <option value="plain">只聊天</option>}
+    </select>}
+    {target && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
+      title="先记下来，不开始做；之后在主页勾选开始" onClick={() => void saveAsItem()}>存为需求</button>}
     <span className="push" />
   </>;
   const preview = <>
     {attachments.preview}
-    {separateTask && <div className="small flow-hint">将用本次输入在「{target?.name ?? '未绑定项目'}」新建需求和独立开发对话，完成后回需求池验收。</div>}
-    {flow === 'train' && <div className="small flow-hint">Claude 会在当前对话里拆出每项需求、分 lane 实现并验证，全部通过后自动上车。</div>}
+    {flow === 'train' && <div className="small flow-hint">Claude 会把这条消息拆成需求，逐项做完、检查，再按流水线合并和发布。</div>}
   </>;
 
   if (loading && !activeSession) {
@@ -237,8 +219,7 @@ export function WorkbenchPage() {
         <div className="pageinner">
           <div className="box empty-state">
             <Icon name="LoaderCircle" size={24} className="blue spin" />
-            <h3 style={{ marginTop: 12 }}>正在连接 Relay 本地工作台…</h3>
-            <p className="small">读取项目、历史对话与 SSE 实时通道</p>
+            <h3 style={{ marginTop: 12 }}>正在连接…</h3>
           </div>
         </div>
       </section>
@@ -250,7 +231,7 @@ export function WorkbenchPage() {
       <section className="page">
         <div className="pageinner">
           <div className="box empty-state">
-            <h3>无法连接本地守护进程 (/api)</h3>
+            <h3>连不上 Relay</h3>
             <p className="small" style={{ marginBottom: 16 }}>
               {loadError}
             </p>
@@ -259,12 +240,6 @@ export function WorkbenchPage() {
                 <Icon name="RotateCcw" size={14} />
                 重新连接
               </button>
-              {!useMock && (
-                <button type="button" className="btn tint" onClick={() => toggleMockMode(true)}>
-                  <Icon name="WandSparkles" size={14} />
-                  切换本地 Mock 演示
-                </button>
-              )}
             </div>
           </div>
         </div>
@@ -275,7 +250,6 @@ export function WorkbenchPage() {
   if (!activeSession) {
     const handleQuickStart = async () => {
       if (!activeProject || sending) return;
-      if (separateTask) return submitTask(false);
       if (!draft.trim() && !attachments.hasFiles) return;
       setSending(true);
       try {
@@ -312,9 +286,9 @@ export function WorkbenchPage() {
         <section className="page">
           <div className="pageinner">
             <div className="box empty-state">
-              <h3>欢迎使用 Relay 自主研发工作台</h3>
+              <h3>先添加一个项目</h3>
               <p className="small" style={{ marginBottom: 18 }}>
-                请先绑定一个本地或远端 SSH Git 仓库目录，或切换本地 Mock 演示模式体验完整工作台。
+                选一个本机或远程机器上的代码仓库，就可以开始对话。
               </p>
               <div className="row" style={{ justifyContent: 'center' }}>
                 <button
@@ -323,13 +297,8 @@ export function WorkbenchPage() {
                   onClick={() => setProjectModalOpen(true)}
                 >
                   <Icon name="Box" size={15} />
-                  添加项目仓库
+                  添加项目
                 </button>
-                {!useMock && (
-                  <button type="button" className="btn" onClick={() => toggleMockMode(true)}>
-                    体验 Mock 模式
-                  </button>
-                )}
               </div>
             </div>
           </div>
@@ -342,9 +311,9 @@ export function WorkbenchPage() {
       <section className="page empty-workbench-page">
         <div className="empty-workbench">
           <div className="empty-workbench-head">
-            <h3>「{activeProject.name}」准备就绪</h3>
+            <h3>{activeProject.name}</h3>
             <p className="small">
-              在下方选好智能体、模型、推理力度与权限等级，直接发消息即可一键创建新对话。
+              说说要改什么，发出去就开始。一次说好几条需求也可以。
             </p>
           </div>
 
@@ -355,7 +324,7 @@ export function WorkbenchPage() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleQuickKeyDown}
-              placeholder={`给 ${AGENT_META[quickPicker.agentCli].label} 下达首条开发指令…（Enter 一键新建并发送，Shift+Enter 换行）`}
+              placeholder={`给 ${AGENT_META[quickPicker.agentCli].label} 发消息…（回车发送，Shift+回车换行）`}
               aria-label="输入首条指令创建新对话"
               autoFocus
             />
@@ -396,14 +365,6 @@ export function WorkbenchPage() {
             </div>
           </div>
 
-          {!useMock && (
-            <div className="row" style={{ justifyContent: 'center', marginTop: 14 }}>
-              <button type="button" className="btn tiny" onClick={() => toggleMockMode(true)}>
-                <Icon name="WandSparkles" size={13} />
-                体验 Mock 演示模式
-              </button>
-            </div>
-          )}
         </div>
       </section>
       <ProjectInspector />
@@ -419,11 +380,10 @@ export function WorkbenchPage() {
   );
   const isRunning = activeSession.status === 'running';
   // A chat started inside the task's worktree has nowhere to run once it is boarded.
-  const worktreeGone = linked?.status === 'boarded' && activeSession.cwd.includes('/.relay/worktrees/');
+  const worktreeGone = (linked?.status === 'boarded' || linked?.status === 'done') && activeSession.cwd.includes('/.relay/worktrees/');
 
   const handleSend = async () => {
     if (busy) return;
-    if (separateTask) return submitTask(false);
     if (pendingSwitch) return handleStartWithNewModel();
     if (!draft.trim() && !attachments.hasFiles) return;
     setSending(true);
@@ -518,14 +478,7 @@ export function WorkbenchPage() {
   return (
     <div className={`work ${inspectorHidden ? 'noright' : ''}`}>
       <section className="chat">
-        {linked?.context?.items ? <div className="flow-dock"><FlowPanel task={linked} session={activeSession} /></div>
-          : linked && <div className="task-link row">
-          <button className="btn tiny" onClick={() => setActivePage('pool')}>需求池</button>
-          <strong className="cut">{linked.title}</strong>
-          <button className="btn tiny push" onClick={() => setActivePage('pool')}>
-            {linked.status === 'boarded' ? '已上车 · 查看班车' : linked.train_id ? '验收与上车 →' : '查看任务 →'}
-          </button>
-        </div>}
+        <div className="flow-dock"><ChatProgress session={activeSession} /></div>
         <ChatFeed
           session={activeSession}
           events={events}
@@ -600,8 +553,8 @@ export function WorkbenchPage() {
                 pendingSwitch
                   ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${pendingSwitch.model}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`
                   : isRunning
-                    ? '补充要求，或按右侧中断按钮停止当前回合…（Enter 发送，Shift+Enter 换行）'
-                    : `给 ${AGENT_META[sessionConfig!.agentCli].label} 发消息继续开发…（Enter 发送，Shift+Enter 换行）`
+                    ? '补充要求…（回车发送，Shift+回车换行）'
+                    : `给 ${AGENT_META[sessionConfig!.agentCli].label} 发消息…（回车发送，Shift+回车换行）`
               }
               aria-label={pendingSwitch ? '以新模型新建对话并发送' : '发送消息'}
             />
@@ -626,7 +579,7 @@ export function WorkbenchPage() {
                   type="button"
                   className="btn tiny stop"
                   style={{ color: 'white', padding: '5px 10px' }}
-                  title="中断当前回合 (POST /api/sessions/:id/abort)"
+                  title="中断当前回合"
                   onClick={() => void abortSession(activeSession.id)}
                 >
                   <Icon name="Square" size={12} fill="currentColor" />
@@ -650,7 +603,7 @@ export function WorkbenchPage() {
                     className="icon send"
                     aria-label={pendingSwitch ? '以新模型新建并发送' : '发送消息'}
                     title={pendingSwitch ? '以新模型新建对话并发送 (Enter)' : '发送消息 (Enter)'}
-                    disabled={pendingSwitch && !separateTask ? busy : (!draft.trim() && !attachments.hasFiles) || busy}
+                    disabled={pendingSwitch ? busy : (!draft.trim() && !attachments.hasFiles) || busy}
                     onClick={() => void (handleSend())}
                   >
                     <Icon name="ArrowUp" size={17} />

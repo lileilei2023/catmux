@@ -1,19 +1,19 @@
 import type { SessionStatus } from '@relay/shared';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
-import { AGENT_META, AgentBadge } from './ModelEffortPicker';
+import { AgentBadge } from './ModelEffortPicker';
+import { useFork, useRollback } from './useChatActions';
 import { PermissionBadge } from './PermissionPicker';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { useRelay, type PageKey } from '../store/RelayContext';
-import { formatShortId } from '../utils/format';
+import { copyToClipboard, formatShortId } from '../utils/format';
+import { resumeCommand } from '../utils/resume';
 
 const PAGE_TITLES: Record<PageKey, string> = {
   work: '工作台',
-  inbox: '待我处理',
-  pool: '需求池',
+  home: '主页',
   schedule: '自动化',
-  insight: '用量统计',
-  runners: '执行器',
+  settings: '设置',
 };
 
 const SESSION_BADGE: Record<SessionStatus, { label: string; cls: string; icon: IconName }> = {
@@ -37,24 +37,27 @@ export function Topbar() {
     setTerminalOpen,
     terminalOpen,
     updateSession,
-    forkSession,
-    rollbackSession,
     deleteSession,
     openPromptDialog,
-    insertIntoComposer,
+    remoteHosts,
+    showToast,
     sseStatus,
-    useMock,
-    toggleMockMode,
+    openItemId,
+    openRunId,
   } = useRelay();
 
   const { menu, openMenu, openMenuAt, closeMenu } = useContextMenu();
 
-  const isWork = activePage === 'work';
+  const askRollback = useRollback();
+  const fork = useFork();
+  const inDetail = Boolean(openItemId || openRunId);
+  const isWork = activePage === 'work' && !inDetail;
   const badge = activeSession ? SESSION_BADGE[activeSession.status] ?? SESSION_BADGE.idle : null;
 
   const buildSessionQuickMenu = (): ContextMenuEntry[] => {
     if (!activeSession) return [];
     const s = activeSession;
+    const resume = resumeCommand(s, remoteHosts);
     return [
       {
         id: 'rename',
@@ -76,46 +79,22 @@ export function Topbar() {
       },
       {
         id: 'fork',
-        label: 'Fork 分叉新对话',
+        label: '分叉出新对话',
         icon: 'CopyPlus',
-        onSelect: async () => {
-          const res = await forkSession(s.id);
-          if (res?.cacheExpiredWarning) {
-            openPromptDialog({
-              mode: 'confirm',
-              title: '父会话缓存已冷却',
-              description:
-                res.message ||
-                '父会话缓存已过期，继续 Fork 将重新计费缓存创建。是否仍要分叉？',
-              confirmLabel: '仍要 Fork',
-              onConfirm: async () => {
-                await forkSession(s.id, { confirmColdFork: true });
-              },
-            });
-          }
-        },
+        onSelect: () => fork(s.id),
       },
       {
         id: 'rollback',
-        label: '回滚上一轮',
+        label: '撤回上一轮',
         icon: 'Undo2',
-        onSelect: () => {
-          openPromptDialog({
-            mode: 'confirm',
-            title: '回滚会话上一轮',
-            description: '将撤回最后一条用户消息及其后续回复，并把原指令填回输入框。',
-            checkboxLabel: '同时还原工作区未提交的 Git 修改（git checkout -- .）',
-            checkboxDefault: false,
-            confirmLabel: '确认回滚',
-            danger: true,
-            onConfirm: async (_v, revertGit) => {
-              const res = await rollbackSession(s.id, { steps: 1, revert_git: revertGit });
-              if (res?.restoredPrompt) {
-                insertIntoComposer(res.restoredPrompt, 'replace');
-              }
-            },
-          });
-        },
+        onSelect: () => askRollback(s, { steps: 1 }, '撤回上一轮？', '撤回最后一条消息和它后面的回复，原文放回输入框。'),
+      },
+      {
+        id: 'copy-resume',
+        label: '复制接管命令',
+        icon: 'Terminal',
+        disabled: !resume,
+        onSelect: async () => { if (resume) showToast(await copyToClipboard(resume) ? `已复制：${resume}` : '复制失败'); },
       },
       {
         id: 'archive',
@@ -176,7 +155,7 @@ export function Topbar() {
           }
         }}
       >
-        {isWork ? (activeSession ? activeSession.title : '工作台') : PAGE_TITLES[activePage]}
+        {isWork ? (activeSession ? activeSession.title : '工作台') : openRunId ? '执行过程' : openItemId ? '事项' : PAGE_TITLES[activePage]}
       </h1>
 
       {isWork && activeSession && (
@@ -209,54 +188,24 @@ export function Topbar() {
       )}
 
       <div className="push row rightactions">
-        {isWork && activeSession && (
-          <span
-            className={`compliance-badge ${activeSession.runner_mode} nomobile`}
-            title={
-              activeSession.runner_mode === 'native'
-                ? `使用本机 ${AGENT_META[activeSession.agent_cli ?? 'claude'].label} 原生 CLI（订阅安全伴侣模式，零套壳）`
-                : '使用 Claude Agent SDK（仅官方 API Key / 云凭据可用）'
-            }
-          >
-            <Icon name="ShieldCheck" size={14} />
-            {activeSession.runner_mode === 'native' ? '订阅安全 · 引擎 A' : 'API Key · 引擎 B'}
-          </span>
+        {isWork && activeSession?.runner_mode === 'api_sdk' && (
+          <span className="tag nomobile" title="这个对话用 API Key 运行，按量计费">API Key</span>
         )}
 
-        {useMock ? (
-          <button
-            type="button"
-            className="btn scene tiny"
-            title="当前使用本地 Mock 数据，点击切换为实时本地守护进程"
-            onClick={() => toggleMockMode(false)}
-          >
-            <Icon name="WandSparkles" size={13} />
-            <span>Mock 演示</span>
-          </button>
-        ) : (
-          <span
-            className={`tag nomobile ${
-              sseStatus === 'connected' ? 'green' : sseStatus === 'connecting' ? 'orange' : 'red'
-            }`}
-            title="SSE /api/stream 实时连接状态"
-          >
-            <span className={`dot ${sseStatus === 'connected' ? 'live' : ''}`} />
-            {sseStatus === 'connected'
-              ? '已连接'
-              : sseStatus === 'connecting'
-                ? '重连中'
-                : '已断开'}
+        {sseStatus !== 'connected' && (
+          <span className={`tag ${sseStatus === 'connecting' ? 'orange' : 'red'}`} role="status">
+            <span className="dot" />
+            {sseStatus === 'connecting' ? '连接中' : '已断开，重连中'}
           </span>
         )}
 
         {isWork && activeSession && (
           <>
-            <span className="sep nomobile" />
             <button
               type="button"
               className="icon"
               aria-label="会话快捷操作"
-              title="重命名 / Fork / 回滚 / 归档 / 删除"
+              title="重命名、分叉、撤回、归档、删除"
               onClick={(e) => {
                 const rect = e.currentTarget.getBoundingClientRect();
                 openMenuAt(rect.right - 4, rect.bottom + 4, buildSessionQuickMenu());

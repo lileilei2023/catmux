@@ -1,4 +1,4 @@
-import { projectRunner, baseFor } from '../git/remote.js';
+import { projectRunner } from '../git/remote.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type {
@@ -15,7 +15,6 @@ import type {
 } from '@relay/shared';
 import {
   importGitHubIssues,
-  publishTaskDraftPr,
   safeCleanWorktree,
 } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
@@ -23,6 +22,7 @@ import {
   TaskAdmissionError,
   decomposeTasksWithClarifications,
 } from '../scheduler/index.js';
+import { recordLanePullRequest, syncPullRequest } from '../scheduler/blocks/publish.js';
 import type { RouteContext } from './context.js';
 
 export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -70,6 +70,7 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
       status: body.status ?? 'ready',
     });
     ctx.sse.broadcast({ type: 'task', data: task });
+    ctx.engine.ensureItems(task);
     return reply.code(201).send(task);
   });
 
@@ -119,6 +120,7 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
         status: itemStatus ?? 'ready',
       });
       ctx.sse.broadcast({ type: 'task', data: task });
+      ctx.engine.ensureItems(task);
       created.push(task);
     }
 
@@ -147,7 +149,8 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
       const existingIssueNums = new Set(
         ctx.db
           .listTasks({ projectId: project.id })
-          .map((t) => t.github_issue_num)
+          // Issues started from the home page live on in the lane that closes them.
+          .flatMap((t) => [t.github_issue_num, ...t.context?.issueNumbers ?? []])
           .filter((n): n is number => typeof n === 'number'),
       );
 
@@ -170,6 +173,7 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
         });
         existingIssueNums.add(draft.github_issue_num);
         ctx.sse.broadcast({ type: 'task', data: task });
+        ctx.engine.ensureItems(task);
         items.push(task);
       }
 
@@ -201,6 +205,8 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
       issues.push(task);
     }
     const numbers = issues.map(t => t.github_issue_num!);
+    for (const t of issues) ctx.engine.ensureItems(t);
+    const moved = issues.flatMap(t => ctx.engine.laneItems(t));
     const host = project.remote_host_id ? ctx.db.getRemoteHost(project.remote_host_id) : null;
     const changed: Task[] = [];
     let group: Task;
@@ -223,6 +229,9 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
       throw err;
     }
     for (const data of [...changed, group]) ctx.sse.broadcast({ type: 'task', data });
+    // One requirement per issue, now built in the group's lane.
+    for (const x of moved) ctx.engine.setItem(x.id, { task_id: group.id });
+    ctx.engine.ensureItems(group);
     return reply.code(201).send(group);
   });
 
@@ -296,8 +305,11 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
         if (child.parent_task_id !== existing.id) continue;
         const data = ctx.db.updateTask(child.id, {parent_task_id: null, status: existing.status === 'boarded' ? 'done' : 'backlog'});
         if (data) ctx.sse.broadcast({type:'task', data});
+        const own = ctx.engine.laneItems(existing).find(x => x.title === child.title && x.status !== 'done' && x.status !== 'ready');
+        if (own) ctx.engine.setItem(own.id, {task_id: child.id, train_id: null, status: 'todo', note: null});
       }
     }
+    for (const x of ctx.engine.laneItems(existing)) if (x.status !== 'done') ctx.engine.setItem(x.id, { status: 'cancelled' });
     const deleted = ctx.db.deleteTask(existing.id);
     if (!deleted) {
       return reply.code(404).send({ error: 'Task not found' });
@@ -359,16 +371,12 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
     Body?: {
       autoDraftPr?: boolean;
       allowRepair?: boolean;
-      forceStrikeRepair?: boolean;
-      timeoutMs?: number;
     };
   }>('/api/tasks/:id/verify', async (req, reply) => {
     try {
       const result = await ctx.orchestrator.verifyAndAdvanceTask(req.params.id, {
         autoDraftPr: req.body?.autoDraftPr,
         allowRepair: req.body?.allowRepair,
-        forceStrikeRepair: req.body?.forceStrikeRepair,
-        timeoutMs: req.body?.timeoutMs,
       });
       return reply.code(200).send(result);
     } catch (err) {
@@ -386,67 +394,27 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
     }
   });
 
-  app.post<{ Params: { id: string }; Body?: { targetBranch?: string; skipPush?: boolean } }>(
-    '/api/tasks/:id/pr',
-    async (req, reply) => {
-      const task = ctx.db.getTask(req.params.id);
-      if (!task) {
-        return reply.code(404).send({ error: 'Task not found' });
-      }
-      const project = ctx.db.getProject(task.project_id);
-      if (!project) {
-        return reply.code(404).send({ error: 'Project not found' });
-      }
-      if (!task.branch_name) {
-        return reply.code(400).send({ error: `Task "${task.id}" has no branch_name assigned` });
-      }
-
-      const targetBranch =
-        req.body?.targetBranch?.trim() ||
-        project.pr_target_branch ||
-        project.default_base_branch ||
-        'main';
-
-      try {
-        const result = await publishTaskDraftPr({
-          projectCwd: project.cwd,
-          task,
-          targetBranch: req.body?.targetBranch ? targetBranch : await baseFor(project.cwd, targetBranch, projectRunner(project, ctx)),
-          ghExec: ctx.ghExec,
-          runner: projectRunner(project, ctx),
-          skipPush: req.body?.skipPush,
-        });
-
-        const updated =
-          ctx.db.updateTask(task.id, {
-            pr_url: result.prUrl,
-            status: task.status === 'done' ? 'done' : 'pr_ready',
-          }) ?? task;
-        ctx.sse.broadcast({ type: 'task', data: updated });
-
-        const artifact = ctx.db.createArtifact({
-          session_id: task.session_id ?? `task:${task.id}`,
-          task_id: task.id,
-          kind: 'pr',
-          path_or_ref: result.prUrl,
-          summary: `Draft PR: ${task.title}`,
-          meta: {
-            alreadyExisted: result.alreadyExisted,
-            branchName: result.branchName,
-            targetBranch: result.targetBranch,
-            closedIssues: result.closedIssues,
-          },
-        });
-        ctx.sse.broadcast({ type: 'artifact', data: artifact });
-
-        return reply.code(200).send({ ...result, task: updated });
-      } catch (err) {
-        return reply.code(400).send({
-          error: err instanceof Error ? err.message : 'Failed to publish task Draft PR',
-        });
-      }
-    },
-  );
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/pr', async (req, reply) => {
+    const task = ctx.db.getTask(req.params.id);
+    if (!task) return reply.code(404).send({ error: 'Task not found' });
+    if (!task.branch_name || !task.worktree_path) {
+      return reply.code(400).send({ error: `Task "${task.id}" has no branch_name assigned` });
+    }
+    try {
+      const project = ctx.engine.project(task.project_id);
+      const known = ctx.engine.lanePullRequest(task)?.remote_number;
+      const pr = await recordLanePullRequest(ctx.engine, project, task);
+      const remote = await syncPullRequest(ctx.engine, project, pr, { draft: true });
+      const now = ctx.db.flow.getPullRequest(pr.id)!;
+      if (!remote) return reply.code(400).send({ error: now.sync_error ?? '这个仓库没有 GitHub，PR 已记在本地', pull_request: now });
+      return reply.code(200).send({
+        prUrl: remote.url, alreadyExisted: Boolean(known), branchName: pr.head_branch, targetBranch: pr.base_branch, body: pr.body,
+        pull_request: now, task: ctx.db.getTask(task.id),
+      });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Failed to publish task Draft PR' });
+    }
+  });
 
   app.post<{
     Params: { id: string };
@@ -494,6 +462,7 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
           status: nextStatus,
         }) ?? task;
       ctx.sse.broadcast({ type: 'task', data: updated });
+      if (nextStatus === 'done') for (const x of ctx.engine.laneItems(updated)) if (x.status !== 'blocked') ctx.engine.setItem(x.id, { status: 'done' });
 
       return reply.code(200).send({ ...result, task: updated });
     } catch (err) {

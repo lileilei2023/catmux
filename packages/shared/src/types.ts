@@ -255,6 +255,13 @@ export interface RemoteHost {
 }
 
 export interface ProjectConfig {
+  /** Runs in every new worktree, for example `npm ci`. */
+  setupCmd?: string;
+  /** Publishes the merged code. A pipeline block's own command wins. */
+  releaseCmd?: string;
+  /** Set once the user has looked at the suggested commands. */
+  commandsReviewed?: boolean;
+  maxLanes?: number;
   lintCmd?: string;
   typecheckCmd?: string;
   testCmd?: string;
@@ -266,6 +273,8 @@ export interface ProjectConfig {
 }
 
 export interface Project {
+  /** Chosen pipeline; null follows workflow_template. */
+  pipeline_id?: string | null;
   id: string;
   name: string;
   cwd: string;
@@ -278,6 +287,9 @@ export interface Project {
 }
 
 export interface Train {
+  block_index?: number | null;
+  merged_sha?: string | null;
+  released_at?: number | null;
   id: string;
   project_id: string;
   name: string;
@@ -311,7 +323,12 @@ export interface Session {
   cwd: string;
   status: SessionStatus;
   active_subagents: number;
+  /** 0..100. Means nothing while context_window is null, except for runners that report it themselves. */
   context_pct: number;
+  /** Size of the model's context window in tokens; null while it is not known. */
+  context_window?: number | null;
+  /** Prompt size of the main chat's latest request; missing until one is seen. */
+  context_tokens?: number;
   cache_ttl_sec: number;
   last_active_at: number | null;
   last_cache_hit_rate: number;
@@ -393,6 +410,8 @@ export interface TaskContext {
   /** Requirements taken from a conversation; Relay boards once all are verified. */
   items?: FlowItem[];
   issueNumbers?: number[];
+  /** Files the lane said it would change. */
+  files?: string[];
   template?: WorkflowTemplate;
   sourceSessionId?: string;
   remoteHostId: string | null;
@@ -405,6 +424,11 @@ export interface TaskContext {
 }
 
 export interface Task {
+  /** Lanes planned together from one message. */
+  batch_id?: string | null;
+  lane_key?: string | null;
+  /** Next block of the lane list; null before the engine has taken it. */
+  block_index?: number | null;
   context?: TaskContext;
   id: string;
   project_id: string;
@@ -448,6 +472,51 @@ export interface Schedule {
   created_at: number;
 }
 
+// ---- Limits of a subscription, and the state of a checkout ----
+
+export interface LimitWindow {
+  /** 0..100. */
+  used_pct: number;
+  resets_at: number;
+  /** The window ended after the last report: used_pct is 0 until the next one. */
+  stale?: boolean;
+}
+
+/** What an executor's account has used up. A window is null when the account has none or nobody said. */
+export interface AgentLimits {
+  agent: AgentCli;
+  /** null for this machine. */
+  host_id: string | null;
+  plan: string | null;
+  five_hour: LimitWindow | null;
+  seven_day: LimitWindow | null;
+  updated_at: number;
+}
+
+export interface GitState {
+  /** null when HEAD is detached or the state could not be read. */
+  branch: string | null;
+  /** null before the first commit. */
+  sha: string | null;
+  detached: boolean;
+  upstream: string | null;
+  /** The upstream is configured, but no such branch is known here; ahead and behind say nothing. */
+  upstream_gone?: boolean;
+  /** Against the upstream as last fetched. */
+  ahead: number;
+  behind: number;
+  /** Tracked files with changes, conflicted ones not included. */
+  changed: number;
+  untracked: number;
+  conflicted: number;
+  /** The chat works in a lane's worktree, not in the project's own checkout. */
+  lane_worktree: boolean;
+  path: string;
+  checked_at: number;
+  /** Why there is nothing to show; all other fields are empty then. */
+  error: string | null;
+}
+
 // ---- Usage, Cache & Insights ----
 
 export interface UsageDelta {
@@ -457,9 +526,16 @@ export interface UsageDelta {
   outputTokens: number;
   ephemeral5mTokens?: number;
   ephemeral1hTokens?: number;
-  costUsd?: number;
+  /** null when the model has no known price. */
+  costUsd?: number | null;
   contextPct?: number;
+  /** Prompt size of the request this belongs to, not a delta. */
+  contextTokens?: number;
   model?: string;
+  /** Claude's message id; one request is written over several transcript lines. */
+  messageId?: string;
+  /** When the request was made, by the transcript's clock. */
+  at?: number;
   isSubagent?: boolean;
   isRepair?: boolean;
 }

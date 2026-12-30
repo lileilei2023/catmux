@@ -1,3 +1,6 @@
+export { FlowEngine, type FlowEngineOptions } from './engine.js';
+export type { CodexRunner } from './blocks/types.js';
+
 export {
   ACTIVE_WRITER_STATUSES,
   SATISFIED_DEP_STATUSES,

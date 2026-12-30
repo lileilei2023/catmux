@@ -60,7 +60,7 @@ afterEach(async () => {
 });
 
 describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
-  it('initializes all 8 tables in WAL mode and supports full CRUD', () => {
+  it('initializes all tables in WAL mode and supports full CRUD', () => {
     const tmpDir = makeTempDir();
     const dbPath = path.join(tmpDir, 'nested', 'relay.sqlite');
     const db = new RelayDatabase(dbPath);
@@ -76,11 +76,17 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         .map((r) => r.name)
         .sort();
       expect(tables).toEqual([
+        'agent_limits',
         'artifacts',
         'events',
+        'items',
         'needs_you',
+        'outbox',
+        'pipelines',
         'projects',
+        'pull_requests',
         'remote_hosts',
+        'runs',
         'schedules',
         'sessions',
         'tasks',

@@ -62,9 +62,27 @@ export interface NewArtifactNotice {
   meta?: Record<string, unknown>;
 }
 
+/** Messages not yet handed to the CLI. Stored, so they outlive a dropped connection or a restart. */
+export interface MessageOutbox {
+  list(): Array<{ id: string; text: string }>;
+  add(text: string): string;
+  remove(id: string): void;
+  clear(): void;
+}
+
+export interface TaskNotice {
+  /** The agent id when the task is a subagent. */
+  taskId: string | null;
+  toolUseId: string | null;
+  status: 'completed' | 'failed' | 'stopped';
+  result: string | null;
+  at: number;
+}
+
 export interface RunnerCallbacks {
+  outbox?: MessageOutbox;
   /** Resume reading at the last complete transcript line, scoped to this CLI session. */
-  transcriptCursor?: { offset: number; through: number };
+  transcriptCursor?: { offset: number; through: number; lastUsage?: UsageDelta };
   onTranscriptOffset?: (offset: number) => void;
   onEvent: (event: NormalizedEvent) => void;
   onUsage: (usage: UsageDelta) => void;
@@ -77,6 +95,8 @@ export interface RunnerCallbacks {
   onArtifact?: (artifact: NewArtifactNotice) => void;
   /** Optional: active subagent count delta/update. */
   onSubagentCount?: (activeSubagents: number) => void;
+  /** Optional: Claude was told that a background task ended. */
+  onTaskNotice?: (notice: TaskNotice) => void;
 }
 
 export interface RunnerAdapter {
@@ -89,6 +109,18 @@ export interface RunnerAdapter {
   /** Engine A optional native terminal drawer input/resize hooks. */
   writeTerminal?(sessionId: string, data: string): Promise<void>;
   resizeTerminal?(sessionId: string, cols: number, rows: number): Promise<void>;
+  /** The CLI needs its own command on the executor (`claude`, `codex`, ...). */
+  readonly needsCli?: boolean;
+  /** CLIs go on without Relay; at startup, `reattach` finds them again. */
+  readonly persistent?: boolean;
+  /** Joins a CLI that still runs and never starts one. `waiting`: the executor cannot be reached yet, tries go on. */
+  reattach?(input: StartSessionInput, cb: RunnerCallbacks): Promise<'alive' | 'gone' | 'waiting'>;
+  /** Lets go of a CLI without ending it. */
+  detach?(sessionId: string): Promise<void>;
+  /** Ends a CLI that may still run although it is not attached. */
+  end?(sessionId: string, remoteHost: RemoteHost | null): Promise<void>;
+  /** Answers a permission menu; false when it is no longer showing. */
+  answerPermission?(sessionId: string, allow: boolean): Promise<boolean>;
   /** Engine A optional hook receiver bridge. */
   handleHookEvent?(sessionId: string, payload: ClaudeHookPayload): void;
 }
