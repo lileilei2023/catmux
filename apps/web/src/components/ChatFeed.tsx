@@ -22,6 +22,7 @@ import { useRelay } from '../store/RelayContext';
 import { MessageText } from './Attachments';
 import { flowNote } from '@relay/shared';
 import { basename, copyToClipboard, formatClockTime, highlightCodeLine } from '../utils/format';
+import { describeTool, groupSteps, summarizeSteps, type Results } from '../utils/steps';
 
 interface ChatFeedProps {
   session: Session;
@@ -67,18 +68,6 @@ function toolIconFor(name: string): IconName {
     default:
       return 'Wrench';
   }
-}
-
-function summarizeToolInput(name: string, input: Record<string, unknown>): string {
-  if (typeof input.file_path === 'string') return input.file_path;
-  if (typeof input.path === 'string') return input.path;
-  if (typeof input.pattern === 'string') return input.pattern;
-  if (typeof input.command === 'string') return input.command.slice(0, 72);
-  if (typeof input.description === 'string') return input.description.slice(0, 72);
-  if (typeof input.query === 'string') return input.query.slice(0, 72);
-  const firstVal = Object.values(input).find((v) => typeof v === 'string');
-  if (typeof firstVal === 'string') return firstVal.slice(0, 64);
-  return name;
 }
 
 function EditCodePreview({
@@ -243,7 +232,7 @@ function SubagentFold({
             return (
               <div key={ev.id} className="subagent-step">
                 <span className="mono blue">{tu.name || 'Tool'}</span>{' '}
-                <span className="small">{summarizeToolInput(tu.name || '', tu.input ?? {})}</span>
+                <span className="small">{describeTool(tu.name || '', tu.input ?? {})}</span>
               </div>
             );
           }
@@ -287,6 +276,25 @@ function SubagentFold({
         )}
       </div>
     </details>
+  );
+}
+
+/** Everything between two pieces of text on one line; open it for the single steps. */
+function StepGroup({ steps, results, live, children }: { steps: SessionEvent[]; results: Results; live: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const { text, failed, current } = summarizeSteps(steps, results);
+  const now = live && current ? (current.payload as Partial<ToolUseEventPayload>) : null;
+  return (
+    <div className="stepgroup">
+      <button type="button" className="stepgroup-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name={now ? 'LoaderCircle' : 'ListChecks'} size={15} className={now ? 'spin blue' : 'dim'} />
+        <span className="cut">{text}</span>
+        {now && <span className="dim cut">正在：{describeTool(now.name ?? '', now.input ?? {})}</span>}
+        {failed > 0 && <span className="stepgroup-failed">{failed} 次失败</span>}
+        <Icon name="ChevronRight" size={14} className="chev dim" />
+      </button>
+      {open && <div className="stepgroup-body">{children}</div>}
+    </div>
   );
 }
 
@@ -589,7 +597,360 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
   const lastMessage = [...topEvents].reverse().find(item => item.kind === 'user' || item.kind === 'assistant');
   const historical = new Set(connectionNotices.filter(ev => ev.id < (lastMessage?.id ?? 0)).map(ev => ev.id));
 
+  const blocks = groupSteps(topEvents.filter(ev => !historical.has(ev.id)), ev => {
+    const tu = ev.payload as Partial<ToolUseEventPayload>;
+    return tu.name === 'Agent' || tu.name === 'Task' || childrenByParentId.has(tu.toolUseId ?? '');
+  });
+
   let lastSpeaker: 'user' | 'assistant' | null = null;
+
+  /** The name above the first thing the agent does after somebody else spoke. */
+  const headerFor = (ev: SessionEvent) => {
+    const showHeader = lastSpeaker !== 'assistant' && ev.kind !== 'system';
+    if (ev.kind !== 'system') {
+      lastSpeaker = 'assistant';
+    }
+
+    return showHeader ? (
+      <div className="row by">
+        <AgentIcon agent={agentCli} size={18} />
+        <b>{agentLabel}</b>
+        <time>{formatClockTime(ev.created_at)}</time>
+        {session.active_subagents > 0 && ev.id === lastAssistantHeaderEventId && (
+          <span className="tag blue" style={{ fontSize: 11, padding: '1px 7px' }}>
+            <Icon name="Workflow" size={12} />
+            {session.active_subagents} 个子代理活跃
+          </span>
+        )}
+      </div>
+    ) : null;
+  };
+
+  const renderEvent = (ev: SessionEvent) => {
+    if (ev.kind === 'user') {
+      lastSpeaker = 'user';
+      const p = ev.payload as Partial<UserEventPayload>;
+      const text = p.text || '';
+      return (
+        <div
+          key={ev.id}
+          className={`user ${p.relay ? 'from-relay' : ''}`}
+          onContextMenu={(e) => {
+            const items: ContextMenuEntry[] = [
+              {
+                id: 'copy-user',
+                label: '复制消息',
+                icon: 'Copy',
+                onSelect: async () => {
+                  const ok = await copyToClipboard(text);
+                  showToast(ok ? '已复制消息' : '复制失败');
+                },
+              },
+              {
+                id: 'reedit-user',
+                label: '填入输入框重新编辑',
+                icon: 'Pencil',
+                onSelect: () => {
+                  insertIntoComposer(text, 'replace');
+                  showToast('已填入输入框');
+                },
+              },
+              { type: 'separator', id: 'sep-u' },
+              {
+                id: 'fork-user',
+                label: '从此处分叉新会话 (Fork)',
+                icon: 'CopyPlus',
+                onSelect: () => handleForkFromEvent(ev.id),
+              },
+              {
+                id: 'rollback-user',
+                label: '回滚到此轮之前（撤回本轮及后续）',
+                icon: 'Undo2',
+                danger: true,
+                onSelect: () =>
+                  handleRollbackToEvent(
+                    ev.id,
+                    '回滚到此轮之前',
+                    '将撤回本条用户消息及其后续全部回复，并将原指令填回输入框。',
+                  ),
+              },
+            ];
+            openMenu(e, items);
+          }}
+        >
+          {p.relay
+            ? <details><summary>Relay 自动发送：{text.split('\n')[0]}</summary>{text}</details>
+            : <MessageText text={text} />}
+          {p.flow && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
+        </div>
+      );
+    }
+
+    if (ev.kind === 'usage' || ev.kind === 'gate') {
+      return null;
+    }
+
+    const header = headerFor(ev);
+
+    if (ev.kind === 'thinking') {
+      const p = ev.payload as Partial<ThinkingEventPayload>;
+      return (
+        <div key={ev.id}>
+          {header}
+          <details className="thinking-block">
+            <summary>
+              <Icon name="Orbit" size={14} className="blue" />
+              <span className="cut">
+                思考过程{p.summary ? ` · ${p.summary}` : ''}
+              </span>
+              <Icon name="ChevronRight" size={13} className="chev dim push" />
+            </summary>
+            <div className="thinking-body">{p.thinking || p.summary || ''}</div>
+          </details>
+        </div>
+      );
+    }
+
+    if (ev.kind === 'assistant') {
+      const p = ev.payload as Partial<AssistantEventPayload>;
+      const mdText = p.text || '';
+      return (
+        <div key={ev.id}>
+          {header}
+          <div
+            className="answer"
+            onContextMenu={(e) => {
+              const items: ContextMenuEntry[] = [
+                {
+                  id: 'copy-assistant',
+                  label: '复制回复原文 (Markdown)',
+                  icon: 'Copy',
+                  onSelect: async () => {
+                    const ok = await copyToClipboard(mdText);
+                    showToast(ok ? '已复制 Markdown 原文' : '复制失败');
+                  },
+                },
+                { type: 'separator', id: 'sep-a' },
+                {
+                  id: 'fork-assistant',
+                  label: '从此处分叉新会话 (Fork)',
+                  icon: 'CopyPlus',
+                  onSelect: () => handleForkFromEvent(ev.id),
+                },
+                {
+                  id: 'rollback-assistant',
+                  label: '回滚此回复之后的内容',
+                  icon: 'Undo2',
+                  danger: true,
+                  onSelect: () =>
+                    handleRollbackToEvent(
+                      ev.id,
+                      '回滚此回复之后的内容',
+                      '将保留此条回复，移除此后产生的全部消息与工具调用。',
+                    ),
+                },
+              ];
+              openMenu(e, items);
+            }}
+          >
+            <MarkdownBlock text={mdText} onCopy={showToast} />
+          </div>
+        </div>
+      );
+    }
+
+    if (ev.kind === 'tool_use') {
+      const rawTu = ev.payload as unknown as Partial<ToolUseEventPayload>;
+      const tu: ToolUseEventPayload = {
+        toolUseId: String(rawTu.toolUseId ?? ''),
+        name: String(rawTu.name ?? 'Tool'),
+        input: (rawTu.input && typeof rawTu.input === 'object' ? rawTu.input : {}) as Record<
+          string,
+          unknown
+        >,
+      };
+      const result = tu.toolUseId ? resultByToolId.get(tu.toolUseId) : undefined;
+      const childEvents = tu.toolUseId ? childrenByParentId.get(tu.toolUseId) : undefined;
+      const isSubagentCall =
+        tu.name === 'Agent' || tu.name === 'Task' || (childEvents && childEvents.length > 0);
+
+      if (isSubagentCall) {
+        return (
+          <div key={ev.id}>
+            {header}
+            <SubagentFold
+              parentToolUse={tu}
+              parentResult={result}
+              childEvents={childEvents ?? []}
+              activeSubagents={session.active_subagents}
+              onCopy={showToast}
+            />
+          </div>
+        );
+      }
+
+      const isFileEdit =
+        tu.name === 'Edit' || tu.name === 'Write' || tu.name === 'MultiEdit';
+      const targetSummary = describeTool(tu.name, tu.input ?? {});
+      const editedFilePath =
+        typeof tu.input?.file_path === 'string'
+          ? tu.input.file_path
+          : typeof tu.input?.path === 'string'
+            ? tu.input.path
+            : null;
+
+      return (
+        <div key={ev.id}>
+          {header}
+          <div
+            className="flow"
+            onContextMenu={(e) => {
+              const items: ContextMenuEntry[] = [
+                {
+                  id: 'copy-tool-input',
+                  label: '复制工具输入 JSON',
+                  icon: 'Copy',
+                  onSelect: async () => {
+                    const ok = await copyToClipboard(
+                      JSON.stringify(tu.input ?? {}, null, 2),
+                    );
+                    showToast(ok ? `已复制 ${tu.name} 输入参数` : '复制失败');
+                  },
+                },
+              ];
+              if (result) {
+                items.push({
+                  id: 'copy-tool-result',
+                  label: '复制执行结果',
+                  icon: 'Terminal',
+                  onSelect: async () => {
+                    const ok = await copyToClipboard(result.content || '');
+                    showToast(ok ? `已复制 ${tu.name} 执行结果` : '复制失败');
+                  },
+                });
+              }
+              if (isFileEdit && editedFilePath) {
+                items.push(
+                  { type: 'separator', id: 'sep-t' },
+                  {
+                    id: 'preview-edited-file',
+                    label: '预览完整文件',
+                    icon: 'Eye',
+                    onSelect: () => openFilePreview(session.id, editedFilePath),
+                  },
+                  {
+                    id: 'revert-edited-file',
+                    label: '回滚该文件修改',
+                    icon: 'Undo2',
+                    danger: true,
+                    onSelect: () => {
+                      openPromptDialog({
+                        mode: 'confirm',
+                        danger: true,
+                        title: '回滚文件修改',
+                        description: `确定要还原 ${editedFilePath} 的未提交修改吗？`,
+                        confirmLabel: '确认回滚',
+                        onConfirm: async () => {
+                          await revertSessionFile(session.id, editedFilePath);
+                        },
+                      });
+                    },
+                  },
+                );
+              }
+              openMenu(e, items);
+            }}
+          >
+            <details>
+              <summary>
+                <span className={`node ${result?.isError ? 'err' : ''}`}>
+                  <Icon name={toolIconFor(tu.name)} size={16} />
+                </span>
+                <span style={{ fontWeight: 550 }}>{tu.name}</span>
+                <span className={`dim cut ${targetSummary === tu.input.description ? '' : 'mono'}`}>{targetSummary}</span>
+                {result && (
+                  <span className={`push ${result.isError ? 'small red' : 'step-ok'}`} title={result.isError ? undefined : '完成'}>
+                    {result.isError ? '失败' : <Icon name="Check" size={13} />}
+                  </span>
+                )}
+                <Icon name="ChevronRight" size={14} className="chev dim" />
+              </summary>
+              <div className="detail">
+                <div style={{ marginBottom: 6, color: 'var(--soft)' }}>
+                  输入参数
+                </div>
+                <pre style={{ marginBottom: result ? 10 : 0 }}>
+                  {JSON.stringify(tu.input ?? {}, null, 2)}
+                </pre>
+                {result && (
+                  <>
+                    <div style={{ marginBottom: 4, color: result.isError ? 'var(--red)' : 'var(--soft)' }}>
+                      执行结果
+                    </div>
+                    <pre>{result.content || '(无输出)'}</pre>
+                  </>
+                )}
+              </div>
+            </details>
+            {isFileEdit && (
+              <EditCodePreview
+                name={tu.name}
+                input={tu.input ?? {}}
+                onOpenFile={(fp) => void openFilePreview(session.id, fp)}
+              />
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (ev.kind === 'system') {
+      const p = ev.payload as Partial<SystemEventPayload>;
+      if (p.code === 'claude_task_notification') {
+        return <details className="task-notice small" key={ev.id}>
+          <summary className={p.level === 'warn' ? 'orange' : ''}>{p.message}</summary>
+          {String(ev.payload.summary ?? '')}
+        </details>;
+      }
+      return (
+        <div
+          key={ev.id}
+          className="row small"
+          style={{
+            margin: '10px 0',
+            padding: '7px 11px',
+            borderRadius: 8,
+            background:
+              p.level === 'error'
+                ? '#fff3f3'
+                : p.level === 'warn'
+                  ? '#fff9ec'
+                  : '#f5f4ed',
+            color:
+              p.level === 'error'
+                ? 'var(--red)'
+                : p.level === 'warn'
+                  ? 'var(--orange)'
+                  : 'var(--muted)',
+          }}
+        >
+          <Icon
+            name={
+              p.level === 'error'
+                ? 'CircleAlert'
+                : p.level === 'warn'
+                  ? 'ShieldAlert'
+                  : 'ShieldCheck'
+            }
+            size={14}
+          />
+          <span>{p.message || ''}</span>
+        </div>
+      );
+    }
+
+    return null;
+  };
 
   return (
     <>
@@ -665,348 +1026,18 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               ))}
             </details>
           )}
-          {topEvents.map((ev) => {
-            if (historical.has(ev.id)) return null;
-            if (ev.kind === 'user') {
-              lastSpeaker = 'user';
-              const p = ev.payload as Partial<UserEventPayload>;
-              const text = p.text || '';
-              return (
-                <div
-                  key={ev.id}
-                  className={`user ${p.relay ? 'from-relay' : ''}`}
-                  onContextMenu={(e) => {
-                    const items: ContextMenuEntry[] = [
-                      {
-                        id: 'copy-user',
-                        label: '复制消息',
-                        icon: 'Copy',
-                        onSelect: async () => {
-                          const ok = await copyToClipboard(text);
-                          showToast(ok ? '已复制消息' : '复制失败');
-                        },
-                      },
-                      {
-                        id: 'reedit-user',
-                        label: '填入输入框重新编辑',
-                        icon: 'Pencil',
-                        onSelect: () => {
-                          insertIntoComposer(text, 'replace');
-                          showToast('已填入输入框');
-                        },
-                      },
-                      { type: 'separator', id: 'sep-u' },
-                      {
-                        id: 'fork-user',
-                        label: '从此处分叉新会话 (Fork)',
-                        icon: 'CopyPlus',
-                        onSelect: () => handleForkFromEvent(ev.id),
-                      },
-                      {
-                        id: 'rollback-user',
-                        label: '回滚到此轮之前（撤回本轮及后续）',
-                        icon: 'Undo2',
-                        danger: true,
-                        onSelect: () =>
-                          handleRollbackToEvent(
-                            ev.id,
-                            '回滚到此轮之前',
-                            '将撤回本条用户消息及其后续全部回复，并将原指令填回输入框。',
-                          ),
-                      },
-                    ];
-                    openMenu(e, items);
-                  }}
-                >
-                  {p.relay
-                    ? <details><summary>Relay 自动发送：{text.split('\n')[0]}</summary>{text}</details>
-                    : <MessageText text={text} />}
-                  {p.flow && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
-                </div>
-              );
-            }
-
-            if (ev.kind === 'usage' || ev.kind === 'gate') {
-              return null;
-            }
-
-            const showHeader = lastSpeaker !== 'assistant' && ev.kind !== 'system';
-            if (ev.kind !== 'system') {
-              lastSpeaker = 'assistant';
-            }
-
-            const header = showHeader ? (
-              <div className="row by">
-                <AgentIcon agent={agentCli} size={18} />
-                <b>{agentLabel}</b>
-                <time>{formatClockTime(ev.created_at)}</time>
-                {session.active_subagents > 0 && ev.id === lastAssistantHeaderEventId && (
-                  <span className="tag blue" style={{ fontSize: 11, padding: '1px 7px' }}>
-                    <Icon name="Workflow" size={12} />
-                    {session.active_subagents} 个子代理活跃
-                  </span>
-                )}
+          {blocks.map((block, blockIndex) => {
+            if (block.length === 1) return renderEvent(block[0]);
+            const header = headerFor(block.find(ev => ev.kind !== 'system') ?? block[0]);
+            return (
+              <div key={`steps-${block[0].id}`}>
+                {header}
+                <StepGroup steps={block} results={resultByToolId}
+                  live={session.status === 'running' && blockIndex === blocks.length - 1}>
+                  {block.map(renderEvent)}
+                </StepGroup>
               </div>
-            ) : null;
-
-            if (ev.kind === 'thinking') {
-              const p = ev.payload as Partial<ThinkingEventPayload>;
-              return (
-                <div key={ev.id}>
-                  {header}
-                  <details className="thinking-block">
-                    <summary>
-                      <Icon name="Orbit" size={14} className="blue" />
-                      <span className="cut">
-                        思考过程{p.summary ? ` · ${p.summary}` : ''}
-                      </span>
-                      <Icon name="ChevronRight" size={13} className="chev dim push" />
-                    </summary>
-                    <div className="thinking-body">{p.thinking || p.summary || ''}</div>
-                  </details>
-                </div>
-              );
-            }
-
-            if (ev.kind === 'assistant') {
-              const p = ev.payload as Partial<AssistantEventPayload>;
-              const mdText = p.text || '';
-              return (
-                <div key={ev.id}>
-                  {header}
-                  <div
-                    className="answer"
-                    onContextMenu={(e) => {
-                      const items: ContextMenuEntry[] = [
-                        {
-                          id: 'copy-assistant',
-                          label: '复制回复原文 (Markdown)',
-                          icon: 'Copy',
-                          onSelect: async () => {
-                            const ok = await copyToClipboard(mdText);
-                            showToast(ok ? '已复制 Markdown 原文' : '复制失败');
-                          },
-                        },
-                        { type: 'separator', id: 'sep-a' },
-                        {
-                          id: 'fork-assistant',
-                          label: '从此处分叉新会话 (Fork)',
-                          icon: 'CopyPlus',
-                          onSelect: () => handleForkFromEvent(ev.id),
-                        },
-                        {
-                          id: 'rollback-assistant',
-                          label: '回滚此回复之后的内容',
-                          icon: 'Undo2',
-                          danger: true,
-                          onSelect: () =>
-                            handleRollbackToEvent(
-                              ev.id,
-                              '回滚此回复之后的内容',
-                              '将保留此条回复，移除此后产生的全部消息与工具调用。',
-                            ),
-                        },
-                      ];
-                      openMenu(e, items);
-                    }}
-                  >
-                    <MarkdownBlock text={mdText} onCopy={showToast} />
-                  </div>
-                </div>
-              );
-            }
-
-            if (ev.kind === 'tool_use') {
-              const rawTu = ev.payload as unknown as Partial<ToolUseEventPayload>;
-              const tu: ToolUseEventPayload = {
-                toolUseId: String(rawTu.toolUseId ?? ''),
-                name: String(rawTu.name ?? 'Tool'),
-                input: (rawTu.input && typeof rawTu.input === 'object' ? rawTu.input : {}) as Record<
-                  string,
-                  unknown
-                >,
-              };
-              const result = tu.toolUseId ? resultByToolId.get(tu.toolUseId) : undefined;
-              const childEvents = tu.toolUseId ? childrenByParentId.get(tu.toolUseId) : undefined;
-              const isSubagentCall =
-                tu.name === 'Agent' || tu.name === 'Task' || (childEvents && childEvents.length > 0);
-
-              if (isSubagentCall) {
-                return (
-                  <div key={ev.id}>
-                    {header}
-                    <SubagentFold
-                      parentToolUse={tu}
-                      parentResult={result}
-                      childEvents={childEvents ?? []}
-                      activeSubagents={session.active_subagents}
-                      onCopy={showToast}
-                    />
-                  </div>
-                );
-              }
-
-              const isFileEdit =
-                tu.name === 'Edit' || tu.name === 'Write' || tu.name === 'MultiEdit';
-              const targetSummary = summarizeToolInput(tu.name, tu.input ?? {});
-              const editedFilePath =
-                typeof tu.input?.file_path === 'string'
-                  ? tu.input.file_path
-                  : typeof tu.input?.path === 'string'
-                    ? tu.input.path
-                    : null;
-
-              return (
-                <div key={ev.id}>
-                  {header}
-                  <div
-                    className="flow"
-                    onContextMenu={(e) => {
-                      const items: ContextMenuEntry[] = [
-                        {
-                          id: 'copy-tool-input',
-                          label: '复制工具输入 JSON',
-                          icon: 'Copy',
-                          onSelect: async () => {
-                            const ok = await copyToClipboard(
-                              JSON.stringify(tu.input ?? {}, null, 2),
-                            );
-                            showToast(ok ? `已复制 ${tu.name} 输入参数` : '复制失败');
-                          },
-                        },
-                      ];
-                      if (result) {
-                        items.push({
-                          id: 'copy-tool-result',
-                          label: '复制执行结果',
-                          icon: 'Terminal',
-                          onSelect: async () => {
-                            const ok = await copyToClipboard(result.content || '');
-                            showToast(ok ? `已复制 ${tu.name} 执行结果` : '复制失败');
-                          },
-                        });
-                      }
-                      if (isFileEdit && editedFilePath) {
-                        items.push(
-                          { type: 'separator', id: 'sep-t' },
-                          {
-                            id: 'preview-edited-file',
-                            label: '预览完整文件',
-                            icon: 'Eye',
-                            onSelect: () => openFilePreview(session.id, editedFilePath),
-                          },
-                          {
-                            id: 'revert-edited-file',
-                            label: '回滚该文件修改',
-                            icon: 'Undo2',
-                            danger: true,
-                            onSelect: () => {
-                              openPromptDialog({
-                                mode: 'confirm',
-                                danger: true,
-                                title: '回滚文件修改',
-                                description: `确定要还原 ${editedFilePath} 的未提交修改吗？`,
-                                confirmLabel: '确认回滚',
-                                onConfirm: async () => {
-                                  await revertSessionFile(session.id, editedFilePath);
-                                },
-                              });
-                            },
-                          },
-                        );
-                      }
-                      openMenu(e, items);
-                    }}
-                  >
-                    <details>
-                      <summary>
-                        <span className={`node ${result?.isError ? 'err' : ''}`}>
-                          <Icon name={toolIconFor(tu.name)} size={16} />
-                        </span>
-                        <span style={{ fontWeight: 550 }}>{tu.name}</span>
-                        <span className="dim cut mono">{targetSummary}</span>
-                        {result && (
-                          <span className={`small push ${result.isError ? 'red' : 'green'}`}>
-                            {result.isError ? '失败' : '完成'}
-                          </span>
-                        )}
-                        <Icon name="ChevronRight" size={14} className="chev dim" />
-                      </summary>
-                      <div className="detail">
-                        <div style={{ marginBottom: 6, color: 'var(--soft)' }}>
-                          输入参数
-                        </div>
-                        <pre style={{ marginBottom: result ? 10 : 0 }}>
-                          {JSON.stringify(tu.input ?? {}, null, 2)}
-                        </pre>
-                        {result && (
-                          <>
-                            <div style={{ marginBottom: 4, color: result.isError ? 'var(--red)' : 'var(--soft)' }}>
-                              执行结果
-                            </div>
-                            <pre>{result.content || '(无输出)'}</pre>
-                          </>
-                        )}
-                      </div>
-                    </details>
-                    {isFileEdit && (
-                      <EditCodePreview
-                        name={tu.name}
-                        input={tu.input ?? {}}
-                        onOpenFile={(fp) => void openFilePreview(session.id, fp)}
-                      />
-                    )}
-                  </div>
-                </div>
-              );
-            }
-
-            if (ev.kind === 'system') {
-              const p = ev.payload as Partial<SystemEventPayload>;
-              if (p.code === 'claude_task_notification') {
-                return <details className="task-notice small" key={ev.id}>
-                  <summary className={p.level === 'warn' ? 'orange' : ''}>{p.message}</summary>
-                  {String(ev.payload.summary ?? '')}
-                </details>;
-              }
-              return (
-                <div
-                  key={ev.id}
-                  className="row small"
-                  style={{
-                    margin: '10px 0',
-                    padding: '7px 11px',
-                    borderRadius: 8,
-                    background:
-                      p.level === 'error'
-                        ? '#fff3f3'
-                        : p.level === 'warn'
-                          ? '#fff9ec'
-                          : '#f5f4ed',
-                    color:
-                      p.level === 'error'
-                        ? 'var(--red)'
-                        : p.level === 'warn'
-                          ? 'var(--orange)'
-                          : 'var(--muted)',
-                  }}
-                >
-                  <Icon
-                    name={
-                      p.level === 'error'
-                        ? 'CircleAlert'
-                        : p.level === 'warn'
-                          ? 'ShieldAlert'
-                          : 'ShieldCheck'
-                    }
-                    size={14}
-                  />
-                  <span>{p.message || ''}</span>
-                </div>
-              );
-            }
-
-            return null;
+            );
           })}
 
           {orphanSubagentIds.map((pid) => (

@@ -23,6 +23,7 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
   const [selected, setSelected] = useState('');
 
   const load = useCallback(async (dir: string) => {
@@ -104,15 +105,18 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
 
   if (useMock) return <div className="box"><p>演示模式没有真实目录。</p></div>;
   return <>
-    <div className="row ins-toolbar">
-      <b className="cut" title={workspace ?? undefined}>{title}</b>
-      <button type="button" className="icon push" title="刷新目录" aria-label="刷新目录" onClick={() => void refresh()}>
+    <div className="row files-head">
+      {searching
+        ? <input type="text" autoFocus value={query} onChange={e => setQuery(e.target.value)} placeholder="筛选已展开目录里的文件…" aria-label="筛选文件"
+            onKeyDown={e => { if (e.key === 'Escape') { setQuery(''); setSearching(false); } }} />
+        : <b className="cut" title={workspace ?? undefined}>{title}</b>}
+      <button type="button" className="icon push" title={searching ? '关闭筛选' : '筛选文件'} aria-label={searching ? '关闭筛选' : '筛选文件'}
+        onClick={() => { setQuery(''); setSearching(!searching); }}>
+        <Icon name={searching ? 'X' : 'Search'} size={14} />
+      </button>
+      <button type="button" className="icon" title="刷新目录" aria-label="刷新目录" onClick={() => void refresh()}>
         <Icon name="RotateCcw" size={14} />
       </button>
-    </div>
-    <div className="ins-search">
-      <Icon name="Search" size={13} className="dim" />
-      <input type="text" value={query} onChange={e => setQuery(e.target.value)} placeholder="筛选已展开目录里的文件…" aria-label="筛选文件" />
     </div>
     <div className="tree">{rows('', 0)}</div>
     <ContextMenu menu={menu} onClose={closeMenu} />

@@ -532,8 +532,24 @@ main {
 .md h1 { font-size: 18px; }
 .md h2 { font-size: 16px; }
 .md h3 { font-size: 14.5px; }
+.md h4, .md h5, .md h6 { font-size: 14px; }
+.md h5, .md h6 { margin: 12px 0 6px; line-height: 1.4; color: var(--muted); }
 .md ul, .md ol { margin: 6px 0 10px; padding-left: 20px; }
 .md li { margin: 3px 0; }
+.md li > ul, .md li > ol { margin: 3px 0; }
+.md li > p, .md blockquote > p { margin: 6px 0; }
+.md li::marker { color: var(--soft); }
+.md-task { list-style: none; display: flex; gap: 8px; margin-left: -20px !important; }
+.md-task > input { flex: none; width: 14px; height: 14px; margin: 6px 0 0; accent-color: var(--accent); pointer-events: none; }
+.md-task > div { min-width: 0; }
+.md hr { height: 1px; margin: 16px 0; border: 0; background: var(--line); }
+.md del { color: var(--soft); }
+.md-table { margin: 10px 0 14px; overflow-x: auto; border: 1px solid var(--line); border-radius: 9px; background: white; }
+.md-table table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.65; }
+.md-table th, .md-table td { padding: 7px 12px; text-align: left; vertical-align: top; min-width: 84px; border-bottom: 1px solid #f0eee6; }
+.md-table th { background: #f5f4ed; font-weight: 600; color: #5c5b54; white-space: nowrap; }
+.md-table th + th, .md-table td + td { border-left: 1px solid #f0eee6; }
+.md-table tbody tr:last-child td { border-bottom: 0; }
 .md blockquote {
   margin: 8px 0;
   padding: 6px 12px;
@@ -561,6 +577,7 @@ main {
   font: 11px var(--mono);
   color: #aeada6;
 }
+.md-codehead .textbtn { padding: 1px 6px; color: #c6c4bf; }
 .md-codeblock pre {
   padding: 11px 14px;
   overflow-x: auto;
@@ -569,9 +586,27 @@ main {
   white-space: pre;
 }
 
+/* Steps between two pieces of text, on one line */
+.stepgroup { margin: 4px 0 14px; }
+.stepgroup-head { max-width: 100%; min-width: 0; justify-content: flex-start; gap: 8px; margin-left: -8px; padding: 4px 8px; border-radius: 8px; font-size: 13px; color: var(--muted); }
+.stepgroup-head:hover:not(:disabled) { background: #f3f2ef; color: var(--ink); }
+.stepgroup-head > .i, .stepgroup-head > svg { flex: none; }
+.stepgroup-head > .cut:first-of-type { flex: none; max-width: 100%; }
+.stepgroup-head .chev { transition: transform .12s; }
+.stepgroup-head[aria-expanded="true"] .chev { transform: rotate(90deg); }
+.stepgroup-failed { flex: none; font-size: 12px; color: var(--red); }
+.stepgroup-body { margin: 4px 0 0 -1px; padding-left: 15px; border-left: 1px solid var(--line); }
+.stepgroup-body .flow, .stepgroup-body .thinking-block { margin: 0; }
+.stepgroup-body .task-notice { margin: 0; padding: 4px 0; }
+.stepgroup-body .thinking-block { border-left: 0; padding-left: 0; }
+.stepgroup-body .flow summary, .stepgroup-body .thinking-block summary { padding: 4px 0; gap: 9px; font-size: 13px; }
+.stepgroup-body .detail, .stepgroup-body .thinking-body, .stepgroup-body .editor { margin-top: 4px; margin-bottom: 8px; }
+.stepgroup-body .detail pre { max-height: 320px; overflow: auto; }
+.step-ok { display: inline-flex; color: var(--soft); }
+
 /* Tool & Thinking Flow */
-.flow { margin: 8px 0 14px; }
-.flow details { margin: 3px 0; }
+.flow { margin: 4px 0 14px; }
+.flow details { margin: 0; }
 summary { cursor: pointer; list-style: none; }
 summary::-webkit-details-marker { display: none; }
 summary .chev { transition: transform .12s; }
@@ -3148,7 +3183,9 @@ label.field > * {
 .tabs { gap: 18px; }
 .tree { display: flex; flex-direction: column; margin: 0 -8px; }
 .tree-row, .history-row { width: 100%; justify-content: flex-start; border-radius: 7px; color: var(--ink); text-align: left; }
-.tree-row { gap: 7px; padding: 4px 8px; font-size: 13px; min-height: 29px; }
+.files-head { gap: 4px; min-height: 28px; margin: -8px 0 -10px; font-size: 13px; }
+.files-head input { flex: 1; min-width: 0; height: 28px; padding: 3px 9px; font-size: 12.5px; }
+.tree-row { gap: 7px; padding: 2px 8px; font-size: 13px; min-height: 26px; }
 .tree-row:hover:not(:disabled), .history-row:hover:not(:disabled) { background: #edebe1; }
 .tree-row.sel, .history-row.sel { background: var(--tint); }
 .tree-row .filetype { width: 16px; height: 16px; min-width: 16px; font-size: 9px; display: inline-grid; place-items: center; }
