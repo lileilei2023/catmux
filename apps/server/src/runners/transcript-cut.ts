@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { encodeClaudeProjectDir, messageKey, type SessionEvent } from '@relay/shared';
+import { readInternalText } from './internal-text.js';
 import { shellQuote, shellQuoteRemotePath } from './remote/ssh-control.js';
 import type { ShellExec } from './tmux.js';
 
@@ -46,10 +47,10 @@ export function isInterruptNote(text: string): boolean {
   return text.startsWith('[Request interrupted by user');
 }
 
-/** `/compact now` is stored by Claude as tags. */
-function promptKey(text: string): string {
-  const name = /<command-name>([\s\S]*?)<\/command-name>/.exec(text)?.[1];
-  return messageKey(name ? name + (/<command-args>([\s\S]*?)<\/command-args>/.exec(text)?.[1] ?? '') : text);
+/** Comparison key of a message; `/compact now` is stored by Claude as tags. */
+export function promptKey(text: string): string {
+  const internal = readInternalText(text);
+  return messageKey(internal?.kind === 'command' ? internal.text : text);
 }
 
 function textOf(content: unknown): string {
@@ -74,6 +75,9 @@ function asPrompt({ offset, raw }: Row): Prompt | null {
   const content = isRecord(raw.message) ? raw.message.content : raw.content;
   if (Array.isArray(content) && content.some((b) => isRecord(b) && b.type === 'tool_result')) return null;
   const text = textOf(content);
+  // Output of a command, a reminder: stored as "user", but nobody said it.
+  const internal = readInternalText(text);
+  if (internal && internal.kind !== 'command' && !(isRecord(raw.origin) && raw.origin.kind === 'human')) return null;
   const key = promptKey(text);
   return key && !isInterruptNote(text) ? { offset, key, at } : null;
 }
@@ -92,6 +96,22 @@ export function cutPoint(events: SessionEvent[], event: SessionEvent): SessionEv
   if (prompts.some((e) => e.id === event.id)) return event;
   if (event.kind === 'assistant' && !event.parent_tool_use_id && typeof event.payload?.messageId === 'string') return event;
   return prompts.find((e) => e.id > event.id) ?? null;
+}
+
+/**
+ * Claude writes the result of /compact in front of the command: a boundary, the
+ * summary, then the command itself. Taking the command back takes those back too,
+ * or the conversation would stay compacted.
+ */
+function startOfPrompt(rows: Row[], prompt: Prompt): number {
+  if (!/^\/compact/.test(prompt.key)) return prompt.offset;
+  for (let i = rows.findIndex((r) => r.offset === prompt.offset) - 1; i >= 0; i -= 1) {
+    const { raw, offset } = rows[i];
+    // An older boundary belongs to an earlier compaction, not to this command.
+    if (raw.subtype === 'compact_boundary') return Date.parse(String(raw.timestamp ?? '')) >= prompt.at ? offset : prompt.offset;
+    if (raw.isMeta !== true && raw.isCompactSummary !== true) break;
+  }
+  return prompt.offset;
 }
 
 /**
@@ -150,7 +170,7 @@ export async function cutTranscript(exec: ShellExec, place: TranscriptPlace, tar
   const res = await exec(`${find(place)}[ -f "$F" ] || exit 44
 LC_ALL=C awk -v id=${shellQuote(messageId ? `"id":"${messageId}"` : '')} '{
   user = index($0, "\\"type\\":\\"user\\"") && !index($0, "\\"type\\":\\"tool_result\\"")
-  if (user || index($0, "\\"type\\":\\"queued_command\\"") || (id != "" && index($0, id) && index($0, "\\"type\\":\\"assistant\\""))) printf "%.0f:%s\\n", off, $0
+  if (user || index($0, "\\"subtype\\":\\"compact_boundary\\"") || index($0, "\\"type\\":\\"queued_command\\"") || (id != "" && index($0, id) && index($0, "\\"type\\":\\"assistant\\""))) printf "%.0f:%s\\n", off, $0
   last = off; off += length($0) + 1
 } END { printf "size:%.0f\\nlast:%.0f\\n", off, last }' "$F"
 [ "$(tail -c 1 "$F" | od -An -tx1 | tr -d ' ')" = 0a ] || echo partial`, { timeoutMs: 60_000 });
@@ -180,7 +200,8 @@ LC_ALL=C awk -v id=${shellQuote(messageId ? `"id":"${messageId}"` : '')} '{
   const beforePrompt = (event: SessionEvent): number | null => {
     const sent = userPrompts(target.events);
     const matched = matchPrompts(sent.map((e) => ({ key: promptKey(String(e.payload.text)), at: e.created_at })), prompts);
-    return matched[sent.findIndex((e) => e.id === event.id)]?.offset ?? null;
+    const prompt = matched[sent.findIndex((e) => e.id === event.id)];
+    return prompt ? startOfPrompt(rows, prompt) : null;
   };
 
   let cut: number | null;

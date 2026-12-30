@@ -608,6 +608,19 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
           {String(ev.payload.summary ?? '')}
         </details>;
       }
+      // Bookkeeping of Claude Code with something to read: a summary, long output.
+      if (typeof ev.payload.detail === 'string') {
+        return (
+          <details key={ev.id} className="thinking-block">
+            <summary>
+              <Icon name={p.code === 'claude_context_compacted' ? 'Archive' : p.code === 'claude_command_output' ? 'Terminal' : 'FileText'} size={14} />
+              <span className={`cut ${p.level === 'warn' ? 'orange' : ''}`}>{p.message}</span>
+              <Icon name="ChevronRight" size={13} className="chev dim push" />
+            </summary>
+            <div className="thinking-body">{ev.payload.detail}</div>
+          </details>
+        );
+      }
       return (
         <div
           key={ev.id}

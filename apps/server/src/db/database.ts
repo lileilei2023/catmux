@@ -1,3 +1,4 @@
+import { internalNotice, readInternalText } from '../runners/internal-text.js';
 import { taskNotice } from '../runners/task-notification.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -249,6 +250,9 @@ function mapEvent<TPayload = Record<string, unknown>>(row: RawRow): SessionEvent
 function visibleEvents(rows: RawRow[]): SessionEvent[] {
   const result: SessionEvent[] = [];
   let sawReminder = false;
+  // Messages as sent, and which of them a later command in tags has turned out to repeat.
+  const sent: Array<{ key: string; repeated: boolean }> = [];
+  let afterCommand = false;
   for (const row of rows) {
     const event = mapEvent(row);
     const text = event.payload.text;
@@ -263,6 +267,24 @@ function visibleEvents(rows: RawRow[]): SessionEvent[] {
       }
       if (event.kind === 'assistant' && !event.payload.messageId &&
           text.startsWith('# Environment\nYou have been invoked in the following environment:')) continue;
+      // Older builds saved Claude Code's own bookkeeping as messages of the user.
+      const internal = event.kind === 'user' && !event.payload.verbatim && !event.payload.relay && !event.payload.flow ? readInternalText(text) : null;
+      if (internal) sawReminder = false;
+      if (internal?.kind === 'command') {
+        afterCommand = true;
+        const key = messageKey(internal.text);
+        const original = sent.filter((x) => x.key === key && !x.repeated).at(-1);
+        if (original) original.repeated = true;
+        else result.push({ ...event, payload: { ...event.payload, text: internal.text } });
+        continue;
+      }
+      // Output always follows its command; on its own it is something the user pasted.
+      if (internal && (internal.kind !== 'output' || afterCommand)) {
+        const payload = internalNotice(internal);
+        if (payload) result.push({ ...event, kind: 'system', payload });
+        continue;
+      }
+      if (event.kind === 'user' || event.kind === 'assistant') afterCommand = false;
       const last = result.at(-1);
       if (sawReminder && event.kind === 'user' && last?.kind === 'user' && last.payload.text === text) {
         sawReminder = false;
@@ -271,6 +293,7 @@ function visibleEvents(rows: RawRow[]): SessionEvent[] {
       // Older builds saved the transcript's copy of a long paste as a second message.
       if (event.kind === 'user' && last?.kind === 'user' && text.includes('<pasted_content') &&
           typeof last.payload.text === 'string' && messageKey(last.payload.text) === messageKey(text)) continue;
+      if (event.kind === 'user') sent.push({ key: messageKey(text), repeated: false });
     }
     sawReminder = false;
     result.push(event);
@@ -1178,6 +1201,11 @@ export class RelayDatabase {
     created_at?: number;
   }): SessionEvent<TPayload> {
     const createdAt = input.created_at ?? Date.now();
+    // Bookkeeping no longer gets here as a message, so this one is the user's own words: see visibleEvents.
+    const { text } = input.payload as { text?: unknown };
+    if (input.kind === 'user' && typeof text === 'string' && readInternalText(text)) {
+      input = { ...input, payload: { ...input.payload, verbatim: true } };
+    }
     const res = this.db
       .prepare(
         `INSERT INTO events (session_id, kind, parent_tool_use_id, payload_json, created_at)
@@ -1279,7 +1307,7 @@ export class RelayDatabase {
            LIMIT ?`,
         )
         .all(sessionId, afterId, limit) as RawRow[];
-      return visibleEvents(rows);
+      return this.visibleInContext(sessionId, rows);
     }
     const rows = this.db
       .prepare(
@@ -1292,7 +1320,17 @@ export class RelayDatabase {
          ORDER BY id ASC`,
       )
       .all(sessionId, limit) as RawRow[];
-    return visibleEvents(rows);
+    return this.visibleInContext(sessionId, rows);
+  }
+
+  /** Whether a row is shown can depend on the ones before it, which a partial read leaves out. */
+  private visibleInContext(sessionId: string, rows: RawRow[]): SessionEvent[] {
+    if (rows.length === 0) return [];
+    const first = asNumber(rows[0].id);
+    const before = this.db
+      .prepare('SELECT * FROM events WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT 100')
+      .all(sessionId, first) as RawRow[];
+    return visibleEvents([...before.reverse(), ...rows]).filter((e) => e.id >= first);
   }
 
   public getEvent(id: number): SessionEvent | null {

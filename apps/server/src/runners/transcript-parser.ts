@@ -13,6 +13,7 @@ import {
   type UsageEventPayload,
 } from '@relay/shared';
 import { readUsage, UsageMeter } from '../usage/meter.js';
+import { internalNotice, readInternalText } from './internal-text.js';
 import { readTaskNotice, taskNotice } from './task-notification.js';
 
 export const SUBAGENT_TOOL_NAMES = new Set(['Agent', 'Task', 'dispatch_agent']);
@@ -155,6 +156,8 @@ export class ClaudeTranscriptParser {
         stopReason,
         model,
         result: raw.toolUseResult,
+        isSummary: raw.isCompactSummary === true,
+        isHuman: isRecord(raw.origin) && raw.origin.kind === 'human',
       });
 
       if (isRecord(message.usage)) {
@@ -170,12 +173,24 @@ export class ClaudeTranscriptParser {
         this.callbacks.onTurnEnd?.();
       }
     } else if (rawType === 'user' && typeof raw.content === 'string' && raw.content.length > 0) {
-      this.callbacks.onEvent({
-        kind: 'user',
-        parentToolUseId,
-        payload: { text: raw.content },
-        createdAt,
-      });
+      this.emitUserText(raw.content, { parentToolUseId, createdAt });
+    }
+  }
+
+  /** What the user said, or what Claude Code only stored as if the user had said it. */
+  private emitUserText(
+    text: string,
+    ctx: { parentToolUseId: string | null; createdAt: number; isSummary?: boolean; isHuman?: boolean },
+  ): void {
+    const { parentToolUseId, createdAt } = ctx;
+    const internal = ctx.isSummary ? { kind: 'summary' as const, text } : readInternalText(text);
+    if (internal?.kind === 'command') {
+      this.callbacks.onEvent({ kind: 'user', parentToolUseId, payload: { text: internal.text }, createdAt });
+    } else if (internal && (ctx.isSummary || !ctx.isHuman)) {
+      const payload = internalNotice(internal);
+      if (payload) this.callbacks.onEvent({ kind: 'system', parentToolUseId, payload, createdAt });
+    } else {
+      this.callbacks.onEvent({ kind: 'user', parentToolUseId, payload: { text }, createdAt });
     }
   }
 
@@ -190,17 +205,15 @@ export class ClaudeTranscriptParser {
       model?: string;
       /** What the tool returned, before it was turned into text for Claude. */
       result?: unknown;
+      isSummary?: boolean;
+      /** Claude Code itself marked the row as typed by a person. */
+      isHuman?: boolean;
     },
   ): void {
     if (typeof content === 'string') {
       if (content.length === 0) return;
       if (ctx.role === 'user') {
-        this.callbacks.onEvent({
-          kind: 'user',
-          parentToolUseId: ctx.parentToolUseId,
-          payload: { text: content },
-          createdAt: ctx.createdAt,
-        });
+        this.emitUserText(content, ctx);
       } else if (ctx.role === 'assistant') {
         this.callbacks.onEvent({
           kind: 'assistant',
@@ -227,12 +240,7 @@ export class ClaudeTranscriptParser {
         const text = typeof item.text === 'string' ? item.text : '';
         if (!text) continue;
         if (ctx.role === 'user') {
-          this.callbacks.onEvent({
-            kind: 'user',
-            parentToolUseId: ctx.parentToolUseId,
-            payload: { text },
-            createdAt: ctx.createdAt,
-          });
+          this.emitUserText(text, ctx);
         } else {
           this.callbacks.onEvent({
             kind: 'assistant',
