@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,6 +91,12 @@ describe('Lane 2A — Git Worktree, Release Train, Diff & PR Engine', () => {
     expect(wt.worktreePath).toBe(path.join(repoDir, '.relay', 'worktrees', 'task-001'));
     expect(wt.baseSha).toBe(base.sha);
     expect(fs.existsSync(wt.worktreePath)).toBe(true);
+
+    // A branch called `relay` leaves no room for relay/<id>; an older one is kept.
+    const other = await initTempRepo('main');
+    execFileSync('git', ['branch', 'relay'], { cwd: other });
+    for (let i = 0; i < 2; i += 1) expect((await createWorktree(other, 'task-002', 'main')).branchName).toBe('relay-task-002');
+    expect(execFileSync('git', ['branch', '--list', 'relay'], { cwd: other, encoding: 'utf8' })).toContain('relay');
 
     // Safe idempotent reuse of existing task worktree
     const reused = await createWorktree(repoDir, 'task-001', base.ref);

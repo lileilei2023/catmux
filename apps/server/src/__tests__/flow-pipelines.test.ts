@@ -1,5 +1,5 @@
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { BUILTIN_PIPELINES, type CommandSuggestions, type Departure, type ItemDetail, type Pipeline, type PipelineBlock } from '@relay/shared';
@@ -289,6 +289,44 @@ it('runs a whole train on an SSH project and waits out a lost connection', async
   const found: CommandSuggestions = await w.get(`/api/projects/${w.projectId}/suggested-commands`);
   expect(found).toEqual({});
 }, 60_000);
+
+it('tells a git failure with exit code 255 from a lost connection', async () => {
+  let offline = false;
+  const chat = new Chat();
+  await open({ app: {
+    remoteRunner: chat,
+    remoteSshOpts: { execFileFn: (_bin, args, o) => new Promise((resolve, reject) => {
+      if (offline) { reject(Object.assign(new Error('ssh: timed out'), { code: 255, stderr: 'timed out' })); return; }
+      execFile('/bin/sh', ['-c', args.at(-1)!], { ...o, encoding: 'buffer', env: process.env } as object, (err, stdout, stderr) =>
+        (err ? reject(Object.assign(err, { stdout, stderr })) : resolve({ stdout: stdout as unknown as Buffer, stderr: stderr as unknown as Buffer })));
+    }) },
+    engine: { hostExec: undefined, offlineRetryMs: 60, offlineTellMs: 200 },
+  } });
+  const host = w.db.createRemoteHost({ name: 'H', host: 'h.invalid', username: 'u' });
+  w.db.updateProject(w.projectId, { remote_host_id: host.id });
+  w.git('branch', 'relay');
+  const git = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const shim = join(w.home, 'bin/git');
+  writeFileSync(shim, `#!/bin/sh\ncase "$*" in *"worktree add"*) echo "fatal: cannot lock ref" >&2; exit 255;; esac\nexec '${git}' "$@"\n`, { mode: 0o755 });
+  const session = (await w.post('/api/sessions', { project_id: w.projectId, prompt: '做', flow: 'train', remote_host_id: host.id })).json().session.id;
+  chat.say(session, plan([item('甲')]));
+  await w.wait(() => w.cards('lane_blocked')[0]);
+  expect(w.lane('A').status).toBe('frozen');
+  expect(w.items()[0]).toMatchObject({ status: 'blocked' });
+  expect(JSON.stringify(w.cards('lane_blocked')[0].payload)).toContain('cannot lock ref');
+
+  // Now the connection itself: it says so, asks for help after a while, and goes on alone.
+  rmSync(shim); offline = true;
+  await w.handle.engine.retryLane(w.lane('A').id);
+  await w.wait(() => w.items()[0].note?.includes('正在自动重试'));
+  await w.wait(() => w.cards('lane_blocked')[0]);
+  expect(w.lane('A').status).toBe('running');
+  offline = false;
+  await w.wait(() => chat.to(session).length === 2);
+  expect(w.lane('A').branch_name).toBe(`relay-${w.lane('A').id}`);
+  expect(w.cards()).toHaveLength(0);
+  expect(w.items()[0].note).toBeNull();
+}, 40_000);
 
 it('clones node_modules into the worktree, only where git ignores it', async () => {
   await open({ files: { 'package.json': '{}', '.gitignore': 'node_modules/\n' } });

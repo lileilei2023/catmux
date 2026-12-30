@@ -5,7 +5,7 @@
 
 import { execFile } from 'node:child_process';
 import type { RemoteHost } from '@relay/shared';
-import { execRemoteCommand, loginCommand, shellQuote, type ExecRemoteCommandOptions } from './remote/ssh-control.js';
+import { execRemoteCommand, loginCommand, without255, shellQuote, type ExecRemoteCommandOptions } from './remote/ssh-control.js';
 
 export interface HostResult { exitCode: number; stdout: string; stderr: string }
 /** Runs a POSIX shell script on the executor, with the user's login PATH. */
@@ -14,7 +14,7 @@ export type HostExec = (script: string, opts?: { timeoutMs?: number }) => Promis
 export function hostExec(host: RemoteHost | null, ssh?: ExecRemoteCommandOptions): HostExec {
   if (host) {
     return async (script, opts) => {
-      const res = await execRemoteCommand(host, loginCommand(script), { ...ssh, timeoutMs: opts?.timeoutMs ?? ssh?.timeoutMs });
+      const res = await execRemoteCommand(host, loginCommand(without255(script)), { ...ssh, timeoutMs: opts?.timeoutMs ?? ssh?.timeoutMs });
       return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
     };
   }

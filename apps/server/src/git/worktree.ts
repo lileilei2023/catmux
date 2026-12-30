@@ -187,6 +187,21 @@ export function getTaskWorktreePaths(
   };
 }
 
+/**
+ * `relay/<id>` cannot exist next to a branch called `relay`, here or on a remote
+ * it is pushed to. `relay-<id>` can. A branch the task already has is kept.
+ */
+async function taskBranch(projectCwd: string, taskId: string, runner?: CommandRunner): Promise<{ branchName: string; exists: boolean }> {
+  const { branchName } = getTaskWorktreePaths(projectCwd, taskId);
+  const flat = branchName.replace('/', '-');
+  for (const name of [branchName, flat]) {
+    if (await hasCommitRef(projectCwd, `refs/heads/${name}`, runner)) return { branchName: name, exists: true };
+  }
+  const taken = await execGitOrThrow(projectCwd, ['for-each-ref', '--format=%(refname)', 'refs/heads/relay', 'refs/remotes/*/relay'], { runner });
+  const blocked = taken.split('\n').some((x) => /^refs\/(heads|remotes\/[^/]+)\/relay$/.test(x.trim()));
+  return { branchName: blocked ? flat : branchName, exists: false };
+}
+
 /** Keep `.relay/` out of the main checkout's status without editing its .gitignore. */
 async function ignoreWorktreeDir(projectCwd: string, runner?: CommandRunner): Promise<void> {
   const known = await execGit(projectCwd, ['check-ignore', '-q', '.relay/worktrees'], { runner });
@@ -206,7 +221,7 @@ async function ignoreWorktreeDir(projectCwd: string, runner?: CommandRunner): Pr
 
 /**
  * Create an isolated Git worktree at `<projectCwd>/.relay/worktrees/<taskId>`
- * on branch `relay/<taskId>` starting from `startRef`.
+ * on branch `relay/<taskId>` (see taskBranch) starting from `startRef`.
  * Safely reuses an existing valid worktree/branch for the same task when present,
  * or throws a descriptive error if the path is occupied by an unrelated directory.
  */
@@ -217,12 +232,11 @@ export async function createWorktree(
   opts: { runner?: CommandRunner; reuseExisting?: boolean } = {},
 ): Promise<CreateWorktreeResult> {
   validateRefName(startRef);
-  const { worktreePath, branchName } = getTaskWorktreePaths(projectCwd, taskId);
+  const { worktreePath } = getTaskWorktreePaths(projectCwd, taskId);
   const reuseExisting = opts.reuseExisting ?? true;
 
   const baseSha = await revParseCommit(projectCwd, startRef, opts.runner);
-  const branchRef = `refs/heads/${branchName}`;
-  const branchExists = await hasCommitRef(projectCwd, branchRef, opts.runner);
+  const { branchName, exists: branchExists } = await taskBranch(projectCwd, taskId, opts.runner);
   const dirExists = (opts.runner?.remote ? (await opts.runner('test', ['-d', worktreePath], { cwd: projectCwd })).exitCode === 0 : fs.existsSync(worktreePath));
 
   if (dirExists) {

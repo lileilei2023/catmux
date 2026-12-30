@@ -416,6 +416,14 @@ export function loginCommand(script: string): string {
   return 'exec "${SHELL:-/bin/sh}" -lc ' + shellQuote(script);
 }
 
+/**
+ * ssh answers 255 when the connection fails, but so may the command itself: git
+ * does when it cannot add a worktree. Moved to 254 there, 255 only means ssh.
+ */
+export function without255(script: string): string {
+  return `(\n${script}\n); c=$?; [ "$c" -ne 255 ] || c=254; exit "$c"`;
+}
+
 const PROBE_BEGIN_MARKER = '__RELAY_PROBE_BEGIN__';
 const PROBE_END_MARKER = '__RELAY_PROBE_END__';
 

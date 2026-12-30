@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import type { Project, RemoteHost, GateReport } from '@relay/shared';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { RouteContext } from '../routes/context.js';
-import { execRemoteCommand, loginCommand, shellQuote, shellQuoteRemotePath, type ExecRemoteCommandOptions } from '../runners/remote/ssh-control.js';
+import { execRemoteCommand, loginCommand, shellQuote, shellQuoteRemotePath, without255, type ExecRemoteCommandOptions } from '../runners/remote/ssh-control.js';
 import { execGit, type CommandRunner } from './exec.js';
 
 export function sshRunner(host: RemoteHost, opts?: ExecRemoteCommandOptions): CommandRunner {
@@ -15,7 +15,7 @@ export function sshRunner(host: RemoteHost, opts?: ExecRemoteCommandOptions): Co
       'export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 GIT_PAGER=cat',
       'exec ' + [cmd, ...args].map(shellQuote).join(' '),
     ].join('; ');
-    return execRemoteCommand(host, loginCommand(script), {
+    return execRemoteCommand(host, loginCommand(without255(script)), {
       ...opts, timeoutMs: options.timeoutMs ?? opts?.timeoutMs, maxBuffer: options.maxBuffer ?? opts?.maxBuffer,
     });
   };

@@ -51,6 +51,8 @@ const ABOARD: ReadonlySet<TaskStatus> = new Set(['boarded', 'pr_ready']);
 const DEFAULT_MAX_LANES = 3;
 const CHECK_TIMEOUT_MS = 10 * 60_000;
 const OFFLINE_RETRY_MS = 30_000;
+/** A connection that is gone for longer than this is worth telling someone. */
+const OFFLINE_TELL_MS = 5 * 60_000;
 /** A background reviewer may only just have been started when the turn ends. */
 const REVIEW_GRACE_MS = 60_000;
 
@@ -64,6 +66,8 @@ export interface FlowEngineOptions {
   pollPullRequestsMs?: number;
   /** How often a running release or Codex job is looked at. */
   pollJobsMs?: number;
+  offlineRetryMs?: number;
+  offlineTellMs?: number;
 }
 
 /** The executor cannot be reached right now; what runs there goes on. */
@@ -86,6 +90,8 @@ export class FlowEngine {
   private readonly walking = new Map<string, { done: Promise<void>; again: boolean }>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  /** Runs that wait for their executor to come back. */
+  private readonly offline = new Map<string, { since: number; summary: string; told: boolean; cardId?: string }>();
   private readonly github = new Map<string, { at: number; access: GitHubAccess }>();
   /** Chats a message was just handed to, before the CLI reports that it is busy. */
   private readonly justSent = new Map<string, number>();
@@ -444,7 +450,7 @@ export class FlowEngine {
       if (task.status !== status) task = this.setTask(taskId, { status });
       if (block.kind === 'prepare') for (const x of this.laneItems(task)) if (x.status === 'todo') this.setItem(x.id, { status: 'doing' });
       const run = this.openRun({ task }, block);
-      const out = await this.attempt(() => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run }), () => this.kickLane(taskId));
+      const out = await this.attempt(() => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run }), () => this.kickLane(taskId), run, { task });
       if (!out || this.stopped) return;
       const now = this.db.getTask(taskId);
       if (!now) return;
@@ -499,7 +505,7 @@ export class FlowEngine {
       }
       const run = block.kind === 'release' && releaseCommand(this, project, train)
         ? releaseRuns(this, train).at(-1) ?? nextAttempt(this, train) : this.openRun({ train }, block);
-      const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId));
+      const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId), run, { train });
       if (!out || this.stopped) return;
       const now = this.db.getTrain(trainId);
       if (!now) return;
@@ -530,12 +536,52 @@ export class FlowEngine {
   }
 
   /** null: try later. A block that throws stops where it is. */
-  private async attempt(fn: () => Promise<Outcome>, again: () => unknown): Promise<Outcome | null> {
-    try { return await fn(); } catch (err) {
+  private async attempt(fn: () => Promise<Outcome>, again: () => unknown, run: Run, on: { task?: Task; train?: Train }): Promise<Outcome | null> {
+    try {
+      const out = await fn();
+      this.backOnline(run.id);
+      return out;
+    } catch (err) {
       if (this.stopped) return null;
-      if (err instanceof HostOfflineError) { this.later(OFFLINE_RETRY_MS, again); return null; }
+      if (err instanceof HostOfflineError) {
+        this.waitOffline(run.id, errorText(err), on);
+        this.later(this.options.offlineRetryMs ?? OFFLINE_RETRY_MS, again);
+        return null;
+      }
+      this.backOnline(run.id);
       return { do: 'stop', summary: errorText(err) };
     }
+  }
+
+  /** Retrying goes on by itself, but never silently. */
+  private waitOffline(runId: string, reason: string, on: { task?: Task; train?: Train }): void {
+    const summary = `${reason.trim().replace(/[：:]$/, '')}（正在自动重试）`;
+    const state = this.offline.get(runId) ?? { since: Date.now(), summary, told: false };
+    state.summary = summary;
+    this.offline.set(runId, state);
+    if (this.store.getRun(runId)?.summary !== summary) this.setRun(runId, { summary });
+    if (on.task) for (const x of this.laneItems(on.task)) if (x.status === 'doing') this.setItem(x.id, { note: summary.slice(0, 500) });
+    if (state.told || Date.now() - state.since < (this.options.offlineTellMs ?? OFFLINE_TELL_MS)) return;
+    state.told = true;
+    if (on.task && !this.cards({ taskId: on.task.id }).length) {
+      state.cardId = this.ask('lane_blocked', `执行机一直连不上：${on.task.title}`, on, { detail: summary }).id;
+    } else if (on.train) {
+      this.note(this.aboard(on.train).map((x) => x.session_id).find(Boolean) ?? null, `「${on.train.name}」在等执行机恢复：${summary}`, 'warn');
+    }
+  }
+
+  private backOnline(runId: string): void {
+    const state = this.offline.get(runId);
+    if (!state) return;
+    this.offline.delete(runId);
+    const run = this.store.getRun(runId);
+    if (run?.summary === state.summary) this.setRun(runId, { summary: null });
+    if (run?.task_id) {
+      const task = this.db.getTask(run.task_id);
+      if (task) for (const x of this.laneItems(task)) if (x.note === state.summary.slice(0, 500)) this.setItem(x.id, { note: null });
+    }
+    const card = state.cardId && this.db.resolveNeedsYou(state.cardId, { decision: 'accept' }, 'resolved');
+    if (card) this.ctx.sse.broadcast({ type: 'needs_you', data: card });
   }
 
   // ---- Stopping, repairing, retrying ----
@@ -578,6 +624,10 @@ export class FlowEngine {
     const task = this.db.getTask(taskId);
     if (!task) throw new Error('任务不存在');
     const block = this.blockOf(task);
+    if (LIVE.has(task.status) && this.store.listRuns({ taskId }).some((x) => this.offline.has(x.id))) {
+      void this.kickLane(taskId);
+      return task;
+    }
     const interrupted = LIVE.has(task.status) && block?.kind === 'develop' && this.cards({ taskId }).length > 0;
     if (!block || (LIVE.has(task.status) && !interrupted) || ABOARD.has(task.status) || task.status === 'done') {
       throw new Error('这条 lane 没有停下，不用重试');
