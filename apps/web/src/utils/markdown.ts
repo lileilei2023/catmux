@@ -131,7 +131,9 @@ function parse(lines: string[]): Block[] {
 export type Inline =
   | { type: 'text' | 'code'; text: string }
   | { type: 'strong' | 'em' | 'del'; children: Inline[] }
-  | { type: 'link'; href: string | null; children: Inline[] };
+  /** `to` is the target as written when it is not a web address: a file next to the text, perhaps. */
+  | { type: 'link'; href: string | null; to?: string; children: Inline[] }
+  | { type: 'image'; src: string; alt: string };
 
 const TOKENS: Array<[RegExp, (m: RegExpMatchArray) => Inline]> = [
   [/^(`+)(?!`)([\s\S]*?[^`])\1(?!`)/, m => ({ type: 'code', text: m[2].replace(/^ (.*\S.*) $/, '$1') })],
@@ -139,7 +141,8 @@ const TOKENS: Array<[RegExp, (m: RegExpMatchArray) => Inline]> = [
   [/^__(?=\S)([^_\n]*[^_\s])__(?![\p{L}\p{N}_])/u, m => ({ type: 'strong', children: parseInline(m[1]) })],
   [/^~~(?=\S)([^~\n]*[^~\s])~~/, m => ({ type: 'del', children: parseInline(m[1]) })],
   [/^\*(?=[^\s*])((?:`[^`]*`|[^*`\n])*?(?:`[^`]*`|[^*\s`]))\*(?!\*)/, m => ({ type: 'em', children: parseInline(m[1]) })],
-  [/^\[([^\]\n]+)\]\(<?([^\s()<>]+(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\)/, m => ({ type: 'link', href: /^https?:\/\//i.test(m[2]) ? m[2] : null, children: parseInline(m[1]) })],
+  [/^!\[([^\]\n]*)\]\(<?([^\s()<>]+(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\)/, m => ({ type: 'image', src: m[2], alt: m[1] })],
+  [/^\[((?:!\[[^\]\n]*\]\([^\s()]*\)|[^\]\n])+)\]\(<?([^\s()<>]+(?:\([^\s()]*\)[^\s()<>]*)*)>?(?:\s+"[^"]*")?\)/, m => ({ type: 'link', ...(/^https?:\/\//i.test(m[2]) ? { href: m[2] } : { href: null, to: m[2] }), children: parseInline(m[1]) })],
   [/^https?:\/\/[^\s<>"'`|，。；：！？、（）《》【】“”]+/, m => {
     const href = m[0].replace(/[.,;:!?*)\]]+$/, tail => (tail.startsWith(')') && m[0].includes('(') ? ')' : ''));
     m[0] = href;
@@ -154,7 +157,7 @@ export function parseInline(text: string): Inline[] {
   let i = 0;
   scan: while (i < text.length) {
     if (text[i] === '\\' && /[\\`*_~[\]()#|<>!-]/.test(text[i + 1] ?? '')) { plain += text[i + 1]; i += 2; continue; }
-    if ('`*_~[h'.includes(text[i])) {
+    if ('`*_~[!h'.includes(text[i])) {
       const wordBefore = /[\p{L}\p{N}_]$/u.test(text.slice(Math.max(0, i - 2), i));
       const rest = text.slice(i);
       for (const [re, make] of TOKENS) {
@@ -169,7 +172,7 @@ export function parseInline(text: string): Inline[] {
         continue scan;
       }
       // an unmatched run of the same mark is text as a whole
-      if (text[i] !== 'h' && text[i] !== '[') { const run = rest.match(/^(.)\1*/)![0]; plain += run; i += run.length; continue; }
+      if (!'h[!'.includes(text[i])) { const run = rest.match(/^(.)\1*/)![0]; plain += run; i += run.length; continue; }
     }
     plain += text[i++];
   }

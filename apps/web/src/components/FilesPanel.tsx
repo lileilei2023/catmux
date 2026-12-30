@@ -18,7 +18,7 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
   /** Changes when the chat moves between the main checkout and a worktree. */
   workspace?: string | null;
 }) {
-  const { showToast, insertIntoComposer, setFilePreview } = useRelay();
+  const { showToast, insertIntoComposer, openFilePreview } = useRelay();
   const { menu, openMenu, closeMenu } = useContextMenu();
   const [listings, setListings] = useState<Record<string, Listing>>({});
   const [open, setOpen] = useState<Record<string, boolean>>({});
@@ -59,13 +59,9 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
     for (const apply of await Promise.all(dirs.map(load))) apply();
   }
 
-  async function preview(path: string) {
+  function preview(path: string) {
     setSelected(path);
-    try {
-      setFilePreview(await requestJson(`/api/${scope}/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`));
-    } catch (err) {
-      showToast(`无法预览：${err instanceof Error ? err.message : String(err)}`);
-    }
+    void openFilePreview(id, path, scope);
   }
 
   const needle = query.trim().toLowerCase();
@@ -86,7 +82,7 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
       return [
         <button key={path} type="button" className={`tree-row ${selected === path ? 'sel' : ''}`} style={pad} title={path}
           aria-expanded={entry.directory ? !!open[path] : undefined}
-          onClick={() => void (entry.directory ? toggle(path) : preview(path))}
+          onClick={() => { if (entry.directory) void toggle(path); else preview(path); }}
           onContextMenu={e => openMenu(e, [
             { id: 'cite', label: '在对话中引用', icon: 'ArrowUpRight', onSelect: () => insertIntoComposer(`@${path} `, 'append') },
             { id: 'copy', label: '复制相对路径', icon: 'Copy', onSelect: async () => { showToast(await copyToClipboard(path) ? '已复制路径' : '复制失败'); } },

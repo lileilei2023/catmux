@@ -11,6 +11,7 @@ import {
 } from '@relay/shared';
 import { Icon } from './Icon';
 import { DiffBlock } from './Inspector';
+import { FilePreview } from './FilePreview';
 import {
   AGENT_META,
   ModelEffortPicker,
@@ -92,56 +93,7 @@ export function Modals() {
         />
       )}
 
-      {filePreview && (
-        <div
-          className="overlay"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setFilePreview(null);
-          }}
-        >
-          <section className="modal wide" role="dialog" aria-modal="true" aria-label="源码预览">
-            <div className="row spread modalhead">
-              <div className="cut">
-                <h2 className="cut">{filePreview.path}</h2>
-                {filePreview.truncated && (
-                  <small className="orange">文件较大，已截断预览</small>
-                )}
-              </div>
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn tiny"
-                  onClick={async () => {
-                    const ok = await copyToClipboard(filePreview.content);
-                    showToast(ok ? '文件内容已复制' : '复制失败');
-                  }}
-                >
-                  <Icon name="Copy" size={13} />
-                  复制
-                </button>
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label="关闭"
-                  onClick={() => setFilePreview(null)}
-                >
-                  <Icon name="X" size={17} />
-                </button>
-              </div>
-            </div>
-            <div className="editor" style={{ margin: 0 }}>
-              <pre style={{ maxHeight: '66vh', height: 'auto' }}>
-                {filePreview.content.replace(/\r\n/g, '\n').split('\n').map((line, i) => (
-                  <span key={i} className="editor-line-ctx">
-                    <span className="no">{i + 1}</span>
-                    {highlightCodeLine(line)}
-                  </span>
-                ))}
-              </pre>
-            </div>
-          </section>
-        </div>
-      )}
+      {filePreview && <FilePreview key={filePreview.raw_url ?? filePreview.path} file={filePreview} onClose={() => setFilePreview(null)} />}
 
       {expandedDiff && (
         <div
