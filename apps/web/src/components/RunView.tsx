@@ -6,7 +6,7 @@ import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
 import { foldLog } from '../utils/runLog';
 import { runTokens } from '../utils/timeline';
-import { AGENT_META } from './ModelEffortPicker';
+import { AGENT_META, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
@@ -28,7 +28,7 @@ export function RunMeta({ run }: { run: Run }) {
   const tokens = runTokens(run);
   return <span className="small">
     {[
-      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${run.model}` : ''),
+      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${getModelDisplayLabel(run.agent, run.model)}` : ''),
       run.ended_at && formatDuration(run.ended_at - run.started_at),
       tokens > 0 && `${formatTokens(tokens)} token`,
       run.cost_usd !== null && tokens > 0 && `约 $${run.cost_usd.toFixed(2)}`,

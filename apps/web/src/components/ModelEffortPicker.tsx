@@ -90,16 +90,20 @@ export function getDefaultModelForAgent(agent: AgentCli): string {
   return first?.id ?? AGENT_META[agent]?.defaultModel ?? 'opus';
 }
 
+function isModel(option: AgentModelOption, modelId: string): boolean {
+  return option.id === modelId || option.fullId === modelId;
+}
+
 export function getModelOption(
   agent?: AgentCli | null,
   modelId?: string | null,
 ): AgentModelOption | undefined {
   if (modelId) {
     const exact = AGENT_MODEL_CATALOG.find(
-      (m) => m.id === modelId && (!agent || m.agent === agent),
+      (m) => isModel(m, modelId) && (!agent || m.agent === agent),
     );
     if (exact) return exact;
-    const byIdOnly = AGENT_MODEL_CATALOG.find((m) => m.id === modelId);
+    const byIdOnly = AGENT_MODEL_CATALOG.find((m) => isModel(m, modelId));
     if (byIdOnly) return byIdOnly;
   }
   if (agent) {
@@ -114,7 +118,7 @@ export function getModelDisplayLabel(
 ): string {
   const trimmed = modelId?.trim();
   const opt = getModelOption(agent, trimmed);
-  if (opt && (!trimmed || opt.id === trimmed)) {
+  if (opt && (!trimmed || isModel(opt, trimmed))) {
     return opt.label;
   }
   if (trimmed) return trimmed;
@@ -322,6 +326,8 @@ export function ModelEffortPicker({
 }: ModelEffortPickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [showMore, setShowMore] = useState(false);
+  const [manualId, setManualId] = useState('');
   const [activeTab, setActiveTab] = useState<AgentCli>(value.agentCli);
   const [coords, setCoords] = useState<{
     top?: number;
@@ -333,6 +339,8 @@ export function ModelEffortPicker({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLButtonElement | null>(null);
 
   const normEffort = normalizeEffort(value.effort);
   const effortIndex = Math.max(
@@ -351,6 +359,18 @@ export function ModelEffortPicker({
       });
     }
   }, [open, value.agentCli]);
+
+  useEffect(() => {
+    setShowMore(false);
+    setManualId('');
+  }, [open, activeTab]);
+
+  useLayoutEffect(() => {
+    // The entry moves to the top, so that what it opened is in view.
+    if (showMore && listRef.current && moreRef.current) {
+      listRef.current.scrollTop = moreRef.current.offsetTop - listRef.current.offsetTop;
+    }
+  }, [showMore]);
 
   const updatePosition = useCallback(() => {
     const el = triggerRef.current;
@@ -431,7 +451,7 @@ export function ModelEffortPicker({
 
   const displayedModels = useMemo(() => {
     if (!isSearching) {
-      return AGENT_MODEL_CATALOG.filter((m) => m.agent === activeTab);
+      return AGENT_MODEL_CATALOG.filter((m) => m.agent === activeTab && !m.more);
     }
     const q = trimmedQuery.toLowerCase();
     return AGENT_MODEL_CATALOG.filter((m) => {
@@ -439,6 +459,7 @@ export function ModelEffortPicker({
       return (
         m.label.toLowerCase().includes(q) ||
         m.id.toLowerCase().includes(q) ||
+        (m.fullId?.toLowerCase().includes(q) ?? false) ||
         (m.description?.toLowerCase().includes(q) ?? false) ||
         m.agent.toLowerCase().includes(q) ||
         meta.label.toLowerCase().includes(q) ||
@@ -447,11 +468,21 @@ export function ModelEffortPicker({
     });
   }, [activeTab, isSearching, trimmedQuery]);
 
-  const hasExactIdMatch = useMemo(() => {
+  const hasExactMatch = useMemo(() => {
     if (!isSearching) return true;
     const q = trimmedQuery.toLowerCase();
-    return AGENT_MODEL_CATALOG.some((m) => m.id.toLowerCase() === q);
+    return AGENT_MODEL_CATALOG.some((m) => isModel(m, q) || m.label.toLowerCase() === q);
   }, [isSearching, trimmedQuery]);
+
+  const moreModels = AGENT_MODEL_CATALOG.filter((m) => m.agent === activeTab && m.more);
+  const isCurrent = (m: AgentModelOption) => value.agentCli === m.agent && isModel(m, value.model);
+  /** The model in use has no row of its own: it is typed in, or among the folded ones. */
+  const currentHidden =
+    !isSearching &&
+    value.agentCli === activeTab &&
+    Boolean(value.model) &&
+    ![...displayedModels, ...(showMore ? moreModels : [])].some(isCurrent);
+  const currentKnown = moreModels.find(isCurrent);
 
   const handleSelectModel = (agentCli: AgentCli, model: string) => {
     onChange({
@@ -468,12 +499,12 @@ export function ModelEffortPicker({
       if (!trimmedQuery) return;
       const exactMatch = displayedModels.find(
         (m) =>
-          m.id.toLowerCase() === trimmedQuery.toLowerCase() ||
+          isModel(m, trimmedQuery.toLowerCase()) ||
           m.label.toLowerCase() === trimmedQuery.toLowerCase(),
       );
       if (exactMatch) {
         handleSelectModel(exactMatch.agent, exactMatch.id);
-      } else if (displayedModels.length === 1 && hasExactIdMatch) {
+      } else if (displayedModels.length === 1 && hasExactMatch) {
         handleSelectModel(displayedModels[0].agent, displayedModels[0].id);
       } else {
         handleSelectModel(activeTab, trimmedQuery);
@@ -493,6 +524,28 @@ export function ModelEffortPicker({
       ...value,
       fastMode: !value.fastMode,
     });
+  };
+
+  const renderModel = (opt: AgentModelOption) => {
+    const isSelected = isCurrent(opt);
+    const note = opt.description ?? opt.id;
+    return (
+      <button
+        key={`${opt.agent}:${opt.id}`}
+        type="button"
+        role="option"
+        aria-selected={isSelected}
+        className={`mep-model-item ${isSelected ? 'selected' : ''}`}
+        title={opt.fullId ?? opt.id}
+        onClick={() => handleSelectModel(opt.agent, opt.id)}
+      >
+        <span className="mep-model-main">
+          {isSearching && <AgentIcon agent={opt.agent} size={15} />}
+          <span className="mep-model-label">{opt.label}</span>
+        </span>
+        <span className="mep-model-desc cut">{note}</span>
+      </button>
+    );
   };
 
   const popoverNode =
@@ -565,53 +618,78 @@ export function ModelEffortPicker({
                 })}
               </div>
 
-              <div className="mep-list" role="listbox" aria-label="模型列表">
-                {displayedModels.map((opt) => {
-                  const isSelected =
-                    value.agentCli === opt.agent && value.model === opt.id;
-                  return (
-                    <button
-                      key={`${opt.agent}:${opt.id}`}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={`mep-model-item ${isSelected ? 'selected' : ''}`}
-                      onClick={() => handleSelectModel(opt.agent, opt.id)}
-                    >
-                      <span className="mep-model-main">
-                        {isSearching && <AgentIcon agent={opt.agent} size={15} />}
-                        <span className="mep-model-label">{opt.label}</span>
-                      </span>
-                      {opt.description && (
-                        <span className="mep-model-desc cut">{opt.description}</span>
-                      )}
-                    </button>
-                  );
-                })}
+              {/* As tall as .mep-body may get: its grid row would grow past that and hide the rest. */}
+              <div ref={listRef} className="mep-list" style={{ maxHeight: 262 }} role="listbox" aria-label="模型列表">
+                {displayedModels.map(renderModel)}
 
-                {/* Show active custom model if user previously picked an arbitrary model ID under this tab */}
-                {!isSearching &&
-                  value.agentCli === activeTab &&
-                  value.model &&
-                  !AGENT_MODEL_CATALOG.some(
-                    (m) => m.agent === activeTab && m.id === value.model,
-                  ) && (
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected="true"
-                      className="mep-model-item selected"
-                      onClick={() => handleSelectModel(activeTab, value.model)}
-                    >
-                      <span className="mep-model-main">
-                        <span className="mep-model-label mono">{value.model}</span>
+                {currentHidden && (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected="true"
+                    className="mep-model-item selected"
+                    onClick={() => handleSelectModel(activeTab, value.model)}
+                  >
+                    <span className="mep-model-main">
+                      <span className={`mep-model-label ${currentKnown ? '' : 'mono'}`.trim()}>
+                        {currentKnown?.label ?? value.model}
                       </span>
-                      <span className="mep-model-desc">当前自定义模型</span>
-                    </button>
-                  )}
+                    </span>
+                    <span className="mep-model-desc">
+                      {currentKnown ? '当前模型' : '当前自定义模型'}
+                    </span>
+                  </button>
+                )}
+
+                {!isSearching && (
+                  <button
+                    ref={moreRef}
+                    type="button"
+                    className="mep-model-item mep-custom-entry"
+                    aria-expanded={showMore}
+                    onClick={() => setShowMore((v) => !v)}
+                  >
+                    <span className="mep-model-main">
+                      <Icon name={showMore ? 'ChevronDown' : 'ChevronRight'} size={14} />
+                      <span className="mep-model-label">更多模型</span>
+                    </span>
+                    <span className="mep-model-desc">
+                      {moreModels.length > 0 ? `${moreModels.length} 个，或手动输入` : '手动输入模型 ID'}
+                    </span>
+                  </button>
+                )}
+
+                {!isSearching && showMore && (
+                  <>
+                    <form
+                      className="mep-search"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const id = manualId.trim();
+                        if (id) handleSelectModel(activeTab, id);
+                      }}
+                    >
+                      <Icon name="Pencil" size={14} className="mep-search-icon" />
+                      <input
+                        type="text"
+                        value={manualId}
+                        onChange={(e) => setManualId(e.target.value)}
+                        placeholder="手动输入模型 ID"
+                        aria-label={`手动输入 ${AGENT_META[activeTab].label} 的模型 ID`}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                      />
+                      <button type="submit" className="btn tiny" disabled={!manualId.trim()}>
+                        使用
+                      </button>
+                    </form>
+                    {moreModels.map(renderModel)}
+                  </>
+                )}
 
                 {/* Direct custom model ID entry when searching */}
-                {isSearching && !hasExactIdMatch && (
+                {isSearching && !hasExactMatch && (
                   <button
                     type="button"
                     className="mep-model-item mep-custom-entry"
@@ -625,12 +703,6 @@ export function ModelEffortPicker({
                     </span>
                     <span className="mep-model-desc">回车选中</span>
                   </button>
-                )}
-
-                {!isSearching && activeTab === 'custom' && (
-                  <div className="mep-custom-hint">
-                    <span>在顶部搜索框直接输入任意模型 ID 并按 Enter 即可选中。</span>
-                  </div>
                 )}
 
                 {isSearching && displayedModels.length === 0 && (

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Options as SdkQueryOptions } from '@anthropic-ai/claude-agent-sdk';
+import { AGENT_MODEL_CATALOG } from '@relay/shared';
 import type {
   Artifact,
   CreateSessionResponse,
@@ -1133,5 +1134,29 @@ describe('BE-Core — 3: DELETE /api/projects/:id and DELETE /api/tasks/:id', ()
       url: `/api/projects/${project.id}`,
     });
     expect(delProjAgain.statusCode).toBe(404);
+  });
+});
+
+// ============================================================================
+// 4. Models
+// ============================================================================
+
+describe('BE-Core — 4: Models', () => {
+  it('starts a model from "more models" under its full id, and keeps the usual ones first', () => {
+    const claude = AGENT_MODEL_CATALOG.filter((m) => m.agent === 'claude');
+    expect(claude.filter((m) => !m.more).map((m) => m.id)).toEqual(['opus', 'fable', 'sonnet', 'haiku']);
+    const picked = claude.find((m) => m.label === 'Opus 5.5')!;
+    expect(picked.more).toBe(true);
+    const { args } = buildNativeAgentInvocation(
+      { sessionId: 's', cwd: '/w', agentCli: 'claude', model: picked.id }, 'new-id',
+    );
+    expect(args).toEqual(['--session-id', 'new-id', '--model', 'claude-opus-5-5']);
+
+    const names = AGENT_MODEL_CATALOG.flatMap((m) => [m.id, ...(m.fullId ? [m.fullId] : [])]);
+    expect(new Set(names).size).toBe(names.length);
+    // A usual model after one of the others could take over as the default of its agent.
+    for (const m of AGENT_MODEL_CATALOG) {
+      expect(AGENT_MODEL_CATALOG.find((x) => x.agent === m.agent)!.more).toBeUndefined();
+    }
   });
 });
