@@ -151,6 +151,7 @@ test('reconnect attaches an existing session only; disconnect never stops remote
   s.status='detached' // successful creation, not an unfinished creating record
   store.put(s);let inspectCalls=0,created=0
   service.call=async()=>{throw new Error('offline test must never execute SSH')}
+  service.bins={...service.bins,tssh:'/test/tssh'} // the PTY is fake; the machine need not have tssh
   service.inspect=async()=>{inspectCalls++;return {name:s.tmux}}
   service.create=async()=>{throw new Error('must not recreate agent')}
   let proc
