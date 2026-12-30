@@ -37,6 +37,14 @@ class PythonPty extends EventEmitter {
   send(event) { if (this.exited) throw new Error('终端已断开'); this.child.stdin.write(JSON.stringify(event) + '\n') }
   write(data) { this.send({ type: 'write', data: Buffer.from(data).toString('base64') }) }
   resize(cols, rows) { this.send({ type: 'resize', cols, rows }) }
-  kill() { if (!this.exited) { try { this.send({ type: 'close' }); this.child.stdin.end() } catch {} } }
+  kill() {
+    if (this.exited || this.closing) return
+    this.closing = true
+    try { this.send({ type: 'close' }); this.child.stdin.end() } catch {}
+    const terminate = setTimeout(() => { if (!this.exited) this.child.kill('SIGTERM') }, 2000)
+    const force = setTimeout(() => { if (!this.exited) this.child.kill('SIGKILL') }, 4000)
+    terminate.unref(); force.unref()
+    this.once('exit', () => { clearTimeout(terminate); clearTimeout(force) })
+  }
 }
 module.exports = { PythonPty }

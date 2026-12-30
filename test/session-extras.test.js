@@ -22,6 +22,14 @@ function ready(service, rows, extra = {}) {
   rows.set(s.id, s); return s
 }
 
+test('native Windows task creation is refused before any remote call or session write', async () => {
+  const { service, rows } = mockService()
+  service.hosts = async () => [{ alias: 'windows', platform: 'windows' }]
+  service.call = async () => { throw new Error('unexpected remote call') }
+  await assert.rejects(service.create({ host: 'windows', project: 'C:/work', tool: 'shell' }), /WSL\/Linux/)
+  assert.equal(rows.size, 0)
+})
+
 test('companion terminal: one shell per session in its directory, reused while alive, replaced when dead', async () => {
   const { service, rows } = mockService(), s = ready(service, rows, { cwd: '/Users/test/.local/share/ai-hub/worktrees/x', worktree: true })
   const calls = [], alive = new Map()
@@ -32,7 +40,8 @@ test('companion terminal: one shell per session in its directory, reused while a
     if (op === 'stop') { alive.delete(arg.tmux); return true }
     throw new Error('unexpected ' + op)
   }
-  const c = await service.companion(s.id)
+  const [c, concurrent] = await Promise.all([service.companion(s.id), service.companion(s.id)])
+  assert.equal(concurrent.id, c.id, 'concurrent opens create only one companion')
   assert.equal(c.companionOf, s.id); assert.equal(c.tool, 'shell'); assert.equal(c.worktree, false)
   assert.equal(c.cwd, s.cwd, 'opens in the session directory (the task worktree)')
   assert.equal(c.host, s.host); assert.match(c.tmux, /^aihub-[a-f0-9]{32}$/)
@@ -183,6 +192,12 @@ exec(compile(source,'real-revive-protocol','exec'))
     await until(() => lines().length === 2, 'claude resumed')
     assert.equal(lines()[1], `claude --dangerously-skip-permissions --resume ${sid}`)
     assert.equal(command(['display-message', '-p', '-t', '=' + claude.tmux + ':', '#{pane_current_path}']).stdout.trim(), project)
+    const pane = command(['display-message', '-p', '-t', '=' + claude.tmux + ':', '#{pane_id}']).stdout.trim()
+    command(['respawn-pane', '-k', '-t', pane, 'exit 0'])
+    await until(() => command(['display-message', '-p', '-t', pane, '#{pane_dead}']).stdout.trim() === '1', 'pane exited')
+    assert.equal(call('revive', claude).ok, true, 'revive last dead pane without restarting the tmux server')
+    assert.equal(command(['display-message', '-p', '-t', '=' + claude.tmux + ':', '#{pane_id}']).stdout.trim(), pane)
+    await until(() => lines().length === 3, 'dead pane resumed')
     // A worktree session owns its directory: the latest conversation there (follows /clear).
     const codex = session('codex', true); fs.writeFileSync(path.join(fixture, 'has-codex'), '')
     const tree = { ...codex, worktree: false }
@@ -232,7 +247,7 @@ test('tssh stuck reconnecting after a reboot is replaced; a recovered tssh is le
     const states = []; links.on('event', e => { if (e.type === 'state') states.push(e.status) })
     const wait = ms => new Promise(r => setTimeout(r, ms))
     await links.connect(s.id)
-    procs[0].emit('data', `\x1b]777;AIHUB_READY:${s.id}\x07`)
+    procs[0].emit('data', `\x1b]777;AIHUB_READY:${s.id}\x07\x1b[2J`)
     assert.equal(links.snapshot(s.id).status, 'connected')
     // A short network blip: tssh reports a failure, then tmux output resumes.
     procs[0].emit('data', 'Oops, looks like the connection to the server was lost, trying to reconnect...\r\nLast reconnect error: read auth packet failed: i/o timeout')
@@ -255,7 +270,7 @@ test('tssh stuck reconnecting after a reboot is replaced; a recovered tssh is le
     // "connection refused": tsshd is certainly gone, no need to wait.
     const t = ready(service, rows); alive = true
     await links.connect(t.id)
-    procs.at(-1).emit('data', `\x1b]777;AIHUB_READY:${t.id}\x07`)
+    procs.at(-1).emit('data', `\x1b]777;AIHUB_READY:${t.id}\x07\x1b[2J`)
     procs.at(-1).emit('data', 'Last reconnect error: read udp: connection refused')
     await wait(20)
     assert.equal(procs.at(-1).killed, true)

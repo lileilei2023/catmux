@@ -111,7 +111,7 @@ function newSession(opts) {
 function attachSpec(session, bins) {
   hostAlias(session.host)
   sessionId(session.id)
-  const ready = `printf '\\033]777;AIHUB_READY:${session.id}\\007'; `
+  const ready = `printf '\\033]777;AIHUB_CLIENT:${session.id}:%s\\007' "$$"; printf '\\033]777;AIHUB_READY:${session.id}\\007'; `
   if (session.mode === 'squad' || !session.tmux) throw new Error('Claude Squad 模式已移除；这条旧记录可以从列表移除')
   text(session.tmux, 'tmux 名称', 200)
   // Tell tmux what the browser terminal (xterm.js) supports: 'sync' makes tmux

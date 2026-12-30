@@ -5,21 +5,43 @@ const { PythonPty } = require('./web-pty')
 
 class RemoteConnections extends EventEmitter {
   constructor(service, createPty = (file, args) => new PythonPty(file, args)) {
-    super(); this.service = service; this.createPty = createPty; this.links = new Map(); this.shuttingDown = false
+    super(); this.service = service; this.createPty = createPty; this.links = new Map(); this.cleanups = new Set(); this.shuttingDown = false
   }
   state(id, status, detail = '') { this.emit('event', { type: 'state', id, status, detail }) }
   snapshot(id) { this.service.get(id); const l = this.links.get(id); return { data: l?.tail || '', status: l?.status || 'detached', detail: l?.detail || '' } }
   setState(id, link, status, detail = '') { link.status = status; link.detail = detail; this.state(id, status, detail) }
+  cleanupClient(id, link) {
+    const pid = link.remoteClientPid; link.remoteClientPid = null
+    if (!pid || !this.service.detachTerminalClients) return link.cleanup
+    link.cleanup = Promise.resolve(link.cleanup).then(() => this.service.detachTerminalClients(id, [pid])).catch(e => {
+      this.state(id, 'detached', `本机已断开，但远端客户端清理失败：${e.message}；可使用清理连接入口`)
+    })
+    const pendingCleanup = link.cleanup
+    this.cleanups.add(pendingCleanup)
+    pendingCleanup.finally(() => this.cleanups.delete(pendingCleanup))
+    return link.cleanup
+  }
   disconnect(id) {
     const link = this.links.get(id)
     if (link) {
       link.desired = false; link.generation++; clearTimeout(link.timer); clearTimeout(link.stable)
       try { link.proc?.kill() } catch {}
       link.proc = null; this.setState(id, link, 'detached', '只断开本机；远端 agent 保留')
+      this.cleanupClient(id, link)
     } else this.state(id, 'detached', '远端 agent 保留')
   }
-  async connect(id) {
+  async connect(id, { transport } = {}) {
     const record = this.service.get(id)
+    if (transport !== undefined) {
+      if (record.host === P.LOCAL || !['ssh', 'udp'].includes(transport)) throw new Error('远端连接方式只能选择 SSH TCP 或 tssh UDP')
+      if (transport === 'udp' && !this.service.bins.tssh) throw new Error('本机找不到 tssh，请选择 SSH TCP')
+      if (transport !== record.transport) {
+        this.disconnect(id)
+        this.service.store.put({ ...record, transport })
+        // Drop failed transport diagnostics, not the remote tmux history.
+        const previous = this.links.get(id); if (previous) previous.tail = ''
+      }
+    }
     // This runs only when the user explicitly connects a failed/partial record.
     // Reconcile its existing resources read-only; never retry create.
     if (['failed', 'creating'].includes(record.status)) {
@@ -31,12 +53,14 @@ class RemoteConnections extends EventEmitter {
     const tail = this.links.get(id)?.tail || ''
     const previous = this.links.get(id)
     this.disconnect(id)
-    const link = { desired: true, generation: 0, attempt: 0, cols: previous?.cols || 100, rows: previous?.rows || 28, proc: null, tail, status: 'connecting' }
+    const link = { desired: true, generation: 0, attempt: 0, cols: previous?.cols || 100, rows: previous?.rows || 28, proc: null, tail, cleanup: previous?.cleanup, status: 'connecting' }
     this.links.set(id, link); await this.attach(id, link); return true
   }
   async attach(id, link) {
     if (!link.desired || this.shuttingDown || this.links.get(id) !== link) return
     const generation = ++link.generation
+    await link.cleanup
+    if (!link.desired || generation !== link.generation) return
     this.setState(id, link, link.attempt ? 'reconnecting' : 'connecting')
     try {
       const s = this.service.get(id), info = await this.service.inspect(id)
@@ -46,7 +70,7 @@ class RemoteConnections extends EventEmitter {
       if (!spec.file) throw new Error('本机找不到所选 SSH/tssh 客户端')
       const proc = this.createPty(spec.file, spec.args)
       link.proc = proc
-      let handshake = '', confirmed = false, fatal = false
+      let handshake = '', clientMetadata = '', clientPid = null, shellReady = false, confirmed = false, fatal = false, fatalDetail = ''
       // tssh roams over UDP and retries on its own. After the device rebooted its
       // tsshd is gone and those retries never succeed ("read auth packet failed"):
       // take over, so a fresh check reattaches or reports the session missing.
@@ -57,6 +81,16 @@ class RemoteConnections extends EventEmitter {
         try { proc.kill() } catch {}
       }
       proc.on('data', data => {
+        if (!clientPid && !confirmed) {
+          const metadata = clientMetadata + data
+          clientMetadata = metadata.slice(-4096)
+          const client = new RegExp(`\\x1b\\]777;AIHUB_CLIENT:${id}:([0-9]+)\\x07`).exec(metadata)
+          if (client) {
+            clientPid = Number(client[1])
+            if (generation === link.generation) link.remoteClientPid = clientPid
+            else this.cleanupClient(id, { remoteClientPid: clientPid })
+          }
+        }
         if (generation !== link.generation) return
         if (s.transport === 'udp' && confirmed) {
           const now = Date.now()
@@ -79,9 +113,22 @@ class RemoteConnections extends EventEmitter {
           }
         }
         link.tail = (link.tail + data).slice(-128 * 1024)
-        handshake = (handshake + data).slice(-2048)
+        const startup = handshake + data
+        const readyMarker = `\x1b]777;AIHUB_READY:${id}\x07`, readyAt = startup.indexOf(readyMarker)
+        const screen = readyAt >= 0 ? startup.slice(readyAt + readyMarker.length) : (shellReady ? startup : '')
+        if (readyAt >= 0) shellReady = true
+        handshake = startup.slice(-2048)
         if (!confirmed && /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|unable to authenticate|ssh:.*Permission denied/i.test(handshake)) fatal = true
-        if (!confirmed && handshake.includes(`\x1b]777;AIHUB_READY:${id}\x07`)) {
+        const startupDiagnostic = (screen || startup).split(/\x1b\[[0-9;?]*[A-Za-z]/)[0]
+        if (!confirmed && /open terminal failed|not a terminal|terminal does not support|unknown terminal|missing or unsuitable terminal/i.test(startupDiagnostic)) {
+          fatal = true
+          fatalDetail = 'tmux 未能打开终端（TTY），已停止自动重试；远端会话保留。可右键会话选择「使用 SSH TCP 重新连接」。'
+          this.setState(id, link, 'blocked', fatalDetail)
+          proc.kill()
+        }
+        // The marker is emitted by the login shell BEFORE exec tmux. Wait for
+        // a terminal redraw too: the marker alone also precedes attach failures.
+        if (!confirmed && !fatal && shellReady && /\x1b\[[0-9;?]*[A-Za-z]/.test(screen)) {
           confirmed = true
           // Reattached after a drop: the screen still holds the old client's
           // output (and any reconnect notice); have tmux repaint it whole.
@@ -94,9 +141,10 @@ class RemoteConnections extends EventEmitter {
       proc.on('exit', ({ exitCode }) => {
         if (generation !== link.generation) return
         link.proc = null; clearTimeout(link.stable); clearTimeout(lost.timer); clearTimeout(lost.repaint)
+        this.cleanupClient(id, link)
         if (!link.desired || this.shuttingDown) return
         if (link.respawn) { const why = link.respawn; link.respawn = null; this.retry(id, link, why); return }
-        if (!exitCode || fatal) { link.desired = false; this.setState(id, link, fatal ? 'blocked' : 'detached', fatal ? '客户端校验/运行失败，停止自动重试' : '连接正常退出，远端会话保留'); return }
+        if (!exitCode || fatal) { link.desired = false; this.setState(id, link, fatal ? 'blocked' : 'detached', fatal ? (fatalDetail || '客户端校验/运行失败，停止自动重试') : '连接正常退出，远端会话保留'); return }
         this.retry(id, link, `连接进程退出 (${exitCode})`)
       })
       proc.resize(link.cols, link.rows)
@@ -139,6 +187,6 @@ class RemoteConnections extends EventEmitter {
     if (link) { link.cols = cols; link.rows = rows; link.proc?.resize(cols, rows) }
     return true
   }
-  close() { this.shuttingDown = true; for (const id of this.links.keys()) this.disconnect(id) }
+  async close() { this.shuttingDown = true; for (const id of this.links.keys()) this.disconnect(id); await Promise.all([...this.cleanups]) }
 }
 module.exports = { RemoteConnections }

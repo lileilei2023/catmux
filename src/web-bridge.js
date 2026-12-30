@@ -88,7 +88,10 @@
     info: () => invoke('info'), hosts: () => invoke('hosts'), probe: host => invoke('probe', { host }),
     sessions: () => invoke('sessions'), discover: host => invoke('discover', { host }),
     create: opts => invoke('create', opts), import: opts => invoke('import', opts),
-    connect: id => invoke('connect', { id }), revive: id => invoke('revive', { id }), disconnect: id => invoke('disconnect', { id }),
+    deviceSettings: () => invoke('device-settings'), saveDevice: opts => invoke('device-save', opts), testDevice: alias => invoke('device-test', { alias }),
+    createDeviceKey: confirmed => invoke('device-key-create', { confirmed }), deviceSetupScript: opts => invoke('device-setup-script', opts), importDeviceSetup: result => invoke('device-setup-import', { result }),
+    terminalClients: id => invoke('terminal-clients', { id }), detachTerminalClients: (id, pids) => invoke('detach-terminal-clients', { id, pids, confirmed: true }),
+    connect: (id, transport) => invoke('connect', { id, transport }), revive: id => invoke('revive', { id }), disconnect: id => invoke('disconnect', { id }),
     stop: id => confirmOperation(id, 'stop'), forget: id => confirmOperation(id, 'forget'),
     snapshot: id => invoke('snapshot', { id }), redraw: id => invoke('redraw', { id }),
     rename: (id, name, group) => invoke('rename', { id, name, group }),
@@ -137,7 +140,20 @@
       }, { once: true })
       picker.click()
     }),
-    copy: text => navigator.clipboard.writeText(text),
+    copy: async text => {
+      try { await navigator.clipboard.writeText(text); return } catch {}
+      const focused = document.activeElement, selection = window.getSelection()
+      const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange()) : []
+      const input = document.createElement('textarea'); input.value = text
+      input.style.cssText = 'position:fixed;left:-10000px;top:0'; document.body.append(input)
+      try {
+        input.select()
+        if (!document.execCommand('copy')) throw new Error('复制失败，请在右侧查看终端历史后选择文字复制')
+      } finally {
+        input.remove(); focused?.focus({ preventScroll: true })
+        if (selection) { selection.removeAllRanges(); for (const range of ranges) selection.addRange(range) }
+      }
+    },
     onEvent: cb => { subscribers.add(cb); if (!streamReady) { streamReady = true; events() }; return () => subscribers.delete(cb) }
   }
 })()

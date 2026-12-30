@@ -29,7 +29,12 @@ ${WORKSPACE}
 ${TASKS}
 def sessions():
     if not shutil.which('tmux'): return []
-    raw=run(['tmux','list-sessions','-F','#{session_name}\t#{session_attached}\t#{session_windows}'],False)
+    listed=subprocess.run(['tmux','list-sessions','-F','#{session_name}\t#{session_attached}\t#{session_windows}'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if listed.returncode:
+        diagnostic=listed.stderr.decode('utf-8','replace').strip()
+        if 'no server running' in diagnostic.lower() or 'No such file or directory' in diagnostic: return []
+        raise RuntimeError('tmux 查询失败（可能资源耗尽），不能据此认定会话不存在：'+diagnostic)
+    raw=listed.stdout.decode('utf-8','replace').strip()
     result=[]
     for line in raw.splitlines():
         cols=line.split('\t')
@@ -46,9 +51,9 @@ def launch_argv(arg, resume=False):
     # A worktree directory belongs to this session alone: "latest in this
     # directory" also follows a /clear. Shared directories use the fixed id.
     if tool=='codex': return ['codex','resume','--last']+extra
-    if tool=='claude': return ['claude']+extra+(['--resume',sid] if sid and not arg['worktree'] else ['--continue'])
+    if tool=='claude': return ['claude']+extra+(['--resume',sid] if sid and not arg.get('worktree',False) else ['--continue'])
     return None
-def start_tmux(arg, cwd, argv, fresh=None):
+def start_tmux(arg, cwd, argv, fresh=None, dead_pane=None):
     import shlex
     login='zsh' if sys.platform=='darwin' else 'bash'
     # Each argument shell-quoted: arguments never become shell syntax.
@@ -58,10 +63,24 @@ def start_tmux(arg, cwd, argv, fresh=None):
     # Resume; if it fails at once (nothing to resume yet), start a new conversation.
     else: launch='t=$(date +%s); '+q(argv)+'; r=$?; if [ $r -ne 0 ] && [ $(($(date +%s)-t)) -lt 15 ]; then printf "\\n[Catmux] 没有可接上的对话，已重新启动 agent\\n\\n"; exec '+q(fresh)+'; fi; exit $r'
     command='exec '+login+' -lc '+shlex.quote(launch)
-    run(['tmux','new-session','-d','-s',arg['tmux'],'-c',cwd,command,
+    if dead_pane:
+        # Keep the existing session/server: killing the last dead session and
+        # immediately starting another races tmux's server shutdown.
+        run(['tmux','respawn-pane','-t',dead_pane,'-c',cwd,command])
+        return
+    args=['tmux','new-session','-d','-s',arg['tmux'],'-c',cwd,command,
         ';','set-option','-w','-t',exact(arg['tmux'])+':','remain-on-exit','on',
         ';','set-option','-t',exact(arg['tmux'])+':','mouse','on',
-        ';','set-option','-t',exact(arg['tmux'])+':','history-limit','50000'])
+        ';','set-option','-t',exact(arg['tmux'])+':','history-limit','50000']
+    for attempt in range(3):
+        try:
+            run(args)
+            return
+        except RuntimeError as e:
+            if 'server exited unexpectedly' not in str(e) or attempt==2: raise
+            import time
+            time.sleep(0.2)
+            if any(s['name']==arg['tmux'] for s in sessions()): raise
 try:
     if op=='probe':
         result=dict(os=run(['uname','-s']),arch=run(['uname','-m']),home=os.path.expanduser('~'),
@@ -120,9 +139,8 @@ try:
         if not os.path.isdir(cwd): raise RuntimeError('会话目录已不存在（worktree 可能已被清理），无法恢复')
         if not shutil.which('tmux'): raise RuntimeError('登录 shell 找不到 tmux')
         if arg['tool']!='shell' and not shutil.which(arg['tool']): raise RuntimeError('登录 shell 找不到 '+arg['tool'])
-        if found: run(['tmux','kill-session','-t',exact(arg['tmux'])]) # only its own pane, already exited
         resume=launch_argv(arg,True)
-        start_tmux(arg,cwd,resume or launch_argv(arg),launch_argv(arg) if resume else None)
+        start_tmux(arg,cwd,resume or launch_argv(arg),launch_argv(arg) if resume else None,found['paneId'] if found else None)
         result=dict(resumed=bool(resume),replacedDead=bool(found))
     elif op=='inspect':
         found=[s for s in sessions() if s['name']==arg['tmux']]
@@ -157,6 +175,28 @@ try:
     elif op=='task-status': result=task_status(arg)
     elif op=='task-clean': result=task_clean(arg)
     elif op=='task-pr': result=task_pr(arg)
+    elif op in ('terminal-clients','detach-terminal-clients'):
+        import shlex, signal
+        # OS metadata works even when the tmux control socket is out of FDs.
+        # Only tmux ATTACH clients for this exact session, never servers/panes.
+        clients=[]
+        for line in run(['ps','-axo','pid=,uid=,comm=,args=']).splitlines():
+            parts=line.strip().split(None,3)
+            if len(parts)!=4 or not parts[0].isdigit() or parts[1]!=str(os.getuid()) or os.path.basename(parts[2])!='tmux': continue
+            try: argv=shlex.split(parts[3])
+            except ValueError: continue
+            if 'attach-session' not in argv or '-t' not in argv: continue
+            target=argv[argv.index('-t')+1] if argv.index('-t')+1<len(argv) else ''
+            if target not in (arg['tmux'],exact(arg['tmux'])): continue
+            clients.append(int(parts[0]))
+        if op=='terminal-clients': result=dict(pids=clients,count=len(clients))
+        else:
+            selected=set(arg.get('pids',[])); removed=[]
+            for pid in clients:
+                if pid in selected:
+                    try: os.kill(pid,signal.SIGHUP); removed.append(pid)
+                    except ProcessLookupError: pass
+            result=dict(disconnected=removed,count=len(removed))
     elif op=='capture':
         # Explicit user action only ("copy recent output"): plain text of this
         # session's own pane, soft-wrapped lines joined, bounded size.
@@ -357,12 +397,11 @@ class RemoteService {
   // Devices: this Mac first, then every Host from ~/.ssh/config (via tssh).
   async hosts() {
     const local = { alias: P.LOCAL, hostname: os.hostname().replace(/\.local$/, ''), user: os.userInfo().username, port: '', local: true }
-    if (!this.bins.tssh) return [local]
-    const r = await exec(this.bins.tssh, ['--list-hosts'])
-    if (r.code) return [local]
-    // tssh parses Include/Host patterns. Do not send private key paths or proxy commands to the renderer.
-    return [local, ...JSON.parse(r.out).map(h => ({ alias: h.Alias, hostname: h.Host, user: h.User, port: h.Port || '22' }))
-      .filter(h => /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(h.alias) && h.alias !== P.LOCAL)]
+    return [local, ...await this.deviceManager().hosts()]
+  }
+  deviceManager() {
+    this.devices ||= new (require('./ssh-devices').SSHDevices)({ run: exec, ssh: this.bins.ssh, tssh: this.bins.tssh })
+    return this.devices
   }
   async configured(host) {
     P.hostAlias(host)
@@ -448,6 +487,7 @@ class RemoteService {
     return this.homes.get(host) + value.slice(1)
   }
   async create(opts, internal = {}) {
+    if (opts?.host && opts.host !== P.LOCAL && (await this.hosts()).find(h => h.alias === opts.host)?.platform === 'windows') throw new Error('原生 Windows 仅支持 SSH 认证配置；Catmux 任务请连接 WSL/Linux')
     if (opts && typeof opts.project === 'string' && opts.host) opts = { ...opts, project: await this.expandHome(P.hostAlias(opts.host), opts.project.trim()) }
     // Worktree start branch / PR target: explicit choice, else the project's defaults.
     if (opts && opts.host && typeof opts.project === 'string' && opts.project.startsWith('/')) {
@@ -515,6 +555,13 @@ class RemoteService {
   // device, its own Catmux tmux session (survives disconnects like the agent).
   companions(id) { return this.list().filter(c => c.companionOf === id) }
   async companion(id) {
+    this.companionRequests ||= new Map()
+    if (this.companionRequests.has(id)) return this.companionRequests.get(id)
+    const pending = Promise.resolve().then(() => this.createCompanion(id))
+    this.companionRequests.set(id, pending)
+    try { return await pending } finally { this.companionRequests.delete(id) }
+  }
+  async createCompanion(id) {
     const s = this.get(id)
     if (s.companionOf) throw new Error('附属终端没有自己的附属终端')
     if (!s.cwd || ['failed', 'creating'].includes(s.status)) throw new Error('会话尚未就绪，不能打开终端')
@@ -566,6 +613,11 @@ class RemoteService {
     throw new Error('目录根选项无效')
   }
   async git(id, root) { const s = this.get(id); return this.call(s.host, 'git', this.root(s, root)) }
+  async terminalClients(id) { const s = this.get(id); return this.call(s.host, 'terminal-clients', { tmux: P.text(s.tmux, 'tmux 名称', 200) }) }
+  async detachTerminalClients(id, pids) {
+    if (!Array.isArray(pids) || pids.length > 256 || pids.some(p => !Number.isSafeInteger(p) || p < 2)) throw new Error('客户端列表无效')
+    const s = this.get(id); return this.call(s.host, 'detach-terminal-clients', { tmux: P.text(s.tmux, 'tmux 名称', 200), pids })
+  }
   async files(id, relative = '', root) { const s = this.get(id); return this.call(s.host, 'files', { ...this.root(s, root), path: P.workspacePath(relative, true) }) }
   async tree(id, paths, root, withGit = true, deep = false) {
     const s = this.get(id)

@@ -21,7 +21,7 @@ const FILES = new Map([
   ['/offline.html', ['web/offline.html', 'text/html; charset=utf-8']],
   ['/icons/icon-192.png', ['web/icon-192.png', 'image/png']],
   ['/icons/icon-512.png', ['web/icon-512.png', 'image/png']],
-  ...['web-bridge', 'remote-renderer', 'remote-workbench', 'remote-menu', 'remote-pathinput', 'remote-endtask', 'remote-single'].map(n => [`/src/${n}.js`, [`src/${n}.js`, JS]]),
+  ...['web-bridge', 'device-guide', 'remote-renderer', 'remote-workbench', 'remote-menu', 'remote-pathinput', 'remote-endtask', 'remote-single'].map(n => [`/src/${n}.js`, [`src/${n}.js`, JS]]),
   // Third-party front-end files are vendored (see web/vendor/LICENSES.md): no npm install needed.
   ['/vendor/xterm.js', ['web/vendor/xterm.js', JS]], ['/vendor/xterm.css', ['web/vendor/xterm.css', 'text/css; charset=utf-8']],
   ['/vendor/addon-fit.js', ['web/vendor/addon-fit.js', JS]], ['/vendor/addon-unicode11.js', ['web/vendor/addon-unicode11.js', JS]],
@@ -93,14 +93,38 @@ async function createWebServer(options = {}) {
   }
   // A session's right-hand shell ends with it: drop its local transport first.
   const dropCompanions = id => { for (const c of service.companions(id)) connections.disconnect(c.id) }
+  // Retain both success and failure: a failed remote call may already have created tmux/worktree.
+  const creations = new Map()
+  function createOnce(opts) {
+    if (!opts.requestId) return service.create(opts)
+    if (typeof opts.requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(opts.requestId)) throw error('创建请求标识无效', 400)
+    const { requestId, ...payload } = opts, signature = JSON.stringify(payload)
+    const previous = creations.get(requestId)
+    if (previous) {
+      if (previous.signature !== signature) throw error('该创建请求已提交，请关闭后重新打开新建任务窗口', 409)
+      return previous.promise
+    }
+    if (creations.size >= 10000) throw error('创建请求过多，请重启本机后端', 429)
+    const promise = Promise.resolve().then(() => service.create(payload))
+    creations.set(requestId, { signature, promise })
+    return promise
+  }
   const handlers = {
     info: () => ({ name: 'Catmux', version: VERSION, dataDir, tssh: !!service.bins.tssh, modelAccess: false, initialHost: '', initialProject: '' }),
     hosts: () => service.hosts(), sessions: () => service.list(),
+    'device-settings': () => service.deviceManager().settings(),
+    'device-save': opts => service.deviceManager().save(opts),
+    'device-test': ({ alias }) => service.deviceManager().test(alias),
+    'device-key-create': opts => service.deviceManager().createKey(opts),
+    'device-setup-script': opts => service.deviceManager().setupScript(opts),
+    'device-setup-import': opts => service.deviceManager().importSetup(opts),
     probe: ({ host }) => service.probe(host), discover: ({ host }) => service.remoteSessions(host),
-    create: opts => service.create(opts), import: opts => service.importSession(opts),
-    connect: ({ id }) => connections.connect(id), disconnect: ({ id }) => { service.get(id); connections.disconnect(id); return true },
+    create: createOnce, import: opts => service.importSession(opts),
+    connect: ({ id, transport }) => connections.connect(id, { transport }), disconnect: ({ id }) => { service.get(id); connections.disconnect(id); return true },
     revive: async ({ id }) => { connections.disconnect(id); const r = await service.revive(id); await connections.connect(id); return r },
     snapshot: ({ id }) => connections.snapshot(id), redraw: ({ id }) => connections.redraw(id),
+    'terminal-clients': ({ id }) => service.terminalClients(id),
+    'detach-terminal-clients': async ({ id, pids, confirmed }) => { if (confirmed !== true) throw error('请先确认断开这些终端客户端；任务保持运行', 403); connections.disconnect(id); return service.detachTerminalClients(id, pids) },
     write: ({ id, data }) => connections.write(id, data), resize: ({ id, cols, rows }) => connections.resize(id, cols, rows),
     git: ({ id, root }) => service.git(id, root), files: ({ id, path, root }) => service.files(id, path, root),
     tree: ({ id, paths, root, git, deep }) => service.tree(id, paths, root, git, deep),
@@ -213,7 +237,7 @@ async function createWebServer(options = {}) {
   origin = `http://127.0.0.1:${server.address().port}`
   return { server, service, store, connections, origin, async close() {
     if (closing) return; closing = true
-    connections.close(); for (const client of clients) client.end(); clients.clear()
+    await connections.close(); for (const client of clients) client.end(); clients.clear()
     server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)); store.close?.()
   } }
 }

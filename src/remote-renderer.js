@@ -33,7 +33,7 @@ function deviceLabel(alias) { return alias === LOCAL ? `本机 · ${hostInfo(LOC
 function fillHosts(select, preferred) {
   select.replaceChildren()
   if (!hosts.length) { const empty = node('option', '没有可用设备，请检查本机后端'); empty.value = ''; select.append(empty); return }
-  for (const h of hosts) { const opt = node('option', h.local ? `${deviceLabel(LOCAL)} · 本地终端` : `${h.alias} · ${h.user || ''}`); opt.value = h.alias; select.append(opt) }
+  for (const h of hosts) { const opt = node('option', h.local ? `${deviceLabel(LOCAL)} · 本地终端` : `${h.alias} · ${h.user || ''}${h.platform === 'windows' ? ' · Windows（仅SSH）' : ''}`); opt.value = h.alias; select.append(opt) }
   if (hosts.some(h => h.alias === preferred)) select.value = preferred
 }
 // Background sessions that produced real output since they were last viewed.
@@ -103,8 +103,10 @@ function sessionMenu(s) {
   return [
     { label: '打开', action: () => select(s.id) },
     { label: '连接', disabled: online || ['stopped'].includes(s.status), action: async () => { await select(s.id); if (!online) await hub.connect(s.id) } },
+    s.host !== LOCAL ? { label: '使用 SSH TCP 重新连接（不重建任务）', disabled: s.status === 'stopped', action: async () => { await hub.connect(s.id, 'ssh'); await reload(); await select(s.id) } } : null,
     { label: '恢复会话（重建 tmux 并接上原对话）', disabled: online || !revivable(s), action: async () => { await select(s.id); await reviveSession(s.id) } },
     { label: '断开（远端 agent 保留）', disabled: !online, action: () => hub.disconnect(s.id) },
+    { label: '检查 / 清理终端连接（保留任务）', action: async () => { const r = await hub.terminalClients(s.id); if (!r.count) { toast('没有找到该任务的终端客户端'); return } if (!window.confirm(`「${s.name}」有 ${r.count} 个终端连接。断开这些连接？其他正在查看此任务的窗口也会断开，但任务和 tmux 会话保持运行。`)) return; const result = await hub.detachTerminalClients(s.id, r.pids); toast(`已断开 ${result.count} 个终端连接；任务保留`); await reload() } },
     '-',
     { label: '重命名…', action: () => renameSession(s, 'name') },
     { label: '修改分组…', action: () => renameSession(s, 'group') },
@@ -167,6 +169,13 @@ function ensureTerminal(id, parent = $('terminal-deck')) {
   const fit = new FitAddon.FitAddon(); term.loadAddon(fit)
   try { term.loadAddon(new Unicode11Addon.Unicode11Addon()); term.unicode.activeVersion = '11' } catch {}
   term.open(el)
+  term.attachCustomKeyEventHandler(e => {
+    if ((e.metaKey || (e.ctrlKey && e.shiftKey)) && e.key.toLowerCase() === 'c' && term.hasSelection()) {
+      if (e.type === 'keydown') { e.preventDefault(); action(() => copyText(term.getSelection(), '选中文本')) }
+      return false
+    }
+    return true
+  })
   const item = { term, fit, el, restored: false, resizeTimer: null }; terminals.set(id, item)
   // OSC 52: tmux copy-mode (drag / y) sends the copied text here → Mac clipboard.
   // Ignored during history replay and for terminals not on screen.
@@ -177,7 +186,7 @@ function ensureTerminal(id, parent = $('terminal-deck')) {
       const bytes = Uint8Array.from(atob(payload), c => c.charCodeAt(0))
       if (bytes.length > 4 * 1024 * 1024) return true
       const text = new TextDecoder().decode(bytes)
-      navigator.clipboard.writeText(text).then(() => toast(`已复制到本机剪贴板（${text.length} 字）`), () => toast('浏览器拒绝写入剪贴板：请先点一下窗口再复制'))
+      hub.copy(text).then(() => toast(`已复制到本机剪贴板（${text.length} 字）`), e => toast(e.message))
     } catch {}
     return true
   })
@@ -386,13 +395,22 @@ function updateWorktreeHint() {
 }
 function updateTransport() {
   const sel = $('create-transport'), local = $('create-host').value === LOCAL
-  if (local === (sel.value === 'local')) return
+  const previous = sel.value, device = hostInfo($('create-host').value)
+  if (sel.dataset.host === $('create-host').value) return
+  sel.dataset.host = $('create-host').value
   sel.replaceChildren()
-  const options = local ? [['local', '本机直接运行 · 本地 tmux']] : [['udp', 'tssh UDP · 自动漫游'], ['ssh', 'SSH TCP · 明确选择']]
+  const options = local ? [['local', '本机直接运行 · 本地 tmux']] : [['ssh', 'SSH TCP · 通用连接'], ...(info?.tssh ? [['udp', 'tssh UDP · 自动漫游']] : [])]
   for (const [value, label] of options) { const o = node('option', label); o.value = value; sel.append(o) }
+  if (!local) sel.value = device?.transport || (info?.tssh && !device?.managed ? 'udp' : 'ssh')
+  if (!local && !device?.managed && previous === 'ssh') sel.value = 'ssh'
   sel.disabled = local
 }
 function showCreate(host) {
+  const requested = typeof host === 'string' ? host : $('host').value
+  if (hostInfo(requested)?.platform === 'windows') { toast('该设备是原生 Windows，仅支持 SSH 认证配置。Catmux 任务请连接 WSL/Linux 的 SSH 服务。'); return }
+  if (busy) return
+  $('create-submit').disabled = false
+  $('create-form').dataset.requestId = crypto.randomUUID()
   if (!initialized || !hosts.length) { toast('设备列表尚未就绪。请先检查本机后端并刷新 SSH 配置。'); return }
   fillHosts($('create-host'), typeof host === 'string' ? host : $('host').value || info?.initialHost)
   updateTransport()
@@ -490,9 +508,9 @@ function updateMode() {
   updateWorktreeHint()
 }
 async function create(event) {
-  event.preventDefault(); if (busy) return
+  event.preventDefault(); if (busy || $('create-submit').disabled || !$('create-dialog').open) return
   busy = true; $('create-submit').disabled = true; $('create-error').textContent = ''
-  const opts = { name: $('create-name').value.trim(), host: $('create-host').value, project: $('create-project').value.trim(),
+  const opts = { requestId: $('create-form').dataset.requestId, name: $('create-name').value.trim(), host: $('create-host').value, project: $('create-project').value.trim(),
     tool: $('create-tool').value, mode: 'direct', transport: $('create-transport').value,
     group: $('create-group').value.trim(), worktree: !$('create-worktree').disabled && $('create-worktree').checked }
   let launch = null
@@ -505,15 +523,17 @@ async function create(event) {
       opts.saveProjectDefaults = $('create-save-project').checked
     }
   }
+  let submitted = false
   try {
     if (launch && $('create-save-default').checked) launchConfig = await hub.setLaunchDefault(launch.tool, launch.preset, launch.extra)
+    submitted = true
     const s = await hub.create(opts); localStorage.setItem('last-project:' + s.host, s.project); rememberProject(s.host, s.project)
     await reload(); $('create-dialog').close(); await select(s.id); toast('Agent 已在远端创建；关闭本机窗口不会停止它')
   } catch (e) {
     $('create-error').textContent = `${e.message}\n创建可能已部分完成。请勿重复创建；点“取消”，选择左侧这条记录，再点“恢复并连接”。只核对并连接原会话，不重建 agent。`
     await reload()
   }
-  finally { busy = false; $('create-submit').disabled = false }
+  finally { busy = false; $('create-submit').disabled = submitted }
 }
 // Remote reads can take a while over a relayed connection: show that we are working.
 function waiting(el, text) {
@@ -754,7 +774,7 @@ async function init() {
   if (active && !sessions.has(active)) { active = null; $('welcome').hidden = false; updateToolbar() }
   if (!active) $('welcome').hidden = false
   document.body.classList.remove('booting'); updateToolbar()
-  if (!info.tssh) toast('本机缺少 tssh，仅本机终端可用；远端 UDP 连接需要安装 tssh')
+  if (!info.tssh) toast('本机未安装 tssh，可使用普通 SSH；UDP 漫游需安装 tssh')
   document.body.dataset.ready = 'true'
 }
 async function refreshHosts() {
@@ -763,7 +783,170 @@ async function refreshHosts() {
   fillHosts($('host'), preferred); fillHosts($('create-host'), preferred)
   $('host').disabled = !hosts.length
   for (const id of ['new-session','welcome-create','probe','discover']) $(id).disabled = !hosts.length
-  $('backend-status').textContent = hosts.length ? `本机后端已连接 · ${hosts.length} 个 SSH 别名` : 'SSH 配置中没有可用主机；创建已禁用'
+  $('backend-status').textContent = hosts.length ? `本机后端已连接 · ${hosts.filter(h => !h.local).length} 台远程设备` : 'SSH 配置中没有可用主机；创建已禁用'
   if (!initialized && info) initialized = true
 }
+// Device settings live on the local backend, never in browser localStorage.
+let deviceSettings = null, deviceSelected = null, deviceWorking = false, deviceDirty = false, bootstrapScript = null, bootstrapImported = null, devicePlatform = ''
+function deviceResult(message, state = '') { $('device-result').textContent = message; $('device-result').className = `device-result ${state}` }
+function currentDeviceGuide() {
+  return CatmuxDeviceGuide.build({ alias: $('device-alias').value, hostname: $('device-hostname').value, user: $('device-user').value, port: $('device-port').value,
+    identity: $('device-auth').value === 'key' ? $('device-identity').value.trim() : '', defaultKey: deviceSettings?.keys?.[0]?.path,
+    saved: !!deviceSelected && !deviceDirty, transport: $('device-transport').value })
+}
+function renderDeviceGuide() {
+  const guide = currentDeviceGuide(), box = $('device-guide-steps'); box.replaceChildren()
+  const step = ({ title, note, command }) => {
+    const section = node('section', null, 'device-guide-step'); section.append(node('h3', title), node('p', note))
+    if (command) {
+      const panel = node('div', null, 'device-guide-command'), copy = node('button', '复制命令'); copy.type = 'button'
+      copy.onclick = () => action(async () => { await hub.copy(command); toast('命令已复制，请在本机 Mac 的终端中执行') })
+      panel.append(node('pre', command), copy); section.append(panel)
+    } else section.append(node('p', '先填写有效的主机地址、用户名和端口，命令会自动生成。'))
+    return section
+  }
+  for (const s of guide.steps) box.append(step(s))
+  const fallback = node('details'), summary = node('summary', '没有 ssh-copy-id？展开备用命令')
+  fallback.append(summary, step({ title: '本机 Mac：备用公钥安装', note: '只传输 .pub 公钥并追加到远端 authorized_keys，不覆盖已有公钥。可能需要服务器密码；没有服务器登录权限时，将公钥交给管理员安装。', command: guide.fallback }))
+  box.append(fallback)
+}
+function fillDevice(p = null) {
+  devicePlatform = p?.platform || ''
+  if (!(bootstrapImported && p?.identity === bootstrapImported.identity && p?.user === bootstrapImported.user && bootstrapImported.addresses.includes(p?.hostname))) {
+    bootstrapImported = null; $('device-bootstrap-imported').hidden = true; $('device-bootstrap-confirm').checked = false
+  }
+  deviceSelected = p?.alias || null
+  deviceDirty = false
+  for (const [field, value] of Object.entries({ alias: p?.alias || '', hostname: p?.hostname || '', user: p?.user || '', port: p?.port || 22, identity: p?.identity || '', transport: p?.transport || 'ssh' })) $('device-' + field).value = value
+  $('device-alias').readOnly = !!p
+  $('device-auth').value = p?.identity ? 'key' : 'agent'; $('device-key-label').hidden = !p?.identity
+  $('device-command').value = ''; $('device-test').disabled = !p
+  deviceResult(p ? '编辑后保存再测试。别名不可改，已有任务会继续使用该设备。' : '填写配置并保存，设备会立即出现在下拉框。首次连接需要先核对主机指纹。')
+  renderDevices()
+  renderDeviceGuide()
+}
+function renderDevices() {
+  const list = $('device-list'); list.replaceChildren()
+  for (const h of hosts.filter(h => !h.local)) {
+    const p = deviceSettings.profiles.find(p => p.alias === h.alias)
+    const button = node('button', h.alias, 'device-entry'); button.type = 'button'; button.setAttribute('aria-pressed', String(deviceSelected === h.alias))
+    button.append(node('small', `${h.user || ''}@${h.hostname || ''} · ${p ? '页面管理' : 'SSH config'}`))
+    button.onclick = () => {
+      if (deviceWorking) return
+      if (p) fillDevice(p)
+      else { fillDevice(); deviceResult(`“${h.alias}”来自已有 SSH config。为保护原配置，页面不编辑它；可以添加另一个别名。`) }
+    }
+    list.append(button)
+  }
+  if (!list.children.length) list.append(node('p', '尚未添加远程设备', 'muted'))
+}
+async function openDevices() {
+  deviceSettings = await hub.deviceSettings(); await refreshHosts()
+  $('device-storage').textContent = `保存到 ${deviceSettings.file}，并在 ${deviceSettings.config} 顶部加入 Include。现有配置保持不变；首次修改已有 config 前会备份。`
+  $('device-keys').replaceChildren(...deviceSettings.keys.map(k => { const o = node('option', k.name); o.value = k.path; return o }))
+  $('device-transport').querySelector('[value=udp]').disabled = !deviceSettings.tssh
+  refreshBootstrapKeys()
+  fillDevice(); $('devices-dialog').showModal(); $('device-bootstrap-os').focus(); $('devices-dialog').scrollTop = 0
+}
+$('manage-devices').onclick = () => action(openDevices)
+$('devices-close').onclick = () => { if (!deviceWorking) $('devices-dialog').close() }
+$('devices-dialog').addEventListener('cancel', e => { if (deviceWorking) e.preventDefault() })
+$('device-new').onclick = () => { if (!deviceWorking) fillDevice() }
+$('device-auth').onchange = () => { $('device-key-label').hidden = $('device-auth').value !== 'key'; renderDeviceGuide() }
+$('device-form').addEventListener('input', e => { if (e.target.id.startsWith('device-bootstrap-')) return; deviceDirty = true; $('device-test').disabled = true; if (e.target.id !== 'device-command') renderDeviceGuide() })
+function refreshBootstrapKeys(preferred) {
+  const select = $('device-bootstrap-key'), previous = preferred || select.value
+  select.replaceChildren(...deviceSettings.keys.map(k => { const o = node('option', k.name); o.value = k.path; return o }))
+  if (!select.children.length) { const o = node('option', '没有密钥，请先新建或用终端生成'); o.value = ''; select.append(o) }
+  if ([...select.options].some(o => o.value === previous)) select.value = previous
+}
+function bootstrapStatus(message, state = '') { $('device-bootstrap-status').textContent = message; $('device-bootstrap-status').className = `device-result ${state}` }
+async function bootstrapOperation(fn) {
+  if (deviceWorking) return
+  await deviceOperation(async () => { try { await fn() } catch (e) { bootstrapStatus(e.message, 'error') } })
+}
+$('device-bootstrap-create-key').onclick = () => bootstrapOperation(async () => {
+  if (!window.confirm('生成 ~/.ssh/id_ed25519_catmux 专用密钥？它没有口令，私钥只保留本机 0600 文件。已有文件不会覆盖；需要口令保护请取消后在终端生成。')) return
+  bootstrapStatus('正在本机生成专用密钥…')
+  const r = await hub.createDeviceKey(true); deviceSettings = await hub.deviceSettings(); refreshBootstrapKeys(r.identity)
+  bootstrapStatus('专用密钥已生成并选中。下一步选择远端系统，生成脚本。', 'ok')
+})
+$('device-bootstrap-download').onclick = () => bootstrapOperation(async () => {
+  const identity = $('device-bootstrap-key').value
+  if (!identity) throw new Error('请先选择本机密钥，或点击“新建专用密钥”')
+  bootstrapStatus('正在读取所选 .pub 公钥并生成脚本（不读取私钥）…')
+  bootstrapScript = await hub.deviceSetupScript({ platform: $('device-bootstrap-os').value, identity })
+  const r = bootstrapScript, url = URL.createObjectURL(new Blob([r.script], { type: 'text/plain;charset=utf-8' })), link = node('a')
+  link.href = url; link.download = r.filename; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000)
+  $('device-bootstrap-generated').hidden = false
+  $('device-bootstrap-preview').textContent = r.script
+  $('device-bootstrap-run').textContent = r.platform === 'windows' ? `Unblock-File -LiteralPath .\\${r.filename}\n& .\\${r.filename}` : `bash ./${r.filename}`
+  $('device-bootstrap-instruction').textContent = `② 将 ${r.filename} 传到新设备，在文件所在目录执行下面的命令。${r.platform === 'windows' ? '使用目标 Windows 设备的管理员 PowerShell；执行前检查脚本。若策略阻止运行，请按组织策略处理，不要绕过。仅配置 SSH，任务需 WSL。' : '在远端以要登录的用户运行，不要 sudo bash；脚本会在需要安装或开启服务时单独请求确认。'} 授权公钥指纹：${r.fingerprint}`
+  bootstrapStatus('脚本已下载。执行后将完整结果块粘贴到步骤③。脚本配对信息有效24小时，重启后端后需重新生成。', 'ok')
+})
+$('device-bootstrap-copy-run').onclick = () => action(async () => { await hub.copy($('device-bootstrap-run').textContent); toast('已复制，请在目标设备的终端执行，不是在本机 Catmux 终端中执行') })
+$('device-bootstrap-import').onclick = () => bootstrapOperation(async () => {
+  const imported = await hub.importDeviceSetup($('device-bootstrap-result').value)
+  if (deviceSelected) throw new Error('请先点击“添加主机”，不要用新设备结果覆盖已有设备')
+  bootstrapImported = imported; devicePlatform = imported.platform
+  $('device-bootstrap-address').replaceChildren(...imported.addresses.map(address => { const o = node('option', address); o.value = address; return o }))
+  $('device-hostname').value = imported.addresses[0]; $('device-user').value = imported.user; $('device-port').value = imported.port
+  $('device-auth').value = 'key'; $('device-identity').value = imported.identity; $('device-key-label').hidden = false; $('device-transport').value = 'ssh'
+  if (!$('device-alias').value) $('device-alias').value = `${imported.platform}-${imported.addresses[0].replace(/[^A-Za-z0-9_.-]/g, '-')}`.slice(0,100)
+  $('device-bootstrap-confirm').checked = false; $('device-bootstrap-imported').hidden = false
+  $('device-bootstrap-fingerprints').textContent = `目标设备主机指纹（不是本机公钥指纹）：\n${imported.fingerprints.join('\n')}\n保存后首次连接时，只有 SSH 提示的指纹与此处某一项相同，才输入 yes。`
+  deviceDirty = true; $('device-test').disabled = true; renderDeviceGuide(); bootstrapStatus(imported.note, 'ok')
+})
+$('device-bootstrap-address').onchange = () => { $('device-hostname').value = $('device-bootstrap-address').value; deviceDirty = true; $('device-test').disabled = true; renderDeviceGuide() }
+$('device-guide-use').onclick = () => {
+  $('device-identity').value = currentDeviceGuide().key; $('device-auth').value = 'key'; $('device-key-label').hidden = false
+  deviceDirty = true; $('device-test').disabled = true; renderDeviceGuide(); deviceResult('已选择引导中的私钥。请先在终端完成准备命令，再点击保存。')
+}
+$('device-parse').onclick = () => {
+  try {
+    const argv = splitArgs($('device-command').value.trim())
+    if (argv.shift() !== 'ssh') throw new Error('请输入 ssh 用户@主机 [-p 端口] [-i 私钥路径]，不会执行命令')
+    let destination = '', port = '22', identity = ''
+    while (argv.length) {
+      const a = argv.shift()
+      if (a === '-p' || a === '-i') { const v = argv.shift(); if (!v) throw new Error('SSH 参数缺少值'); if (a === '-p') port = v; else identity = v }
+      else if (!destination && !a.startsWith('-')) destination = a
+      else throw new Error('这里只支持 -p 和 -i；跳板机等高级选项请配置 SSH config')
+    }
+    const m = /^([A-Za-z0-9_][A-Za-z0-9_.-]*)@(?:\[([0-9a-fA-F:]+)\]|([A-Za-z0-9][A-Za-z0-9.:%_-]*))$/.exec(destination)
+    if (!m || !/^\d+$/.test(port) || +port < 1 || +port > 65535) throw new Error('命令格式无效，例如 ssh ubuntu@192.168.1.10 -p 22')
+    $('device-user').value = m[1]; $('device-hostname').value = m[2] || m[3]; $('device-port').value = port
+    $('device-identity').value = identity; $('device-auth').value = identity ? 'key' : 'agent'; $('device-key-label').hidden = !identity
+    if (!$('device-alias').value) $('device-alias').value = (m[2] || m[3]).replace(/[:%]/g, '-')
+    deviceDirty = true; $('device-test').disabled = true; renderDeviceGuide(); deviceResult('已填入连接信息，请检查后保存。'); $('device-alias').focus()
+  } catch (e) { deviceResult(e.message, 'error') }
+}
+async function deviceOperation(fn) {
+  if (deviceWorking) return
+  deviceWorking = true
+  const controls = [...$('device-form').querySelectorAll('input,select,button'), $('device-new'), $('devices-close')]
+  const disabled = controls.map(c => c.disabled); controls.forEach(c => { c.disabled = true })
+  try { await fn() } catch (e) { deviceResult(e.message, 'error') }
+  finally { controls.forEach((c, i) => { c.disabled = disabled[i] }); deviceWorking = false; $('device-test').disabled = !deviceSelected || deviceDirty }
+}
+$('device-form').onsubmit = e => {
+  e.preventDefault()
+  deviceOperation(async () => {
+    const opts = Object.fromEntries(['alias','hostname','user','port','transport'].map(k => [k, $('device-' + k).value]))
+    if (bootstrapImported && !$('device-bootstrap-confirm').checked) throw new Error('请先确认结果中的主机指纹来源，再保存。首次 SSH 登录仍需核对指纹。')
+    if (devicePlatform) opts.platform = devicePlatform
+    opts.identity = $('device-auth').value === 'key' ? $('device-identity').value.trim() : ''
+    if ($('device-auth').value === 'key' && !opts.identity) throw new Error('请输入已有私钥文件路径')
+    if (deviceSelected) opts.originalAlias = deviceSelected
+    deviceResult('正在保存 SSH 配置…')
+    const p = await hub.saveDevice(opts)
+    deviceSettings = await hub.deviceSettings(); await refreshHosts(); $('host').value = p.alias; $('create-host').value = p.alias
+    delete $('create-transport').dataset.host; updateTransport(); fillDevice(p)
+    deviceResult(`已保存 ${p.alias}，设备下拉框已更新。可测试 SSH 连接；未知主机需先在终端运行 ssh ${p.alias} 并核对指纹。`, 'ok')
+  })
+}
+$('device-test').onclick = () => deviceOperation(async () => {
+  deviceResult('正在测试 SSH 认证与远端工具（不创建任务）…')
+  const r = await hub.testDevice(deviceSelected); deviceResult(`${r.note}\n${r.output}`, 'ok')
+})
 init().catch(e => { document.body.classList.remove('booting'); updateToolbar(); $('welcome').hidden = !!active; toast(`启动检查失败：${e.message}`); $('backend-status').textContent = e.message; document.body.dataset.ready = 'error' })

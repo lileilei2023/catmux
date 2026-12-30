@@ -39,6 +39,45 @@ test('Web server binds only IPv4 loopback and serves an actual backend host list
   const r=await f.api('hosts');assert.equal(r.status,200)
   const hosts=(await r.json()).data;assert.equal(hosts[0].alias,'macmini');assert(!JSON.stringify(hosts).includes('IdentityFile'))
 })
+test('creation request IDs coalesce concurrent and completed submissions', async t => {
+  const f = await fixture(t)
+  const opts = { requestId: '11111111-1111-4111-8111-111111111111', host: 'macmini', project: '/test/repo', tool: 'shell' }
+  const replies = await Promise.all([f.api('create', opts), f.api('create', opts)])
+  const records = await Promise.all(replies.map(r => r.json()))
+  assert.equal(records[0].data.id, records[1].data.id)
+  assert.equal((await (await f.api('create', opts)).json()).data.id, records[0].data.id)
+  assert.equal((await f.api('create', { ...opts, project: '/test/other' })).status, 409)
+  assert.equal((await (await f.api('sessions')).json()).data.length, 1)
+})
+test('device settings/save require authentication and operate only on isolated SSH config', async t => {
+  const f = await fixture(t)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'catmux-device-api-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const { SSHDevices } = require('../src/ssh-devices')
+  f.service.devices = new SSHDevices({ home: dir, ssh: '/usr/bin/ssh', run: async () => ({ code: 0, out: 'hostname example.com\nuser test\nport 22\n', err: '' }) })
+  const opts = { alias: 'api-device', hostname: '192.0.2.1', user: 'ubuntu' }
+  assert.equal((await f.api('device-save', opts, { 'X-AIHub-CSRF': 'wrong' })).status, 403)
+  assert(!fs.existsSync(path.join(dir, '.ssh')))
+  for (const endpoint of ['device-key-create', 'device-setup-script', 'device-setup-import']) {
+    assert.equal((await f.api(endpoint, { confirmed: true }, { 'X-AIHub-CSRF': 'wrong' })).status, 403)
+  }
+  assert(!fs.existsSync(path.join(dir, '.ssh')), 'unauthenticated bootstrap APIs never touch keys')
+  assert.equal((await f.api('device-save', opts)).status, 200)
+  const settings = (await (await f.api('device-settings')).json()).data
+  assert.equal(settings.profiles[0].alias, 'api-device')
+  assert.equal(settings.profiles[0].transport, 'ssh')
+  assert.equal((await fetch(f.origin + '/src/ssh-devices.js')).status, 404)
+})
+test('failed creation requests cannot create another partial session on retry', async t => {
+  const f = await fixture(t)
+  let calls = 0
+  f.service.call = async () => { calls++; throw new Error('server exited unexpectedly') }
+  const opts = { requestId: '22222222-2222-4222-8222-222222222222', host: 'macmini', project: '/test/repo', tool: 'shell' }
+  assert.equal((await f.api('create', opts)).status, 500)
+  assert.equal((await f.api('create', opts)).status, 500)
+  assert.equal(calls, 1)
+  assert.equal(f.store.list().length, 1)
+})
 test('unauthorized and cross-origin terminal/control requests are rejected', async t => {
   const f=await fixture(t)
   assert.equal((await fetch(f.origin+'/api/sessions',{method:'POST',headers:{'Content-Type':'application/json',Origin:f.origin},body:'{}'})).status,401)
@@ -117,6 +156,8 @@ test('reconnect attaches an existing session only; disconnect never stops remote
   let proc
   const links=new RemoteConnections(service,()=>{created++;proc=new EventEmitter();proc.resize=()=>{};proc.write=()=>{};proc.kill=()=>{};return proc})
   await links.connect(s.id);proc.emit('data',`\x1b]777;AIHUB_READY:${s.id}\x07`)
+  assert.equal(links.snapshot(s.id).status,'attached', 'shell marker alone does not prove tmux attached')
+  proc.emit('data','\x1b[2J\x1b[Htmux screen')
   assert.equal(links.snapshot(s.id).status,'connected')
   await links.connect(s.id);assert.equal(created,1)
   links.disconnect(s.id);assert.equal(store.get(s.id).tmux,s.tmux)
