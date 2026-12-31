@@ -128,10 +128,11 @@ export function PermissionPicker({
 
   const selectMode = useCallback(
     (mode: PermissionMode) => {
+      if (disabled || !options.some(option => option.mode === mode)) return;
       onChange(mode);
       setOpen(false);
     },
-    [onChange],
+    [disabled, onChange, options],
   );
 
   useEffect(() => {

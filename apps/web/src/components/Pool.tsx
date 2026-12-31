@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { PRIORITIES, PRIORITY_HINT, SOURCE_LABEL, canPlan, isTrustedItem, type Item, type ItemSource, type Priority, type PoolState, type Task } from '@relay/shared';
-import { createItem, getPool, startItems, syncIssues, updateItem } from '../api/flowApi';
+import { PRIORITIES, PRIORITY_HINT, SOURCE_LABEL, isTrustedItem, type Item, type ItemSource, type Priority, type PoolState, type Task } from '@relay/shared';
+import { createItem, getPool, syncIssues, updateItem } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatAgo } from '../utils/format';
@@ -28,11 +28,10 @@ function PrioritySelect({ item, onDone }: { item: Item; onDone: () => void }) {
 
 /** Everything written down and not started: typed in here, kept from a chat, or opened on GitHub. */
 export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectName: (id: string | null) => string | undefined }) {
-  const { activeProject, activeSession, projects, flowVersion, reloadHome, openItem, openSettings, showToast } = useRelay();
+  const { activeProject, draftPoolItems, projects, flowVersion, reloadHome, openItem, openSettings, showToast } = useRelay();
   const [text, setText] = useState('');
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [here, setHere] = useState(false);
-  const [busy, setBusy] = useState<'add' | 'start' | 'sync' | null>(null);
+  const [busy, setBusy] = useState<'add' | 'sync' | null>(null);
   const [filter, setFilter] = useState(kept);
   const [pool, setPool] = useState<PoolState | null>(null);
   const [planning, setPlanning] = useState<string[] | null>(null);
@@ -41,9 +40,6 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
   const lines = splitIntake(text);
   const shown = filterPool(todo, filter);
   const ids = shown.filter(e => e.item.project_id === project.id && picked.has(e.item.id)).map(e => e.item.id);
-  // Requirements from one chat go on in it.
-  const home = new Set(todo.filter(e => ids.includes(e.item.id)).map(e => e.item.session_id));
-  const canUseChat = !(home.size === 1 && !home.has(null)) && activeSession && activeSession.project_id === project.id && !activeSession.archived && canPlan(activeSession.agent_cli);
   const pick = (change: Partial<PoolFilter>) => setFilter(prev => (kept = { ...prev, ...change }));
 
   useEffect(() => {
@@ -116,18 +112,10 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
       <div className="row wrap intake-foot">
         {todo.length > 0 && <>
           {!ids.length ? <span className="small intake-hint">勾选后可以一起开始</span> : <button type="button" className="btn primary" disabled={busy !== null}
-            onClick={() => ids.length > 1 && !(here && canUseChat) ? setPlanning(ids) : void run('start', async () => {
-              await startItems(ids, here && canUseChat ? activeSession.id : undefined);
-              setPicked(new Set());
-              showToast(`已开始 ${ids.length} 项`);
-            })}>
-            <Icon name={busy === 'start' ? 'LoaderCircle' : 'Play'} size={13} className={busy === 'start' ? 'spin' : ''} />
-            {ids.length > 1 && !(here && canUseChat) ? `分组并开始这 ${ids.length} 项` : `开始这 ${ids.length} 项`}
+            onClick={() => { if (ids.length > 1) setPlanning(ids); else if (draftPoolItems([ids])) setPicked(new Set()); }}>
+            <Icon name="Play" size={13} />
+            {ids.length > 1 ? `分组并起草这 ${ids.length} 项` : '开始（先填入草稿）'}
           </button>}
-          {ids.length > 0 && canUseChat && <select aria-label="在哪里做" value={here ? 'here' : 'new'} onChange={e => setHere(e.target.value === 'here')}>
-            <option value="new">在新对话里做</option>
-            <option value="here">接着「{activeSession.title.slice(0, 18)}」做</option>
-          </select>}
         </>}
         <span className="row wrap push">
           <span className={`small ${sync?.error ? 'orange' : ''}`} title={sync?.error ?? undefined}>
@@ -141,7 +129,7 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
         </span>
       </div>
     </div>
-    {planning && <BatchDialog ids={planning} onClose={() => setPlanning(null)} onStarted={() => { setPlanning(null); setPicked(new Set()); void reloadHome(); }} />}
+    {planning && <BatchDialog ids={planning} onClose={() => setPlanning(null)} onDrafted={() => { setPlanning(null); setPicked(new Set()); }} />}
   </section>;
 }
 

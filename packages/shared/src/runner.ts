@@ -24,6 +24,8 @@ export interface StartSessionInput {
   effort?: EffortLevel;
   /** The device's model takes this effort: pass it on as it is. */
   effortChecked?: boolean;
+  /** This dispatch named a model; fail instead of switching to the device default. */
+  requireSelectedModel?: boolean;
   fastMode?: boolean;
   permissionMode?: PermissionMode;
   claudeSessionId?: string;

@@ -1,10 +1,12 @@
 import { useAttachments } from '../components/Attachments';
-import { createItem, listPipelines, listTasks } from '../api/flowApi';
+import { createItem, listPipelines, listTasks, startPoolDraft } from '../api/flowApi';
+import { errorText } from '../api/request';
 import type { FlowMode, Task } from '@relay/shared';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   normalizePermissionModeForAgent,
   BUILTIN_PIPELINES,
+  FLOW_AGENTS,
   canPlan,
   pipelineIdForTemplate,
   type AgentCli,
@@ -25,10 +27,10 @@ import {
   AGENT_META,
   AgentBadge,
   ModelEffortPicker,
-  choiceOf,
   getDefaultModelForAgent,
   getEffortLabel,
   getModelDisplayLabel,
+  modelUnavailable,
   modelsOn,
   normalizeEffort,
   onDevice,
@@ -38,6 +40,7 @@ import { PermissionPicker, getPermissionLabel } from '../components/PermissionPi
 import { useRelay } from '../store/RelayContext';
 import { flowOf, loadMessageMode, messageModes, saveMessageMode, type MessageMode } from '../utils/messageMode';
 import { useDeviceModels } from '../store/useDeviceModels';
+import { useChatDefaults } from '../store/useChatDefaults';
 
 type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
 
@@ -68,6 +71,10 @@ export function WorkbenchPage() {
     sendMessage,
     abortSession,
     composerDraftSeed,
+    poolDraft,
+    dismissPoolDraft,
+    retainPoolDraftGroups,
+    selectSession,
     suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
@@ -79,10 +86,16 @@ export function WorkbenchPage() {
 
   const [drafts, setDrafts] = useState(keptDrafts);
   keptDrafts = drafts;
-  const draftKey = activeSession?.id ?? 'project:' + activeProject?.id;
-  const draft = drafts[draftKey] ?? '';
+  const [poolGroup, setPoolGroup] = useState<{ key: string; index: number }>();
+  const [poolFailure, setPoolFailure] = useState<{ key: string; message: string }>();
+  const currentPoolGroup = poolDraft?.groups.find(group => poolGroup?.key === poolDraft.key && group.key === poolGroup.index)
+    ?? poolDraft?.groups[0];
+  const poolKey = (index: number) => `${poolDraft?.key}:${index}`;
+  const draftKey = currentPoolGroup ? poolKey(currentPoolGroup.key) : activeSession?.id ?? 'project:' + activeProject?.id;
+  const initialDraft = currentPoolGroup?.text ?? '';
+  const draft = drafts[draftKey] ?? initialDraft;
   function setDraft(value: string | ((prev: string) => string)) {
-    setDrafts(prev => ({ ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] ?? '') : value }));
+    setDrafts(prev => ({ ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] ?? initialDraft) : value }));
   }
   const [sending, setSending] = useState(false);
   const [switchingSession, setSwitchingSession] = useState(false);
@@ -175,36 +188,19 @@ export function WorkbenchPage() {
     return host?.default_agent ?? 'claude';
   }, [activeProject, remoteHosts]);
 
-  const { device } = useDeviceModels(hostId);
-  const [quickChoice, setQuickPicker] = useState<ModelEffortValue>(() => ({
-    agentCli: projectDefaultAgent,
-    model: getDefaultModelForAgent(projectDefaultAgent),
-    effort: 'default',
-    fastMode: false,
-  }));
+  const { device, busy: readingModels } = useDeviceModels(hostId);
+  const { model: quickChoice, setModel: saveQuickModel, permissionFor, setPermission: saveNewPermission } = useChatDefaults(projectDefaultAgent);
 
   const quickPicker = onDevice(quickChoice, device);
+  const quickModelMissing = modelUnavailable(quickPicker, device);
+  const quickModelError = quickModelMissing
+    ? `这台设备上的 ${AGENT_META[quickPicker.agentCli].label} 没有模型 ${quickPicker.model}，请重新选择。`
+    : null;
 
-  const [quickPerm, setQuickPerm] = useState<PermissionMode>('ask');
+  const quickPerm = permissionFor(quickPicker.agentCli);
 
-  useEffect(() => {
-    setQuickPicker((prev) =>
-      prev.agentCli === projectDefaultAgent
-        ? prev
-        : {
-            ...prev,
-            agentCli: projectDefaultAgent,
-            model: getDefaultModelForAgent(projectDefaultAgent),
-          },
-    );
-    setQuickPerm((prev) => normalizePermissionModeForAgent(projectDefaultAgent, prev));
-  }, [projectDefaultAgent]);
-
-  const handleQuickPickerChange = (next: ModelEffortValue) => {
-    setQuickPicker(choiceOf(next, device));
-    if (next.agentCli !== quickPicker.agentCli) {
-      setQuickPerm((prev) => normalizePermissionModeForAgent(next.agentCli, prev));
-    }
+  const handleQuickPickerChange = (next: ModelEffortValue, explicitModel?: boolean) => {
+    saveQuickModel(explicitModel ? next : { ...next, model: quickChoice.model });
   };
 
   const sessionConfig: ModelEffortValue | null = useMemo(() => {
@@ -245,9 +241,9 @@ export function WorkbenchPage() {
   const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
   const modeOptions = messageModes(autoFlow);
   const actions = <>
-    {attachments.picker}
-    {inChat && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
-    {target && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
+    {!poolDraft && attachments.picker}
+    {inChat && !poolDraft && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
+    {target && !poolDraft && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
       title="先记下来，不开始做；之后在主页勾选开始" onClick={() => void saveAsItem()}>存为需求</button>}
     <span className="push" />
   </>;
@@ -293,9 +289,38 @@ export function WorkbenchPage() {
   if (!activeSession) {
     const handleQuickStart = async () => {
       if (!activeProject || sending) return;
-      if (!draft.trim() && !attachments.hasFiles) return;
+      if (quickModelError) { showToast(quickModelError); return; }
+      if (readingModels && quickChoice.agentCli === 'codex' && quickChoice.model) return;
+      if (!poolDraft && !draft.trim() && !attachments.hasFiles) return;
       setSending(true);
       try {
+        if (poolDraft) {
+          if (!canPlan(quickPicker.agentCli)) {
+            setPoolFailure({ key: poolDraft.key, message: '需求池任务需要 Claude、Codex 或 Antigravity 来回报结果，请换一个执行器。' });
+            return;
+          }
+          setPoolFailure(undefined);
+          const result = await startPoolDraft({
+            groups: poolDraft.groups.map(group => ({
+              ids: group.items.map(item => item.id),
+              prompt: (drafts[poolKey(group.key)] ?? group.text).trim(),
+            })),
+            launch: {
+              agent_cli: quickPicker.agentCli, model: quickPicker.model || null, effort: quickPicker.effort,
+              fast_mode: quickPicker.fastMode, permission_mode: quickPerm,
+            },
+          });
+          if (result.failed.length) {
+            retainPoolDraftGroups(activeProject.id, poolDraft.key, result.failed.flatMap(group => group.ids));
+            setPoolFailure({ key: poolDraft.key, message: `部分没有开始：${result.failed.map(group => group.error).join('；')}` });
+          } else {
+            dismissPoolDraft(activeProject.id, poolDraft.key);
+            showToast(`已开始 ${poolDraft.groups.flatMap(group => group.items).length} 项`);
+            if (result.sessions[0]) selectSession(result.sessions[0].id);
+          }
+          void reloadHome();
+          return;
+        }
         const text = await attachments.prepare(draft.trim(), hostId);
         const created = await createSession({
           project_id: activeProject.id,
@@ -305,7 +330,8 @@ export function WorkbenchPage() {
           model: quickPicker.model || null,
           effort: quickPicker.effort,
           fast_mode: quickPicker.fastMode,
-          permission_mode: normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm),
+          require_selected_model: true,
+          permission_mode: quickPerm,
           prompt: text,
           flow,
         });
@@ -313,7 +339,10 @@ export function WorkbenchPage() {
           startedWith(created);
           clearSent();
         }
-      } catch (err) { showToast(String(err)); } finally {
+      } catch (err) {
+        if (poolDraft) setPoolFailure({ key: poolDraft.key, message: `需求未能全部开始：${errorText(err)}` });
+        else showToast(errorText(err));
+      } finally {
         setSending(false);
       }
     };
@@ -357,19 +386,32 @@ export function WorkbenchPage() {
           <div className="empty-workbench-head">
             <h3>{activeProject.name}</h3>
             <p className="small">
-              说说要改什么，发出去就开始。一次说好几条需求也可以。
+              {poolDraft ? '这是需求池草稿。可以修改内容；选好模型和权限后，发送才会开始。' : '说说要改什么，发出去就开始。一次说好几条需求也可以。'}
             </p>
           </div>
 
-          <div className="composer quick-composer" {...attachments.handlers}>
-            {preview}
+          <div className="composer quick-composer" {...(poolDraft ? {} : attachments.handlers)}>
+            {!poolDraft && preview}
+            {quickModelError && <div className="notice err" role="alert">{quickModelError}</div>}
+            {poolDraft && <div className="row wrap">
+              {poolDraft.groups.map((group, index) => <button type="button" className="btn tiny"
+                key={group.key} aria-pressed={currentPoolGroup?.key === group.key} disabled={busy}
+                onClick={() => { setPoolGroup({ key: poolDraft.key, index: group.key }); textareaRef.current?.focus(); }}>
+                {poolDraft.groups.length > 1 ? `对话 ${index + 1} · ` : ''}{group.items.map(item => `#${item.number}`).join('、')}
+              </button>)}
+              <button className="textbtn push" type="button" disabled={busy} onClick={() => dismissPoolDraft(activeProject.id, poolDraft.key)}>
+                取消需求池草稿
+              </button>
+            </div>}
+            {poolDraft && poolFailure?.key === poolDraft.key && <div className="notice err" role="alert">{poolFailure.message}</div>}
             <textarea
               ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleQuickKeyDown}
               placeholder={`给 ${AGENT_META[quickPicker.agentCli].label} 发消息…（回车发送，Shift+回车换行）`}
-              aria-label="输入首条指令创建新对话"
+              aria-label={poolDraft ? '编辑需求池草稿' : '输入首条指令创建新对话'}
+              disabled={Boolean(poolDraft && busy)}
               autoFocus
             />
             <div className="row bottom">
@@ -378,31 +420,34 @@ export function WorkbenchPage() {
                 value={quickPicker}
                 hostId={hostId}
                 onChange={handleQuickPickerChange}
+                agents={poolDraft ? FLOW_AGENTS : undefined}
+                disabled={busy}
                 align="up"
                 compact
               />
               <PermissionPicker
                 agentCli={quickPicker.agentCli}
-                value={normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm)}
-                onChange={setQuickPerm}
+                value={quickPerm}
+                onChange={value => saveNewPermission(quickPicker.agentCli, value)}
+                disabled={busy}
                 align="up"
                 compact
               />
 
-              <button
+              {!poolDraft && <button
                 type="button"
                 className="btn tiny"
                 onClick={() => setNewSessionModalOpen(true)}
               >
                 <Icon name="SlidersHorizontal" size={12} />
                 高级配置
-              </button>
+              </button>}
               <button
                 type="button"
                 className="icon send"
-                aria-label="创建并发送"
-                title="创建并发送 (Enter)"
-                disabled={(!draft.trim() && !attachments.hasFiles) || busy}
+                aria-label={poolDraft ? '发送全部草稿组' : '创建并发送'}
+                title={poolDraft ? '发送全部草稿组 (Enter)' : '创建并发送 (Enter)'}
+                disabled={(!poolDraft && !draft.trim() && !attachments.hasFiles) || busy || quickModelMissing || (readingModels && quickChoice.agentCli === 'codex' && !!quickChoice.model)}
                 onClick={() => void handleQuickStart()}
               >
                 <Icon name="ArrowUp" size={17} />
@@ -462,7 +507,7 @@ export function WorkbenchPage() {
   const effectivePicker: ModelEffortValue = pendingSwitch ?? sessionPicker;
   const sessionPermissionMode: PermissionMode = normalizePermissionModeForAgent(
     effectivePicker.agentCli,
-    pendingPermission ?? activeSession.permission_mode ?? 'ask',
+    pendingPermission ?? (pendingSwitch ? permissionFor(pendingSwitch.agentCli) : activeSession.permission_mode) ?? 'ask',
   );
 
   /** One request at a time per chat; what is picked meanwhile goes out together afterwards. */
@@ -504,12 +549,7 @@ export function WorkbenchPage() {
   const handleSessionPickerChange = (next: ModelEffortValue) => {
     if (next.agentCli !== sessionPicker.agentCli) {
       setPendingSwitch(next);
-      setPendingPermission((prev) =>
-        normalizePermissionModeForAgent(
-          next.agentCli,
-          prev ?? activeSession.permission_mode ?? 'ask',
-        ),
-      );
+      if (next.agentCli !== pendingSwitch?.agentCli) setPendingPermission(null);
       return;
     }
     if (pendingSwitch) {
@@ -562,6 +602,7 @@ export function WorkbenchPage() {
         runner_mode: pendingSwitch.agentCli !== 'claude' ? 'native' : activeSession.runner_mode,
         agent_cli: pendingSwitch.agentCli,
         model: pendingSwitch.model || null,
+        require_selected_model: true,
         effort: pendingSwitch.effort,
         fast_mode: pendingSwitch.fastMode,
         permission_mode: sessionPermissionMode,
@@ -571,6 +612,8 @@ export function WorkbenchPage() {
         flow,
       });
       if (created) {
+        saveQuickModel(pendingSwitch);
+        if (pendingPermission) saveNewPermission(pendingSwitch.agentCli, pendingPermission);
         startedWith(created);
         if (initialPrompt) clearSent();
         setPendingSwitch(null);

@@ -105,18 +105,17 @@ export function modelsOn(device: DeviceModels | null, agent: AgentCli): AgentMod
   };
 }
 
-/** A choice for a new chat in terms of this device: nothing that it does not have. */
+/** Keep an explicit choice visible even when it is missing, so it cannot silently launch another model. */
 export function onDevice(value: ModelEffortValue, device: DeviceModels | null): ModelEffortValue {
-  if (value.agentCli !== 'codex') return value;
-  const list = modelsOn(device, 'codex');
-  const model = (list.detected && value.model ? deviceModel(list, value.model) : value.model)
-    || list.current || (list.detected ? list.models[0].id : '');
-  return { ...value, model, effort: fitEffort(value.effort, list.models.find((m) => m.id === model)?.efforts) };
+  const list = modelsOn(device, value.agentCli);
+  if (!list.detected || (!value.model && value.agentCli !== 'codex')) return value;
+  const model = value.model ? deviceModel(list, value.model) ?? value.model : list.current ?? list.models[0]?.id ?? '';
+  return { ...value, model, effort: fitEffort(value.effort, list.models.find(m => isModel(m, model))?.efforts) };
 }
 
-/** What to remember of a pick: the device's own model stays "whatever is set there", also on the next device. */
-export function choiceOf(value: ModelEffortValue, device: DeviceModels | null): ModelEffortValue {
-  return value.agentCli === 'codex' && value.model === onDevice({ ...value, model: '' }, device).model ? { ...value, model: '' } : value;
+export function modelUnavailable(value: ModelEffortValue, device: DeviceModels | null): boolean {
+  const list = modelsOn(device, value.agentCli);
+  return Boolean(value.model && list.detected && !deviceModel(list, value.model) && !list.models.some(m => isModel(m, value.model)));
 }
 
 /** The steps to choose from: what the model takes, as far as the device said. */
@@ -345,7 +344,8 @@ export function AgentBadge({
 
 export interface ModelEffortPickerProps {
   value: ModelEffortValue;
-  onChange: (next: ModelEffortValue) => void;
+  onChange: (next: ModelEffortValue, explicitModel?: boolean) => void;
+  agents?: readonly AgentCli[];
   /** Where it will run; null is the machine Relay is on. */
   hostId: string | null | undefined;
   align?: 'up' | 'down';
@@ -358,6 +358,7 @@ export interface ModelEffortPickerProps {
 export function ModelEffortPicker({
   value,
   onChange,
+  agents = AGENT_ORDER,
   hostId,
   align = 'down',
   compact = false,
@@ -386,7 +387,7 @@ export function ModelEffortPicker({
   const { device, busy: reading, reload } = useDeviceModels(hostId);
   const own = modelsOn(device, value.agentCli);
   const tab = modelsOn(device, activeTab);
-  const all = useMemo(() => AGENT_ORDER.flatMap((agent) => modelsOn(device, agent).models), [device]);
+  const all = useMemo(() => agents.flatMap((agent) => modelsOn(device, agent).models), [device, agents]);
 
   const normEffort = normalizeEffort(value.effort);
   const steps = effortSteps(own.models.find((m) => isModel(m, value.model))?.efforts, normEffort);
@@ -540,7 +541,7 @@ export function ModelEffortPicker({
       agentCli,
       model,
       effort: fitEffort(value.effort, modelsOn(device, agentCli).models.find((m) => m.id === model)?.efforts),
-    });
+    }, true);
     setOpen(false);
   };
 
@@ -646,7 +647,7 @@ export function ModelEffortPicker({
             {/* Middle Body: Left Agent Rail + Right Model List */}
             <div className="mep-body">
               <div className="mep-rail" role="tablist" aria-label="智能体列表">
-                {AGENT_ORDER.map((agent) => {
+                {agents.map((agent) => {
                   const isTabActive = !isSearching && activeTab === agent;
                   const isCurrentAgent = value.agentCli === agent;
                   return (

@@ -392,6 +392,9 @@ export class RouteContext {
     if ((input.agentCli ?? input.remoteHost?.default_agent) !== 'codex' || (!model && effort === 'default')) return input;
     const fitted = await this.tools.fitCodex(input.remoteHost ?? null, model, effort);
     if (!fitted) return input;
+    if (fitted.missing && input.requireSelectedModel) {
+      throw new Error(`这台设备上的 Codex 没有模型 ${model}，请换一个`);
+    }
     const chat = this.db.getSession(input.sessionId);
     if (chat && ((chat.model ?? null) !== fitted.model || (chat.effort ?? 'default') !== fitted.effort)) {
       const data = this.db.updateSession(chat.id, { model: fitted.model, effort: fitted.effort });

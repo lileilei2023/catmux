@@ -1,14 +1,7 @@
 import { useAttachments } from './Attachments';
 import { RemotePathField } from './RemotePathField';
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import {
-  normalizePermissionModeForAgent,
-  type AgentCli,
-  type PermissionMode,
-  type RemoteHost,
-  type RunnerMode,
-  type Session,
-} from '@relay/shared';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import type { RemoteHost, RunnerMode, Session } from '@relay/shared';
 import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
 import { DiffBlock } from './DiffBlock';
@@ -16,13 +9,12 @@ import { FilePreview } from './FilePreview';
 import {
   AGENT_META,
   ModelEffortPicker,
-  choiceOf,
-  getDefaultModelForAgent,
+  modelUnavailable,
   onDevice,
-  type ModelEffortValue,
 } from './ModelEffortPicker';
 import { PermissionPicker } from './PermissionPicker';
 import { useDeviceModels } from '../store/useDeviceModels';
+import { useChatDefaults } from '../store/useChatDefaults';
 import { useRelay } from '../store/RelayContext';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 
@@ -348,20 +340,13 @@ function NewSessionModal({
   const attachments = useAttachments(projectId + resolvedRemoteHostId, submitting, setPrompt);
   const resolvedHost = resolvedRemoteHostId ? hostById.get(resolvedRemoteHostId) ?? null : null;
 
-  const [pickerValue, setPickerValue] = useState<ModelEffortValue>(() => {
-    const initialAgent: AgentCli = resolvedHost?.default_agent ?? 'claude';
-    return {
-      agentCli: initialAgent,
-      model: getDefaultModelForAgent(initialAgent),
-      effort: 'default',
-      fastMode: false,
-    };
-  });
-
-  const { device } = useDeviceModels(resolvedRemoteHostId);
+  const { model: pickerValue, setModel: setPickerValue, permissionFor, setPermission } = useChatDefaults(resolvedHost?.default_agent ?? 'claude');
+  const { device, busy: readingModels } = useDeviceModels(resolvedRemoteHostId);
   const picked = onDevice(pickerValue, device);
+  const modelMissing = modelUnavailable(picked, device);
+  const modelError = modelMissing ? `这台设备上的 ${AGENT_META[picked.agentCli].label} 没有模型 ${picked.model}，请重新选择。` : null;
 
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask');
+  const permissionMode = permissionFor(pickerValue.agentCli);
 
   const apiSdkDisabled =
     !apiSdkAvailable || Boolean(resolvedRemoteHostId) || pickerValue.agentCli !== 'claude';
@@ -371,29 +356,6 @@ function NewSessionModal({
       setRunnerMode('native');
     }
   }, [apiSdkDisabled, runnerMode]);
-
-  useEffect(() => {
-    setPermissionMode((prev) => normalizePermissionModeForAgent(pickerValue.agentCli, prev));
-  }, [pickerValue.agentCli]);
-
-  const lastSyncedHostIdRef = useRef<string | null>(resolvedRemoteHostId);
-
-  useEffect(() => {
-    if (lastSyncedHostIdRef.current === resolvedRemoteHostId) return;
-    lastSyncedHostIdRef.current = resolvedRemoteHostId;
-    if (resolvedHost?.default_agent) {
-      const nextAgent = resolvedHost.default_agent;
-      setPickerValue((prev) =>
-        prev.agentCli === nextAgent
-          ? prev
-          : {
-              ...prev,
-              agentCli: nextAgent,
-              model: getDefaultModelForAgent(nextAgent),
-            },
-      );
-    }
-  }, [resolvedRemoteHostId, resolvedHost]);
 
   const handleDeviceChange = (next: string) => {
     setDeviceChoice(next);
@@ -413,6 +375,8 @@ function NewSessionModal({
       showToast('请先添加一个项目');
       return;
     }
+    if (modelError) { showToast(modelError); return; }
+    if (readingModels && pickerValue.agentCli === 'codex' && pickerValue.model) return;
     setSubmitting(true);
     try {
       await onCreate({
@@ -424,7 +388,8 @@ function NewSessionModal({
         model: picked.model || null,
         effort: picked.effort,
         fast_mode: pickerValue.fastMode,
-        permission_mode: normalizePermissionModeForAgent(pickerValue.agentCli, permissionMode),
+        require_selected_model: true,
+        permission_mode: permissionMode,
         group_name: groupName.trim() || null,
         prompt: await attachments.prepare(prompt.trim(), resolvedRemoteHostId) || undefined,
       });
@@ -542,27 +507,25 @@ function NewSessionModal({
           <div className="field-block">
             <div className="row spread">
               <span className="field-label">智能体 · 模型与推理力度</span>
-              {resolvedHost?.default_agent && (
-                <small className="muted">
-                  已同步 {resolvedHost.name} 默认（{AGENT_META[resolvedHost.default_agent].shortLabel}）
-                </small>
-              )}
             </div>
             <ModelEffortPicker
               value={picked}
               hostId={resolvedRemoteHostId}
-              onChange={(next) => setPickerValue(choiceOf(next, device))}
+              onChange={(next, explicitModel) => setPickerValue(explicitModel ? next : { ...next, model: pickerValue.model })}
+              disabled={submitting}
               align="down"
               fullWidth
             />
+            {modelError && <div className="notice err" role="alert">{modelError}</div>}
           </div>
 
           <div className="field-block">
             <span className="field-label">权限等级（适配 {AGENT_META[pickerValue.agentCli].label}）</span>
             <PermissionPicker
               agentCli={pickerValue.agentCli}
-              value={normalizePermissionModeForAgent(pickerValue.agentCli, permissionMode)}
-              onChange={setPermissionMode}
+              value={permissionMode}
+              onChange={value => setPermission(pickerValue.agentCli, value)}
+              disabled={submitting}
               align="down"
               fullWidth
             />
@@ -624,7 +587,7 @@ function NewSessionModal({
             <button type="button" className="btn" onClick={onClose}>
               取消
             </button>
-            <button type="submit" className="btn primary" disabled={submitting || !projectId}>
+            <button type="submit" className="btn primary" disabled={submitting || !projectId || modelMissing || (readingModels && pickerValue.agentCli === 'codex' && !!pickerValue.model)}>
               <Icon name="Plus" size={15} />
               {submitting ? '创建中…' : prompt.trim() ? '新建并发送' : '新建空会话'}
             </button>
