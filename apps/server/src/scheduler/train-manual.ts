@@ -1,9 +1,9 @@
-// What a person does to a train by hand: take a lane off, or call the whole
-// train off. Everything that can fail is worked out in the object store first.
+// What a person does to a train by hand: take a lane off, call the whole train
+// off, or take back what it merged. Everything that can fail is worked out in the object store first.
 // Then what is about to happen is written down, so that a restart finishes it,
 // and only after that a branch or a pull request is touched.
 
-import type { EjectResult, Project, Task, Train, TrainCommit, TrainManual } from '@relay/shared';
+import type { EjectResult, Item, Project, RevertResult, Task, Train, TrainCommit, TrainManual, TrainManualLane } from '@relay/shared';
 import {
   closePullRequest, commitTree, execGit, execGitOrThrow, isAncestor, moveBranch, resolveBaseRef, revParse, transplant, treeOf, trialMerge, viewPullRequest,
 } from '../git/index.js';
@@ -47,9 +47,9 @@ export const heldTrain = (e: FlowEngine, train: Train): boolean => Boolean(opera
 
 const EJECTED = 'eject';
 
-/** Taking a lane off is a change nobody has said "go" to, also where the pipeline never asks. */
+/** Taking a lane off, or code back, is a change nobody has said "go" to, also where the pipeline never asks. */
 export function asksAgain(e: FlowEngine, train: Train): boolean {
-  return e.store.listRuns({ trainId: train.id, status: 'passed' }).some((x) => !x.task_id && x.external_id === EJECTED);
+  return e.aboard(train).some((x) => x.context?.revert) || e.store.listRuns({ trainId: train.id, status: 'passed' }).some((x) => !x.task_id && x.external_id === EJECTED);
 }
 
 /** Why its load can no longer be changed; null when it can. */
@@ -68,13 +68,30 @@ export function whyFixed(e: FlowEngine, train: Train): string | null {
 const lanesAboard = (e: FlowEngine, train: Train) => e.aboard(train).sort((a, b) => a.created_at - b.created_at || (a.lane_key ?? '').localeCompare(b.lane_key ?? ''));
 const numbers = (e: FlowEngine, tasks: Task[]) => tasks.flatMap((x) => e.laneItems(x)).map((x) => `#${x.number} ${x.title}`).join('、');
 
-export function trainManual(e: FlowEngine, train: Train): TrainManual {
-  return {
-    fixed: whyFixed(e, train),
-    lanes: lanesAboard(e, train).map((task) => ({
-      task_id: task.id, key: task.lane_key ?? 'A', title: task.title, items: e.laneItems(task).map(({ id, number, title }) => ({ id, number, title })),
-    })),
-  };
+/** Empty when they cannot be told apart; trying to take them back says so. */
+async function ownCommits(e: FlowEngine, train: Train, task: Task): Promise<TrainCommit[]> {
+  try {
+    const { own } = await laneChange(e, e.project(train.project_id), task, await mainBefore(e, train));
+    return own.map(({ sha, subject }) => ({ sha, subject }));
+  } catch (err) {
+    if (err instanceof ManualError) return [];
+    throw err;
+  }
+}
+
+export async function trainManual(e: FlowEngine, train: Train): Promise<TrainManual> {
+  const tasks = lanesAboard(e, train);
+  const kept = whyKept(e, train);
+  const lanes: TrainManualLane[] = [];
+  for (const task of tasks) {
+    const done = revertOf(e, task);
+    lanes.push({
+      task_id: task.id, key: task.lane_key ?? 'A', title: task.title, items: itemsOf(e, task).map(({ id, number, title }) => ({ id, number, title })),
+      commits: kept ? [] : await ownCommits(e, train, task),
+      reverted: done && { id: done.item.id, number: done.item.number, status: done.item.status },
+    });
+  }
+  return { fixed: whyFixed(e, train), kept, lanes };
 }
 
 // ---- What one lane has changed ----
@@ -100,6 +117,12 @@ async function mergeBase(cwd: string, a: string, b: string, o: object): Promise<
 async function changeBetween(cwd: string, on: { without: string; head: string; after: string; main: string | null }, o: object): Promise<Change> {
   const { without, head, after, main } = on;
   const shared = main ? await mergeBase(cwd, head, main, o) : null;
+  if (!main) {
+    // Nothing says which part came from the main branch, so a lane that merged anything in is not guessed at.
+    for (const sha of (await execGitOrThrow(cwd, ['rev-list', '--first-parent', '--merges', head, '--not', without], o)).split('\n').filter(Boolean)) {
+      if (!await isAncestor(cwd, `${sha}^2`, without, o)) throw new ManualError('这条 lane 合入过别的分支，分不出哪些改动是它的');
+    }
+  }
   let before = without;
   if (shared && !await isAncestor(cwd, shared, without, o)) {
     const trial = await trialMerge(cwd, without, shared, o);
@@ -118,7 +141,7 @@ async function laneChange(e: FlowEngine, project: Project, task: Task, main: str
   const o = e.git(project); const { cwd } = project;
   const after = task.candidate_sha && await revParse(cwd, task.candidate_sha, o);
   const [without, head] = after ? (await execGitOrThrow(cwd, ['rev-list', '--parents', '-n', '1', after], o)).trim().split(' ').slice(1) : [];
-  const shas = e.laneItems(task).flatMap((x) => x.commit_sha ?? []);
+  const shas = itemsOf(e, task).flatMap((x) => x.commit_sha ?? []);
   let known = Boolean(head) && !shas.length;
   for (const sha of head ? shas : []) known ||= await isAncestor(cwd, sha, head, o) && !await isAncestor(cwd, sha, without, o);
   if (!after || !known) throw new ManualError(`lane ${task.lane_key ?? 'A'} 不是由 Relay 合上车的，分不出哪些改动是它的`);
@@ -162,6 +185,9 @@ async function freeBranch(e: FlowEngine, project: Project, task: Task): Promise<
     if (!used.has(name) && !await revParse(project.cwd, `refs/heads/${name}`, o) && !await revParse(project.cwd, `refs/remotes/origin/${name}`, o)) return name;
   }
 }
+
+/** Also those that were taken back: they are over, but still say which commits were the lane's. */
+const itemsOf = (e: FlowEngine, task: Task) => e.store.listItems({ taskId: task.id });
 
 const reverted = (commits: TrainCommit[]) => commits.map((x) => `This reverts commit ${x.sha}.`).join('\n');
 
@@ -457,6 +483,117 @@ async function closeRemote(e: FlowEngine, project: Project, prId: string, number
     const pr = e.setPullRequest(prId, { state: 'open' });
     if (state === 'merged') e.later(0, () => refreshPullRequest(e, project, pr).catch(() => {}));
     throw new ManualError(state === 'merged' ? `班车 PR #${number} 已经在 GitHub 上合并了，不能再取消` : `没能关闭 GitHub 上的 PR #${number}，班车没有取消：${errorText(err).slice(0, 300)}`);
+  }
+}
+
+// ---- Taking back what has merged ----
+
+/** Why nothing of it can be taken back; null when it can. */
+function whyKept(e: FlowEngine, train: Train): string | null {
+  if (!train.merged_sha) return '这趟班车还没有合进主干，可以直接移出或取消';
+  if (!e.trainMerges(train)) return '这趟班车由项目自己的脚本合并，Relay 分不出要撤回哪些提交';
+  return null;
+}
+
+/** What takes this lane back, unless the user has dropped it since. */
+function revertOf(e: FlowEngine, task: Task): { task: Task; item: Item } | null {
+  for (const x of e.db.listTasks({ projectId: task.project_id })) {
+    const item = x.context?.revert?.task_ids.includes(task.id) ? e.laneItems(x)[0] : undefined;
+    if (item) return { task: x, item };
+  }
+  return null;
+}
+
+/** The main branch just before this train came in. null when the train was simply put on top of it. */
+async function mainBefore(e: FlowEngine, train: Train): Promise<string | null> {
+  const project = e.project(train.project_id);
+  const o = e.git(project);
+  const before = await revParse(project.cwd, `${train.merged_sha}^1`, o);
+  for (const x of before ? e.aboard(train) : []) if (x.candidate_sha && await isAncestor(project.cwd, x.candidate_sha, before!, o)) return null;
+  return before;
+}
+
+/** One lane that undoes the whole train, or one of its lanes, on top of the newest main branch. It is checked, boards and waits for "go" like any other. */
+export async function revertTrain(e: FlowEngine, trainId: string, taskId?: string): Promise<RevertResult> {
+  const { project_id } = e.db.getTrain(trainId)!;
+  const project = e.project(project_id);
+  // One at a time: the second click finds what the first one has made.
+  return e.serial(`${project_id}:revert`, async () => {
+    const train = e.db.getTrain(trainId)!;
+    const kept = whyKept(e, train);
+    if (kept) throw new ManualError(kept);
+    const wanted = lanesAboard(e, train).filter((x) => !taskId || x.id === taskId);
+    if (!wanted.length) throw new ManualError('这条 lane 不在这趟车上');
+    const lanes = wanted.filter((x) => !revertOf(e, x));
+    if (!lanes.length) return { ...revertOf(e, wanted[0])!, existing: true };
+    if (lanes.some((x) => x.context?.revert)) throw new ManualError('里面有一次撤回，不能再撤回它；要恢复原来的改动，请重新开始原需求');
+
+    const o = e.git(project); const { cwd } = project;
+    await e.fetch(project);
+    const main = (await resolveBaseRef(cwd, train.base_branch, o)).sha;
+    const before = await mainBefore(e, train);
+    const changes = await Promise.all(lanes.map(async (task) => {
+      const change = await laneChange(e, project, task, before);
+      return { change, depth: Number((await execGitOrThrow(cwd, ['rev-list', '--count', change.after], o)).trim()) };
+    }));
+    // The last one aboard may build on those before it, so it goes first.
+    let tree = main;
+    for (const { change } of changes.sort((a, b) => b.depth - a.depth)) {
+      const next = await transplant(cwd, change.after, change.before, tree, o);
+      if (next.conflicts) throw new ManualError(`后来的改动和要撤回的缠在一起，没法自动撤回，什么都没有改。`, next.conflicts);
+      tree = next.tree;
+    }
+    if (await treeOf(cwd, tree, o) === await treeOf(cwd, main, o)) throw new ManualError(`${train.base_branch} 上已经没有这些改动了`);
+
+    const whole = !taskId && lanes.length === wanted.length;
+    const title = whole ? `撤回「${train.name}」` : `撤回「${train.name}」里的 ${lanes.flatMap((x) => e.laneItems(x)).map((x) => `#${x.number} ${x.title}`).join('、') || lanes[0].title}`;
+    const undone = changes.flatMap((x) => x.change.own);
+    // Squashed on GitHub, the main branch only knows the one commit.
+    const squashed = whole && !await revParse(cwd, `${train.merged_sha}^2`, o) && !undone.some((x) => x.sha === train.merged_sha);
+    const head = await commitTree(cwd, tree, [main], `${title.slice(0, 200)}\n\n${reverted([...undone, ...(squashed ? [{ sha: train.merged_sha!, subject: '' }] : [])])}`, o);
+    const chats = new Set(lanes.map((x) => e.chatOf(x)?.id));
+    const chat = chats.size === 1 ? e.chatOf(lanes[0]) : null;
+    if (e.stopped) throw new ManualError('Relay 正在重启，请稍后再试');
+    // All of it or nothing. The worktree comes later, from what is written here.
+    const made = e.store.atomic(() => {
+      const accept = ['主干上不再有这些改动，其他改动不受影响', '撤回代码后要重新发布才会影响线上'];
+      const item = e.store.createItem({ project_id, title: title.slice(0, 200), accept, session_id: chat?.id ?? null, status: 'doing' });
+      e.store.updateItem(item.id, { verify: `由 Relay 生成反向改动，撤回 ${undone.length} 个提交` });
+      const task = e.db.createTask({ project_id, title: title.slice(0, 200), description: '', acceptance: accept, exec_mode: 'worktree', runner_mode: lanes[0].runner_mode, status: 'verifying',
+        context: { cwd, remoteHostId: project.remote_host_id ?? null, agent: chat?.agent_cli ?? 'claude', ...(chat ? { sourceSessionId: chat.id } : {}),
+          revert: { train_id: train.id, task_ids: lanes.map((x) => x.id), head }, returned: { head } } });
+      // The way it came in is the way it goes out.
+      e.store.pinPipeline('tasks', task.id, e.pipelineOf(lanes[0]));
+      e.store.setLane(task.id, { batch_id: task.id, lane_key: '撤回', block_index: e.blocksOf(e.db.getTask(task.id)!).findIndex((x) => x.kind === 'check') });
+      e.db.updateTask(task.id, { session_id: chat?.id ?? null, branch_name: `relay-${task.id}`, base_sha: main, candidate_sha: head });
+      e.store.updateItem(item.id, { task_id: task.id, commit_sha: head });
+      // Without an end: the train itself was over long before.
+      const run = e.store.createRun({ project_id, train_id: train.id, kind: 'block', status: 'passed', title: whole ? '撤回整趟' : `撤回 ${lanes.map((x) => `lane ${x.lane_key ?? 'A'}`).join('、')}`,
+        summary: `生成了撤回需求 #${item.number}，检查、上车并经你确认后才会合进 ${train.base_branch}` });
+      return { task: e.db.getTask(task.id)!, item: e.store.getItem(item.id)!, run };
+    });
+    e.ctx.sse.broadcast({ type: 'item', data: made.item });
+    e.ctx.sse.broadcast({ type: 'task', data: made.task });
+    e.ctx.sse.broadcast({ type: 'run', data: made.run });
+    void e.kickLane(made.task.id);
+    return { task: made.task, item: made.item, existing: false };
+  });
+}
+
+/** The train brings reverts into the main branch: what they undo is no longer done. May run twice. */
+export function landReverts(e: FlowEngine, train: Train): void {
+  for (const task of e.aboard(train)) {
+    const { revert } = task.context ?? {};
+    if (!revert) continue;
+    const number = e.laneItems(task)[0]?.number;
+    const gone = revert.task_ids.flatMap((id) => e.laneItems({ id } as Task)).filter((x) => x.status === 'done' || x.status === 'ready');
+    for (const x of gone) {
+      e.setItem(x.id, { status: 'cancelled', closed_at: x.closed_at ?? Date.now(), note: `已撤回${number ? `（#${number}）` : ''}，恢复后可以重新开始；线上要重新发布才会变` });
+    }
+    if (gone.length) {
+      e.createRun({ project_id: train.project_id, train_id: revert.train_id, kind: 'block', status: 'passed', title: '撤回已合进主干',
+        summary: `${gone.map((x) => `#${x.number} ${x.title}`).join('、')} 已撤回，随「${train.name}」合进 ${train.base_branch}。重新发布后线上才会变` });
+    }
   }
 }
 

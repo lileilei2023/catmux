@@ -1,6 +1,6 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
-import { BUILTIN_PIPELINES, type EjectResult, type Task, type TrainDetail, type TrainManual } from '@relay/shared';
+import { BUILTIN_PIPELINES, type EjectResult, type RevertResult, type Task, type TrainDetail, type TrainManual } from '@relay/shared';
 // The app comes first: its modules refer to each other and load in that order.
 import { done, report, world, type World, type WorldOptions } from './flow-world.js';
 import { heldTrain } from '../scheduler/train-manual.js';
@@ -19,6 +19,17 @@ const post = async <T = { error: string; files?: string[] }>(what: string, train
 };
 const onTrain = (name: string, train = w.train()) => { try { return w.git('show', `${train.branch_name}:${name}`); } catch { return null; } };
 const head = () => w.git('rev-parse', w.train().branch_name);
+const revert = async <T = RevertResult>(trainId: string, task_id?: string) => {
+  const res = await w.post(`/api/trains/${trainId}/revert`, task_id ? { task_id } : {});
+  return { code: res.statusCode, body: res.json() as T };
+};
+const landed = async () => {
+  await w.confirmed();
+  const { id } = w.db.listTrains(w.projectId)[0];
+  expect((await w.post(`/api/trains/${id}/depart`)).statusCode).toBe(200);
+  await w.wait(() => w.handle.engine.trainOver(w.db.getTrain(id)!));
+  return w.db.getTrain(id)!;
+};
 const traces = (trainId = w.train().id) => w.blocks(trainId).filter((x) => !x.block).map((x) => [x.title, x.status]);
 
 type Files = Record<string, string>;
@@ -289,4 +300,89 @@ it('finishes calling a train off after a restart, also when GitHub had closed it
   await w.wait(() => w.lane('A').status === 'boarded');
   await w.wait(() => !w.lane('A').worktree_path);
   expect(existsSync(`${w.cwd}/.relay/worktrees/${w.lane('A').id}`)).toBe(false);
+});
+
+it('takes one lane of a merged train back through a train of its own, and lets the requirement start again', async () => {
+  // Taking A back removes its assertions as well; that must not count as gaming the checks.
+  await start({ github: true, config: { testCmd: 'true' } });
+  const chat = await board([['A', { 'a.txt': 'A\n', 'a.test.js': "expect(1).toBe(1);\nexpect(2).toBe(2);\n" }], ['B', { 'b.txt': 'B\n' }]]);
+  const train = await landed();
+  const main = w.git('rev-parse', 'main');
+  const a = w.items()[0].task_id!;
+  const plan: TrainManual = await w.get(`/api/trains/${train.id}/manual`);
+  expect(plan.kept).toBeNull();
+  expect(plan.lanes[0].commits.map((x) => x.subject).sort()).toEqual(['改 a.test.js', '改 a.txt']);
+
+  // Two clicks at once, and a third one later.
+  const [one, two] = await Promise.all([revert(train.id, a), revert(train.id, a)]);
+  expect([one.code, two.code, one.body.existing, two.body.existing]).toEqual([200, 200, false, true]);
+  expect(two.body.item.id).toBe(one.body.item.id);
+  expect((await revert(train.id, a)).body.existing).toBe(true);
+  expect(w.items()).toHaveLength(3);
+
+  await w.confirmed();
+  // Nothing has happened to the main branch or to the requirement yet.
+  expect([w.git('rev-parse', 'main'), w.items()[0].status]).toEqual([main, 'done']);
+  const back = w.db.getTask(one.body.task.id)!;
+  const message = w.git('log', '-1', '--format=%B', back.context!.revert!.head);
+  for (const x of plan.lanes[0].commits) expect(message).toContain(`This reverts commit ${x.sha}.`);
+  expect(message).not.toContain('Relay-Item');
+
+  await landed();
+  w.git('merge-base', '--is-ancestor', main, 'main');
+  expect([w.onMain('a.txt'), w.onMain('a.test.js'), w.onMain('b.txt')]).toEqual(['one', null, 'B']);
+  expect(w.items().map((x) => x.status)).toEqual(['cancelled', 'done', 'done']);
+  expect(w.items()[0].note).toContain('已撤回');
+  expect(traces(train.id)).toEqual([['撤回 lane A', 'passed'], ['撤回已合进主干', 'passed']]);
+  expect((await revert(train.id, a)).body.existing).toBe(true);
+
+  // Started again, the work really comes back.
+  const item = w.items()[0];
+  expect((await w.handle.app.inject({ method: 'PATCH', url: `/api/items/${item.id}`, payload: { status: 'todo' } })).statusCode).toBe(200);
+  expect((await w.post('/api/items/start', { ids: [item.id], session_id: chat })).statusCode).toBe(202);
+  const lane = await w.wait(() => { const x = w.db.getTask(w.items()[0].task_id ?? ''); return x?.worktree_path && w.handle.engine.blockOf(x)?.kind === 'develop' ? x : null; });
+  await w.wait(() => !w.flow.outbox(lane.id));
+  w.commit(lane, 'a.txt', 'A\n', 1);
+  w.chat.say(chat, report(done(1), 'A'));
+  await w.wait(() => w.db.getTask(lane.id)?.status === 'boarded');
+  await landed();
+  expect(w.onMain('a.txt')).toBe('A');
+});
+
+it('takes a whole train back, lanes that build on each other included, and always waits for a person', async () => {
+  await start({ config: { testCmd: 'true', releaseCmd: 'echo out >> ../../../released' } });
+  const chat = await w.begin([item('A', 'A'), item('B', 'B')]);
+  await boardInto(chat, [['A', { 'a.txt': 'A\n' }]]);
+  w.git('-C', w.lane('B').worktree_path!, 'merge', '-q', '--no-edit', w.train().branch_name);
+  const [train] = BUILTIN_PIPELINES;
+  const silent = { ...train, train: train.train.map((x) => (x.kind === 'confirm' ? { ...x, on: false } : x)) };
+  w.flow.pinPipeline('trains', w.train().id, silent);
+  for (const x of w.lanes()) w.flow.pinPipeline('tasks', x.id, silent);
+  for (const [name, text] of [['a.txt', 'A and B\n'], ['b.txt', 'B\n']]) w.commit(w.lane('B'), name, text, 2);
+  w.chat.say(chat, report(done(2), 'B'));
+  const old = await w.wait(() => (w.handle.engine.trainOver(w.train()) ? w.train() : null));
+  w.commit({ worktree_path: w.cwd } as Task, 'later.txt', 'later\n');
+
+  const made = await revert(old.id);
+  expect(made.code).toBe(200);
+  await w.confirmed();
+  expect(w.onMain('a.txt')).toBe('A and B');
+  expect(w.git('show', 'HEAD:b.txt')).toBe('B');
+  await landed();
+  expect([w.onMain('a.txt'), w.onMain('b.txt'), w.onMain('later.txt')]).toEqual(['one', null, 'later']);
+  expect(w.items().map((x) => x.status)).toEqual(['cancelled', 'cancelled', 'done']);
+  expect((await revert<{ error: string }>(w.db.listTrains(w.projectId)[0].id)).body.error).toContain('重新开始原需求');
+});
+
+it('leaves nothing behind when later work is in the way, and names the files', async () => {
+  await start({ config: { testCmd: 'true' } });
+  await board([['A', { 'a.txt': 'A\n' }]]);
+  expect((await revert(w.train().id)).code).toBe(409);
+  const train = await landed();
+  w.commit({ worktree_path: w.cwd } as Task, 'a.txt', 'someone else\n');
+  const refs = w.git('for-each-ref');
+  const res = await revert<{ error: string; files: string[] }>(train.id);
+  expect([res.code, res.body.files]).toEqual([409, ['a.txt']]);
+  expect([w.git('for-each-ref'), w.items().length, w.lanes().length, w.db.listTrains(w.projectId).length]).toEqual([refs, 1, 1, 1]);
+  expect([w.items()[0].status, traces(train.id)]).toEqual(['done', []]);
 });

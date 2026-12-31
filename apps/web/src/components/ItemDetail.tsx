@@ -259,7 +259,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
         }}><Icon name="MoreHorizontal" size={17} /></button>
       </div>
       <div className="row wrap">
-        <span className="row state"><ItemStatusIcon status={item.status} needsYou={needs.length > 0 || item.status === 'blocked'} />{closed ? ITEM_STATUS[item.status] : entry.step || ITEM_STATUS[item.status]}</span>
+        <span className="row state"><ItemStatusIcon status={item.status} needsYou={needs.length > 0 || item.status === 'blocked'} />{item.status === 'done' ? ITEM_STATUS[item.status] : entry.step || ITEM_STATUS[item.status]}</span>
         <span className="small">{formatAgo(item.updated_at)}{Date.now() - item.updated_at < 60_000 ? '' : '前'}</span>
         {session && <button type="button" className="textbtn" onClick={() => openChatAt({ sessionId: session.id, at: item.created_at })}>
           <Icon name="ArrowUpRight" size={13} />来源对话</button>}

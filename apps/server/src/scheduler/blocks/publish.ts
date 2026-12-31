@@ -7,6 +7,7 @@ import {
   upsertPullRequest, type RemotePullRequest,
 } from '../../git/index.js';
 import { errorText, type FlowEngine } from '../engine.js';
+import { landReverts } from '../train-manual.js';
 import { laneBase, mainBranch } from './prepare.js';
 import type { LaneBlock } from './types.js';
 
@@ -177,6 +178,8 @@ export async function landLane(e: FlowEngine, project: Project, task: Task, sha:
 
 /** What the train carries is in the main branch, whoever merged it. */
 export async function landTrain(e: FlowEngine, project: Project, train: Train, sha: string): Promise<Train> {
+  // First, because a train that has its commit is not landed again after a restart.
+  landReverts(e, train);
   const now = e.setTrain(train.id, { merged_sha: sha, status: 'merged' });
   const pr = e.trainPullRequest(now) ?? await recordTrainPullRequest(e, project, now);
   e.setPullRequest(pr.id, { state: 'merged', merge_sha: sha, merged_at: Date.now(), sync_error: null });

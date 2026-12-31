@@ -15,7 +15,7 @@ import { recordTrainPullRequest, syncPullRequest } from '../scheduler/blocks/pub
 import { refreshPullRequest } from '../scheduler/finish.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
-import { ManualError, cancelTrain, ejectLane, resumeManual, trainManual } from '../scheduler/train-manual.js';
+import { ManualError, cancelTrain, ejectLane, resumeManual, revertTrain, trainManual } from '../scheduler/train-manual.js';
 import type { RouteContext } from './context.js';
 
 function formatTrainDate(ts: number): string {
@@ -156,7 +156,14 @@ export function registerTrainRoutes(app: FastifyInstance, ctx: RouteContext): vo
   /** What would be affected, and why it cannot be done. */
   app.get<{ Params: { id: string } }>('/api/trains/:id/manual', async (req, reply) => {
     const train = ctx.db.getTrain(req.params.id);
-    return train ? trainManual(ctx.engine, train) : reply.code(404).send({ error: '班车不存在' });
+    if (!train) return reply.code(404).send({ error: '班车不存在' });
+    try { return await trainManual(ctx.engine, train); } catch (err) { return refused(reply, err); }
+  });
+
+  /** Makes a lane that takes a merged train, or one lane of it, back. */
+  app.post<{ Params: { id: string }; Body?: { task_id?: string } }>('/api/trains/:id/revert', async (req, reply) => {
+    if (!ctx.db.getTrain(req.params.id)) return reply.code(404).send({ error: '班车不存在' });
+    try { return await revertTrain(ctx.engine, req.params.id, req.body?.task_id); } catch (err) { return refused(reply, err); }
   });
 
   app.post<{ Params: { id: string; taskId: string } }>('/api/trains/:id/eject/:taskId', async (req, reply) => {

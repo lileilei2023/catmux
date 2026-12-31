@@ -34,6 +34,7 @@ import type {
   UpdateSessionRequest,
   FlowMode,
   EjectResult,
+  RevertResult,
   Train,
   TrainManual,
 } from '@relay/shared';
@@ -65,6 +66,10 @@ export class RelayApiClient {
   ejectLane = (trainId: string, taskId: string) =>
     requestJson<EjectResult>(`/api/trains/${encodeURIComponent(trainId)}/eject/${encodeURIComponent(taskId)}`, { method: 'POST', body: '{}' });
   cancelTrain = (trainId: string) => requestJson<Train>(`/api/trains/${encodeURIComponent(trainId)}/cancel`, { method: 'POST', body: '{}' });
+
+  /** Without a lane it is the whole train. */
+  revertTrain = (trainId: string, taskId?: string) => requestJson<RevertResult>(`/api/trains/${encodeURIComponent(trainId)}/revert`,
+    { method: 'POST', body: JSON.stringify(taskId ? { task_id: taskId } : {}) });
 
   async getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');
