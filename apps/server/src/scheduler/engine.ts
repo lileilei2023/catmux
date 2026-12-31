@@ -50,7 +50,8 @@ import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { inPool } from './issues.js';
 import { splitKnown } from './known.js';
-import { finishTrain, noticeMerged, pollPullRequests } from './finish.js';
+import { finishTrain, pollPullRequests } from './finish.js';
+import { noticeMerged } from './reconcile.js';
 import { aboutLane } from './lane-name.js';
 
 /** Lanes the engine keeps moving; any other status waits for a person or is over. */
@@ -111,6 +112,8 @@ export class FlowEngine {
   private readonly walking = new Map<string, { done: Promise<void>; again: boolean }>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  /** The look at git that every start begins with. */
+  public recovering: Promise<void> = Promise.resolve();
   /** Runs that wait for their executor to come back. */
   private readonly offline = new Map<string, { since: number; summary: string; told: boolean; cardId?: string }>();
   private readonly github = new Map<string, { at: number; access: GitHubAccess }>();
@@ -124,6 +127,8 @@ export class FlowEngine {
   public readonly manual = new Set<string>();
   public readonly noRepair = new Set<string>();
   public readonly baseOverride = new Map<string, string>();
+  /** Lanes that are being given to another chat right now. */
+  public readonly handing = new Set<string>();
   /** Lanes from an unattended run that must not open pull requests by themselves. */
   public readonly keepLocal = new Set<string>();
 
@@ -150,6 +155,7 @@ export class FlowEngine {
     }
     for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
     const branches = new Map<string, string>();
+    this.recovering = this.recover(branches).catch(() => {});
     this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
       await pollPullRequests(this);
       await noticeMerged(this, branches);
@@ -160,9 +166,46 @@ export class FlowEngine {
     this.stopped = true;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
-    const all = Promise.allSettled([...this.walking.values()].map((x) => x.done));
+    const all = Promise.allSettled([this.recovering, ...[...this.walking.values()].map((x) => x.done)]);
     // A long check may still run; its result is dropped and the block runs again next time.
     await Promise.race([all, new Promise((r) => setTimeout(r, 3_000).unref())]);
+  }
+
+  /** Lanes nobody goes on with: stopped halfway, or their chat is gone. Git is asked first, for some of it may be done. */
+  private async recover(branches: Map<string, string>): Promise<void> {
+    const open = (task: Task) => this.laneItems(task).filter((x) => x.status === 'todo' || x.status === 'doing');
+    const chatless = (task: Task) => !this.usesCodex(task) && !(task.session_id && this.db.getSession(task.session_id));
+    const waits = (task: Task) => ['develop', 'review'].includes(this.blockOf(task)?.kind ?? '');
+    const found = this.db.listTasks().filter((x) => open(x).length > 0 &&
+      (x.status === 'interrupted' || x.status === 'frozen' || (LIVE.has(x.status) && waits(x) && chatless(x))));
+    await noticeMerged(this, branches);
+    if (this.stopped) return;
+    const tasks: Task[] = []; const items: Item[] = [];
+    const add = (list: Task[], own: Item[], reason: string) => { this.db.strand(list, own, reason); tasks.push(...list); items.push(...own); };
+    this.store.atomic(() => {
+      for (const { id, status, session_id } of found) {
+        const task = this.db.getTask(id);
+        // Git may have settled it, or somebody has taken it up since.
+        if (!task || task.status !== status || task.session_id !== session_id || !open(task).length) continue;
+        add([task], open(task), chatless(task) && !this.builtByCodex(task) ? '来源对话已删除，还没做完；工作树和分支都还在' : 'lane 中断了，还没做完；工作树和分支都还在');
+      }
+      const lost = this.store.listItems().filter((x) => x.status === 'doing' && !(x.task_id && this.db.getTask(x.task_id)) && !(x.session_id && this.db.getSession(x.session_id)));
+      add([], lost, '来源对话已删除，还没做完');
+    });
+    this.stranded(tasks, items);
+  }
+
+  /** Tell everyone about lanes that were stopped in the database, and let their trains go on without them. */
+  stranded(tasks: Task[], items: Item[]): void {
+    const { sse } = this.ctx;
+    const ids = new Set(tasks.map((x) => x.id));
+    for (const { id } of tasks) sse.broadcast({ type: 'task', data: this.db.getTask(id)! });
+    for (const { id } of items) sse.broadcast({ type: 'item', data: this.store.getItem(id)! });
+    for (const data of this.db.listNeedsYou({ status: 'pending' })) if (data.task_id && ids.has(data.task_id)) sse.broadcast({ type: 'needs_you', data });
+    for (const task of tasks) {
+      if (items.some((x) => x.task_id === task.id)) this.ctx.orchestrator.propagateDependencyBlock(task.id, task.project_id);
+      if (task.train_id) void this.kickTrain(task.train_id);
+    }
   }
 
   private every(ms: number, fn: () => Promise<void>): void {
@@ -387,7 +430,10 @@ export class FlowEngine {
     return train.status === 'merged' && !this.lanesOf(train).some((x) => ABOARD.has(x.status));
   }
 
-  laneItems(task: Task): Item[] { return this.store.listItems({ taskId: task.id }).filter((x) => x.status !== 'cancelled'); }
+  /** What the lane still has to deliver. One that was finished on its own before the lane is no longer its business. */
+  laneItems(task: Task): Item[] {
+    return this.store.listItems({ taskId: task.id }).filter((x) => x.status !== 'cancelled' && (x.status !== 'done' || task.status === 'done'));
+  }
 
   lanesOf(train: Train): Task[] { return this.db.listTasks({ projectId: train.project_id, trainId: train.id }); }
 
@@ -416,7 +462,7 @@ export class FlowEngine {
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
-      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) ? { detail: detailOf(task) } : {}),
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) || task.context?.handover ? { detail: [detailOf(task), task.context?.handover].filter(Boolean).join('\n\n') } : {}),
       items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
     };
   }
@@ -499,6 +545,8 @@ export class FlowEngine {
       if (!now) return;
       if (out.do === 'wait') return;
       if (out.do === 'again') continue;
+      // Somebody took the lane away from this step while it ran; what it found no longer counts.
+      if (this.store.getRun(run.id)?.status === 'interrupted') continue;
       if (now.block_index !== at && !out.advanced) { this.setRun(run.id, { status: 'interrupted' }); continue; }
       if (out.do === 'next') {
         this.setRun(run.id, { status: out.skipped ? 'skipped' : 'passed', summary: out.summary });
@@ -894,15 +942,17 @@ export class FlowEngine {
         .filter((x) => !fresh(x) || room-- > 0);
       if (!lanes.length) return;
       this.justSent.set(sessionId, Date.now());
+      // The chat may be deleted, or a lane given to another one, while the message is on its way.
+      const still = () => lanes.filter((x) => { const now = this.db.getTask(x.id); return now?.session_id === sessionId && LIVE.has(now.status); });
       try {
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {
         this.justSent.delete(sessionId);
         if (this.stopped) return;
-        for (const x of lanes) this.stopLane(this.db.getTask(x.id)!, `消息没能送进对话：${errorText(err)}`);
+        for (const x of still()) this.stopLane(this.db.getTask(x.id)!, `消息没能送进对话：${errorText(err)}`);
         return;
       }
-      if (!this.stopped) this.markSent(lanes);
+      if (!this.stopped) this.markSent(still());
     });
   }
 

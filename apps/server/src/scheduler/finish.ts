@@ -2,13 +2,14 @@
 // GitHub, sending CI trouble back to the chat, and tidying up.
 
 import { MAX_PR_FIX_ATTEMPTS, buildFixPrompt, type Departure, type Project, type PullRequest, type Task, type Train } from '@relay/shared';
-import { execGit, isAncestor, isContentMerged, listLabelled, removeDetachedWorktree, syncPrSignals, viewPullRequest, type PrSignalsResult } from '../git/index.js';
+import { execGit, isAncestor, listLabelled, removeDetachedWorktree, syncPrSignals, viewPullRequest, type PrSignalsResult } from '../git/index.js';
 import { cleanLane, cleanRemoteBranch, landLane, landTrain, recordLanePullRequest, recordTrainPullRequest, syncPullRequest, trainLabels } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { enabled, errorText, type FlowEngine } from './engine.js';
-import { mainBranch } from './blocks/prepare.js';
 import { expressProblems } from './blocks/express.js';
 import { checksOf } from './record.js';
+
+export { noticeMerged } from './reconcile.js';
 
 /** The last block is behind it. */
 export async function finishTrain(e: FlowEngine, project: Project, train: Train): Promise<void> {
@@ -17,7 +18,7 @@ export async function finishTrain(e: FlowEngine, project: Project, train: Train)
   if (e.trainMerges(train)) {
     for (const task of lanes) {
       const now = e.setTask(task.id, { status: 'done' });
-      for (const x of e.laneItems(now)) if (x.status !== 'blocked') e.setItem(x.id, { status: 'done', note: released ? '已发布' : `已合进 ${train.base_branch}` });
+      for (const x of e.laneItems(now)) if (x.status !== 'blocked' && x.status !== 'done') e.setItem(x.id, { status: 'done', note: released ? '已发布' : `已合进 ${train.base_branch}` });
     }
   } else {
     // The project's script does the merging; ask GitHub what it really took.
@@ -130,62 +131,6 @@ export async function pollPullRequests(e: FlowEngine): Promise<void> {
     const project = e.db.getProject(pr.project_id);
     if (project) await refreshPullRequest(e, project, pr).catch(() => {});
   }
-}
-
-/**
- * Lanes that were left for the user to merge. Nobody tells Relay when that happens, so git is asked whether their
- * commits have reached the main branch. The worktree stays: the user may still have it open.
- * `seen` remembers the branches as they were, so that a quiet repository costs one command.
- */
-export async function noticeMerged(e: FlowEngine, seen: Map<string, string>): Promise<void> {
-  const waiting = e.db.listTasks().filter((x) => {
-    if (x.status !== 'pr_ready' || x.train_id || !(x.branch_name || x.candidate_sha)) return false;
-    return !e.lanePullRequest(x)?.remote_number;   // GitHub knows about those
-  });
-  for (const id of new Set(waiting.map((x) => x.project_id))) {
-    if (e.stopped) return;
-    const project = e.db.getProject(id);
-    if (project) await noticeIn(e, project, waiting.filter((x) => x.project_id === id), seen).catch(() => {});
-  }
-}
-
-async function noticeIn(e: FlowEngine, project: Project, lanes: Task[], seen: Map<string, string>): Promise<void> {
-  const o = e.git(project); const { cwd } = project;
-  const main = project.pr_target_branch === 'main' ? await mainBranch(e, project) : project.pr_target_branch;
-  const listed = await execGit(cwd, ['for-each-ref', '--format=%(refname) %(objectname)', ...new Set([main, ...lanes.map((x) => e.lanePullRequest(x)?.base_branch ?? main)]
-    .flatMap((x) => [`refs/heads/${x}`, `refs/remotes/origin/${x}`])), ...lanes.flatMap((x) => (x.branch_name ? [`refs/heads/${x.branch_name}`] : []))], o);
-  if (listed.exitCode !== 0) return;
-  const now = `${lanes.map((x) => x.id).join()}\n${listed.stdout}`;
-  if (seen.get(project.id) === now) return;
-  const refs = new Map(listed.stdout.split('\n').filter(Boolean).map((x) => x.split(' ') as [string, string]));
-  for (const task of lanes) {
-    const base = e.lanePullRequest(task)?.base_branch ?? main;
-    const branch = task.branch_name ? refs.get(`refs/heads/${task.branch_name}`) : undefined;
-    const head = branch ?? task.candidate_sha;
-    // Without a commit of its own a lane would count as merged from the start.
-    if (!head || !task.base_sha || head === task.base_sha || await isAncestor(cwd, head, task.base_sha, o)) continue;
-    for (const ref of [`refs/heads/${base}`, `refs/remotes/origin/${base}`]) {
-      const at = refs.get(ref);
-      if (!at) continue;
-      const whole = await isAncestor(cwd, head, at, o);
-      // A squash merge leaves no common commit, only the same content.
-      if (!whole && !(branch && await isContentMerged(cwd, task.branch_name!, at, o))) continue;
-      const merge = whole ? (await execGit(cwd, ['rev-list', '--ancestry-path', '--merges', '--reverse', `${head}..${at}`], o)).stdout.split('\n')[0].trim() || head : null;
-      const time = merge ? Number((await execGit(cwd, ['show', '-s', '--format=%ct', merge], o)).stdout.trim()) * 1000 : 0;
-      if (e.stopped || e.db.getTask(task.id)?.status !== 'pr_ready') return;
-      landedByHand(e, task, base, merge, time > task.created_at && time < Date.now() ? time : Date.now());
-      break;
-    }
-  }
-  seen.set(project.id, now);
-}
-
-function landedByHand(e: FlowEngine, task: Task, base: string, merge: string | null, at: number): void {
-  const pr = e.lanePullRequest(task);
-  if (pr?.state === 'open') e.setPullRequest(pr.id, { state: 'merged', merge_sha: merge, merged_at: at, sync_error: null });
-  const now = e.setTask(task.id, { status: 'done', ...(merge ? { candidate_sha: merge } : {}) });
-  for (const x of e.laneItems(now)) if (x.status !== 'blocked') e.setItem(x.id, { status: 'done', closed_at: at, note: `已合进 ${base}（不是 Relay 合的）` });
-  e.note(now.session_id, `lane ${now.lane_key ?? 'A'} 的提交已经在 ${base} 里了，记为完成。工作树还留着。`);
 }
 
 export async function refreshPullRequest(e: FlowEngine, project: Project, pr: PullRequest): Promise<PullRequest> {

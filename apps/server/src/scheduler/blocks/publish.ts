@@ -169,7 +169,7 @@ export async function landLane(e: FlowEngine, project: Project, task: Task, sha:
   const pr = e.lanePullRequest(task);
   if (pr) e.setPullRequest(pr.id, { state: 'merged', merge_sha: sha, merged_at: Date.now(), sync_error: null });
   const now = e.setTask(task.id, { status: 'done' });
-  for (const x of e.laneItems(now)) if (x.status !== 'blocked') e.setItem(x.id, { status: 'done', note: '已合进主干' });
+  for (const x of e.laneItems(now)) if (x.status !== 'blocked' && x.status !== 'done') e.setItem(x.id, { status: 'done', note: '已合进主干' });
   await e.fetch(project);
   if (sha) await cleanLane(e, project, now, sha);
   await cleanRemoteBranch(e, project, e.lanePullRequest(now));

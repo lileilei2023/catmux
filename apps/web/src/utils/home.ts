@@ -1,4 +1,4 @@
-import type { HomeEntry, NeedsYouItem } from '@relay/shared';
+import type { HomeEntry, Item, NeedsYouItem } from '@relay/shared';
 
 /** What one click answers: a whole train, one lane, or a question asked in a chat. */
 export function needScope(need: NeedsYouItem): 'train' | 'lane' | 'chat' {
@@ -108,6 +108,14 @@ export function statusGroups(groups: HomeGroups): StatusGroup[] {
     { key: 'done', title: '已关闭', trains: [], entries: groups.done },
   ];
   return list.filter(g => g.entries.length > 0 || g.trains.length > 0);
+}
+
+/** What the user is told before a chat goes away for good. null: Relay could not say which requirements it holds. */
+export function deletionText(title: string, items: Array<Pick<Item, 'number' | 'title'>> | null): string {
+  const text = `确定要永久删除对话「${title}」吗？它的历史记录会被移除，不能撤销。`;
+  if (items === null) return `${text}\n\n没能读到它名下还有哪些需求没做完。没做完的会停下来，转到「需要你」。`;
+  if (!items.length) return text;
+  return [text, '', `有 ${items.length} 项需求还没做完，删除后会停下来，转到「需要你」。工作树和分支都会留着：`, ...items.map(x => `#${x.number} ${x.title}`)].join('\n');
 }
 
 /** One requirement per line; list marks in front are not part of the title. */
