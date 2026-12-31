@@ -346,7 +346,7 @@ export function Inspector({
       art.kind === 'doc' ||
       art.kind === 'plan';
     if (isFileKind && looksLikeFilePath(art.path_or_ref)) {
-      void openFilePreview(session.id, art.path_or_ref);
+      void openFilePreview(session.id, art.path_or_ref, 'sessions', undefined, art.meta.preview_ref === art.path_or_ref ? art.id : undefined);
     } else if (reportOf(art)) {
       setInspectorTab('art');
       setOpenReport(art.id);

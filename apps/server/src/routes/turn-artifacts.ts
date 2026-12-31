@@ -1,10 +1,9 @@
 import { isSafeRelativePath } from '../git/index.js';
+import { isDeliverable } from '@relay/shared';
 import { shellQuote, shellQuoteRemotePath } from '../runners/remote/index.js';
 import type { ShellExec } from '../runners/tmux.js';
 
 const SUFFIXES = 'html?|md|markdown|pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg|csv|tsv|xlsx?|ods|docx?|pptx?|mp4|mov|webm|m4v|mp3|wav|m4a|ogg|oga|flac|aac';
-const DELIVERABLE = new RegExp(`\\.(${SUFFIXES})$`, 'i');
-export const isDeliverable = (file: string): boolean => DELIVERABLE.test(file);
 
 export interface Snapshot { head: string; files: Map<string, string>; committed: string[] }
 

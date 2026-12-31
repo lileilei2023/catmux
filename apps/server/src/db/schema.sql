@@ -127,6 +127,14 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id, id);
 
+-- Internal capability; unlike artifact metadata it cannot be set by the API.
+CREATE TABLE IF NOT EXISTS artifact_files (
+  artifact_id INTEGER PRIMARY KEY,
+  ref TEXT NOT NULL,
+  root TEXT NOT NULL,
+  file TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
   id                  TEXT PRIMARY KEY,
   project_id          TEXT NOT NULL,

@@ -21,6 +21,7 @@ import { useFork, useRollback } from './useChatActions';
 import { departs } from '../utils/home';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
+import { useChatFiles } from './ChatFiles';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { useRelay } from '../store/RelayContext';
 import { MessageText } from './Attachments';
@@ -168,6 +169,7 @@ function MessageActions({ at, onCopy, onFork, onRedo, busy }: {
 }
 
 export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
+  const files = useChatFiles(session.id);
   const {
     showToast,
     openFilePreview,
@@ -469,7 +471,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               openMenu(e, items);
             }}
           >
-            <MarkdownBlock text={mdText} onCopy={showToast} />
+            <MarkdownBlock text={mdText} onCopy={showToast} files={files} />
           </div>
           {turnEnds.has(ev.id) && <MessageActions at={ev.created_at}
             onCopy={() => void copyMessage(mdText)} onFork={() => void handleForkFromEvent(ev.id)} />}

@@ -58,6 +58,7 @@ import { shellExec } from '../runners/tmux.js';
 import { aboutLane } from '../scheduler/lane-name.js';
 import { cutPoint, userPrompts, type CutResult } from '../runners/transcript-cut.js';
 import type { RouteContext } from './context.js';
+import { executor, locateFile } from './artifact-files.js';
 
 export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
   if (!rawDiff || rawDiff.trim().length === 0) return [];
@@ -308,6 +309,7 @@ function normalizeRemoteWorkspacePath(
 const PICTURE_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
 /** Text that the preview shows rendered. */
 const RENDERED_RE = /\.(html?|md|markdown|svg)$/i;
+const ARTIFACT_ASSET_RE = /\.(css|m?js|png|jpe?g|gif|webp|avif|bmp|ico|svg|woff2?|ttf|otf|wasm)$/i;
 const MAX_RAW_BYTES = 10 * 1024 * 1024;
 
 const RAW_TYPES: Record<string, string> = {
@@ -1718,6 +1720,38 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     return { path: relPath, bytes: res.stdoutBuffer };
   }
 
+  const rawAddress = (scope: string, id: string, root: string, rel: string) =>
+    `/api/${scope}/${encodeURIComponent(id)}/raw/${root}/${rel.split('/').map(encodeURIComponent).join('/')}`;
+  const externalPlace = async (id: string, key: number, requested?: string) => {
+    const session = ctx.db.getSession(id);
+    const bound = session && ctx.db.artifactFile(id, key);
+    const exec = session && executor(ctx, session);
+    if (!session || !bound || !exec) return null;
+    const file = requested ?? bound.file;
+    if (file !== bound.file && (!/\.html?$/i.test(bound.file) || !ARTIFACT_ASSET_RE.test(file))) return null;
+    const located = await locateFile(exec, bound.root, file);
+    if (!located || located.root !== bound.root) throw new Error(`File not found: "${file}"`);
+    return { cwd: bound.root, remote_host_id: session.remote_host_id, file };
+  };
+
+  app.get<{ Params: { id: string; key: string } }>('/api/sessions/:id/artifact-file/:key', async (req, reply) => {
+    const { id, key } = req.params;
+    const artifactId = parseNumericId(key);
+    try {
+      const place = artifactId && await externalPlace(id, artifactId);
+      if (!place) return reply.code(404).send({ error: '未登记此产物' });
+      const { file } = place;
+      const raw_url = rawAddress('sessions', id, 'artifact-' + artifactId, file);
+      const { bytes } = await readWorkspaceFile(place, file, PICTURE_RE.test(file) ? 1 : DEFAULT_MAX_FILE_BYTES);
+      const truncated = bytes.length > DEFAULT_MAX_FILE_BYTES;
+      const content = PICTURE_RE.test(file) || bytes.includes(0) ? '' : bytes.subarray(0, DEFAULT_MAX_FILE_BYTES).toString('utf8');
+      return { path: file, content, raw_url, ...(truncated && content ? { truncated } : {}) };
+    } catch (err) {
+      const { status, message } = fileError(err);
+      return reply.code(status).send({ error: message });
+    }
+  });
+
   for (const scope of ['projects', 'sessions'] as const) {
     // An absolute path from the chat may point at either the worktree or the main checkout.
     const workspace = (id: string, file?: unknown) => {
@@ -1817,8 +1851,6 @@ with os.scandir(fd) as it:
       `/api/${scope}/:id/raw/:root/*`,
       async (req, reply) => {
         const { id, root } = req.params;
-        const place = root === 'work' || root === 'main' ? checkout(id, root) : null;
-        if (!place) return reply.code(404).send({ error: 'Session not found' });
         const host = /^[\w.-]+(:\d+)?$/.test(req.headers.host ?? '') ? req.headers.host! : `127.0.0.1:${ctx.port}`;
         reply.headers({
           'Content-Security-Policy': previewPolicy(`http://${host}/api/${scope}/${encodeURIComponent(id)}/raw/${root}/`),
@@ -1828,6 +1860,9 @@ with os.scandir(fd) as it:
           Vary: 'Origin',
         });
         try {
+          const key = scope === 'sessions' && root.startsWith('artifact-') && parseNumericId(root.slice(9));
+          const place = root === 'work' || root === 'main' ? checkout(id, root) : key ? await externalPlace(id, key, req.params['*']) : null;
+          if (!place) return reply.code(404).send({ error: 'Session or artifact not found' });
           const { path: relPath, bytes } = await readWorkspaceFile(place, req.params['*'], MAX_RAW_BYTES);
           if (bytes.length > MAX_RAW_BYTES) return reply.code(413).send({ error: '文件超过 10 MB，无法预览' });
           // Module scripts, their style sheets and fonts are always asked for with CORS; app.ts lets nothing else through.

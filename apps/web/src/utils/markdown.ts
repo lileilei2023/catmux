@@ -136,6 +136,9 @@ export type Inline =
   | { type: 'image'; src: string; alt: string };
 
 const TOKENS: Array<[RegExp, (m: RegExpMatchArray) => Inline]> = [
+  [/^!?\[([^\]\n]*)\]\(<([^>\n]+)>\)/, m => m[0].startsWith('!')
+    ? { type: 'image', src: m[2], alt: m[1] }
+    : { type: 'link', ...(/^https?:\/\//i.test(m[2]) ? { href: m[2] } : { href: null, to: m[2] }), children: parseInline(m[1]) }],
   [/^(`+)(?!`)([\s\S]*?[^`])\1(?!`)/, m => ({ type: 'code', text: m[2].replace(/^ (.*\S.*) $/, '$1') })],
   [/^\*\*(?=\S)((?:`[^`\n]*`|[^`\n])+?)\*\*(?!\*)/, m => ({ type: 'strong', children: parseInline(m[1]) })],
   [/^__(?=\S)([^_\n]*[^_\s])__(?![\p{L}\p{N}_])/u, m => ({ type: 'strong', children: parseInline(m[1]) })],

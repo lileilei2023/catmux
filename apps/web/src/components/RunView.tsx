@@ -10,6 +10,7 @@ import { AGENT_META, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
+import { useChatFiles } from './ChatFiles';
 
 export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone: string }> = {
   running: { label: '进行中', icon: 'LoaderCircle', tone: 'blue spin' },
@@ -68,6 +69,7 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   runId: string; live: boolean; from?: number; until?: number | null; inline?: boolean;
 }) {
   const { showToast, runs } = useRelay();
+  const files = useChatFiles(runs[runId]?.session_id);
   const [entries, setEntries] = useState<RunLogEntry[]>([]);
   const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
   const [error, setError] = useState<string | null>(null);
@@ -124,9 +126,9 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   const over = !live && (state === 'done' || error !== null);
   return <div className={`runlog ${inline ? 'is-inline' : ''}`}>
     {summary && over && !from && until === null && !repeatsLastReply(summary, blocks) && <section className="runlog-result" aria-label="结果">
-      <h4>结果</h4><MarkdownBlock text={summary} onCopy={showToast} /></section>}
+      <h4>结果</h4><MarkdownBlock text={summary} onCopy={showToast} files={files} /></section>}
     {blocks.map((block, i) => {
-      if (block.kind === 'text') return <div key={i} className="answer"><MarkdownBlock text={block.text} onCopy={showToast} /></div>;
+      if (block.kind === 'text') return <div key={i} className="answer"><MarkdownBlock text={block.text} onCopy={showToast} files={files} /></div>;
       if (block.kind === 'task') return <TaskBlock key={i} text={block.text} more={block.more || Boolean(from)} stray={block.stray} />;
       if (block.kind === 'note') return <p key={i} className="runlog-note"><span>{block.text}</span></p>;
       if (block.kind === 'output') return <pre key={i} className="runlog-out">{block.text}</pre>;

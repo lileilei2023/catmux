@@ -316,6 +316,10 @@ export class RelayApiClient {
     );
   }
 
+  async readArtifactFile(session: string, artifact: number): Promise<ReadFileResponse> {
+    return requestJson(`/api/sessions/${encodeURIComponent(session)}/artifact-file/${artifact}`);
+  }
+
   async getInsightsToday(projectId?: string | null): Promise<InsightsResponse> {
     const q = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
     return requestJson<InsightsResponse>(`/api/insights/today${q}`);

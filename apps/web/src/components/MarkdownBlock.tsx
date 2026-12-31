@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
-import { parseFlowBody } from '@relay/shared';
+import { bareFileReferences, fileReference, parseFlowBody } from '@relay/shared';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 import { parseInline, parseMarkdown, type Block, type Inline } from '../utils/markdown';
 import { FlowBlockCard } from './FlowBlockCard';
@@ -16,6 +16,7 @@ export interface MarkdownFiles {
   image: (src: string) => string | null;
   /** Opens a linked file, or null when the target is none. */
   link: (to: string) => (() => void) | null;
+  autoLink?: boolean;
 }
 
 const Files = createContext<MarkdownFiles | null>(null);
@@ -25,10 +26,26 @@ function FileLink({ to, children }: { to: string; children: ReactNode }) {
   return open ? <button type="button" className="md-filelink" title={to} onClick={open}>{children}</button> : <span>{children}</span>;
 }
 
+function PathText({ text, whole }: { text: string; whole?: boolean }) {
+  if (!useContext(Files)?.autoLink) return <>{text}</>;
+  const file = whole && fileReference(text);
+  if (file) return <FileLink to={file}>{text}</FileLink>;
+  let at = 0;
+  const nodes: ReactNode[] = [];
+  for (const ref of bareFileReferences(text)) {
+    nodes.push(text.slice(at, ref.at), <FileLink key={ref.at} to={ref.file}>{ref.label}</FileLink>);
+    at = ref.at + ref.label.length;
+  }
+  nodes.push(text.slice(at));
+  return <>{nodes}</>;
+}
+
 /** Only pictures of the workspace are loaded; one from the web stays a link, so that opening a file tells nobody. */
 function Picture({ src, alt, links }: { src: string; alt: string; links: boolean }) {
-  const url = useContext(Files)?.image(src);
+  const files = useContext(Files);
+  const url = files?.image(src);
   if (url) return <img src={url} alt={alt} loading="lazy" />;
+  if (links && files?.autoLink && fileReference(src)) return <FileLink to={src}>{alt || src}</FileLink>;
   return links && /^https?:\/\//i.test(src) ? <a href={src} target="_blank" rel="noopener noreferrer">{alt || src}</a> : <span>{alt || src}</span>;
 }
 
@@ -37,8 +54,8 @@ const inline = (text: string) => nodes(parseInline(text));
 function nodes(list: Inline[], links = true): ReactNode[] {
   return list.map((n, i) => {
     switch (n.type) {
-      case 'text': return n.text;
-      case 'code': return <code key={i}>{n.text}</code>;
+      case 'text': return links ? <PathText key={i} text={n.text} /> : n.text;
+      case 'code': return <code key={i}>{links ? <PathText text={n.text} whole /> : n.text}</code>;
       case 'strong': return <strong key={i}>{nodes(n.children, links)}</strong>;
       case 'em': return <em key={i}>{nodes(n.children, links)}</em>;
       case 'del': return <del key={i}>{nodes(n.children, links)}</del>;

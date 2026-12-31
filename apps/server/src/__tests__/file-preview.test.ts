@@ -124,3 +124,35 @@ it('stays in the checkout a file was opened from', async () => {
   expect((await get(far.raw_url)).body).toBe('# main');
   expect((await file('path=site/index.html&root=main')).content).toBe('<h1>main</h1>');
 });
+
+it.each([false, true])('grants an external reply artifact only to its session and serves sandboxed assets (SSH=%s)', async (remote) => {
+  const host = remote ? handle.db.createRemoteHost({ name: 'h', host: 'example.test', username: 'u' }) : null;
+  const project = handle.db.createProject({ name: 'p', cwd: join(home, 'main'), remote_host_id: host?.id });
+  const session = () => handle.db.createSession({ project_id: project.id, runner_mode: 'native', title: 't', cwd: project.cwd, remote_host_id: host?.id });
+  const chat = session();
+  const other = session();
+  const base = '/api/sessions/' + chat.id;
+  const external = join(home, 'lane/site/index.html');
+  const callbacks = handle.engine.ctx.createRunnerCallbacks(chat);
+  callbacks.onEvent({ kind: 'assistant', payload: { text: '[结果](<' + external + '>)\n' + join(home, 'outside.html') + '\n' + join(home, 'nonexistent.pdf') } });
+  let items = handle.db.listArtifacts(chat.id);
+  for (let i = 0; i < 50 && items.length < 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    items = handle.db.listArtifacts(chat.id);
+  }
+  expect(items.map(a => a.path_or_ref).sort()).toEqual([external, join(home, 'outside.html')].sort());
+  const artifact = items.find(a => a.path_or_ref === external)!;
+  const raw = base + '/raw/artifact-' + artifact.id + '/';
+  expect((await get(base + '/artifact-file/' + artifact.id)).json()).toMatchObject({ raw_url: raw + 'index.html' });
+  expect((await get(raw + 'index.html')).headers['content-security-policy']).toContain('sandbox allow-scripts');
+  expect((await get(raw + 'style.css')).headers['content-type']).toContain('text/css');
+  expect((await get(raw + 'app.js', { origin: 'null', 'sec-fetch-dest': 'script' })).statusCode).toBe(200);
+  expect((await get(raw + 'assets/a%20b%231.png')).rawPayload).toEqual(PNG);
+  expect((await get(raw + '..%2f..%2foutside.html')).statusCode).toBe(404);
+  expect((await get('/api/sessions/' + other.id + '/artifact-file/' + artifact.id)).statusCode).toBe(404);
+  expect((await get(base + '/file?path=' + encodeURIComponent(external))).statusCode).toBe(403);
+  const manual = await handle.app.inject({ method: 'POST', url: base + '/artifacts', payload: { kind: 'doc', path_or_ref: external, meta: { preview_ref: external } } });
+  expect((await get(base + '/artifact-file/' + manual.json().id)).statusCode).toBe(404);
+  await handle.app.inject({ method: 'PATCH', url: '/api/artifacts/' + artifact.id, payload: { path_or_ref: join(home, 'private.html') } });
+  expect((await get(raw + 'index.html')).statusCode).toBe(404);
+});

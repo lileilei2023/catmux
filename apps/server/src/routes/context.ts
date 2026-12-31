@@ -42,6 +42,7 @@ import type { Intake } from '../scheduler/intake.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
 import { changedDeliverables, snapshot, type Snapshot } from './turn-artifacts.js';
+import { registerReplyFiles } from './artifact-files.js';
 
 /** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
 const FRESH_REQUEST_MS = 3000;
@@ -690,6 +691,9 @@ export class RouteContext {
         // A slash command such as /compact ends with its output and without a Stop hook.
         if (session.runner_mode === 'native' && this.commandEnded(sessionId, saved)) callbacks.onStatus('idle', 'command_done');
         this.subagents.observe(sessionId, saved);
+        if (event.kind === 'assistant' && typeof event.payload.text === 'string') {
+          void registerReplyFiles(this, session, event.payload.text).catch(() => {});
+        }
         if (event.kind === 'assistant' && !event.parentToolUseId && typeof event.payload.text === 'string') {
           this.flow.observe(sessionId, event.payload.text);
         }

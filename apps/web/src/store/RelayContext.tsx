@@ -261,7 +261,7 @@ interface RelayContextValue {
   createArtifact: (sessionId: string, req: CreateArtifactRequest) => Promise<Artifact | null>;
   updateArtifact: (artifactId: number, req: UpdateArtifactRequest) => Promise<Artifact | null>;
   deleteArtifact: (sessionId: string, artifactId: number) => Promise<boolean>;
-  openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main') => Promise<void>;
+  openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main', artifactId?: number) => Promise<void>;
 }
 
 const RelayContext = createContext<RelayContextValue | null>(null);
@@ -1516,9 +1516,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   );
 
   const openFilePreview = useCallback(
-    async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main') => {
+    async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main', artifactId?: number) => {
       try {
-        setFilePreview({ ...await apiClient.readFile(scope, id, path, root), scope, id });
+        const file = artifactId === undefined ? await apiClient.readFile(scope, id, path, root) : await apiClient.readArtifactFile(id, artifactId);
+        setFilePreview({ ...file, scope, id });
       } catch (err) {
         showToast(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
       }
