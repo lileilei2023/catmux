@@ -971,6 +971,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     ctx.clearTerminalBuffer(session.id);
 
     const children = ctx.db.listSessionChildren(session.id);
+    ctx.engine.abandonSessionLanes(session.id);
     ctx.db.deleteSessionCascade(session.id);
     ctx.sse.broadcast({ type: 'session_deleted', data: { id: session.id } });
     for (const child of children) {

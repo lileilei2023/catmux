@@ -12,6 +12,47 @@ afterEach(async () => { await w?.close(); });
 const item = (title: string, lane: string, files?: string[]) => ({ title, accept: [`${title}能用`], lane, ...(files ? { files } : {}) });
 const never = new Promise<never>(() => {});
 
+it('returns unfinished requirements in place when an execution is abandoned, not when the conversation is archived', async () => {
+  await open();
+  const chat = await w.begin([item('保留现场', 'A'), item('已完成', 'A')]);
+  const task = w.lane('A');
+  const [unfinished, finished] = w.items();
+  w.flow.updateItem(unfinished.id, { priority: 'P0', priority_by: 'user' });
+  w.flow.updateItem(finished.id, { status: 'done', verify: '已验证' });
+  w.commit(task, 'preserved.txt', '保留提交\n', unfinished.number);
+  writeFileSync(join(task.worktree_path!, 'draft.txt'), '保留改动');
+  const api = w.handle.app;
+  const archived = await api.inject({ method: 'PATCH', url: `/api/sessions/${chat}`, payload: { archived: true } });
+  expect(archived.statusCode).toBe(200);
+  expect(w.flow.getItem(unfinished.id)).toMatchObject({ status: 'doing', task_id: task.id });
+  const deleted = await api.inject({ method: 'DELETE', url: `/api/sessions/${chat}` });
+  expect(deleted.statusCode).toBe(200);
+  expect(w.db.getTask(task.id)).toBeNull();
+  expect(w.flow.getItem(unfinished.id)).toMatchObject({
+    number: unfinished.number, title: unfinished.title, accept: unfinished.accept, source: 'chat', session_id: chat,
+    priority: 'P0', priority_by: 'user', status: 'todo', task_id: null, train_id: null,
+  });
+  expect(w.flow.getItem(finished.id)).toMatchObject({ status: 'done', verify: '已验证' });
+  const changed = await api.inject({ method: 'PATCH', url: `/api/items/${unfinished.id}`, payload: { priority: 'P1' } });
+  expect(changed.statusCode).toBe(200);
+  expect(readFileSync(join(task.worktree_path!, 'draft.txt'), 'utf8')).toBe('保留改动');
+  expect(w.git('branch', '--list', task.branch_name!)).toContain(task.branch_name);
+  expect(w.git('show', `${task.branch_name}:preserved.txt`)).toBe('保留提交');
+});
+
+it('does not put boarded requirements back into the pool when their task is closed', async () => {
+  await open();
+  const chat = await w.begin([item('已上车', 'A')]);
+  const task = w.lane('A');
+  w.commit(task, 'boarded.txt', 'boarded\n', 1);
+  w.chat.say(chat, report(done(1)));
+  await w.confirmed();
+  const deleted = await w.handle.app.inject({ method: 'DELETE', url: `/api/tasks/${task.id}` });
+  expect(deleted.statusCode).toBe(409);
+  expect(w.items()[0]).toMatchObject({ number: 1, status: 'ready', train_id: task.train_id });
+  expect(w.db.getTask(task.id)?.status).toBe('boarded');
+});
+
 it('takes three requirements on two lanes from one message to main, without any GitHub', async () => {
   await open({ files: { 'notes.txt': 'x\n' }, config: { releaseCmd: 'cat a1.txt >> "$HOME/released"; pwd >> "$HOME/where"' } });
   // The user has work of their own in the main folder the whole time.

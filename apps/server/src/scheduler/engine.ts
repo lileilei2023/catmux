@@ -641,6 +641,39 @@ export class FlowEngine {
 
   // ---- Stopping, repairing, retrying ----
 
+  /** Discard the execution, not its requirements or anything on disk. */
+  abandonTask(taskId: string): boolean {
+    const task = this.db.getTask(taskId);
+    if (!task) return false;
+    const protectedLane = task.status === 'done' || ABOARD.has(task.status)
+      || this.lanePullRequest(task)?.state === 'merged';
+    const issueSources = new Map<number, string>();
+    for (const child of task.context?.issueNumbers ? this.db.listTasks({ projectId: task.project_id }) : []) {
+      if (child.parent_task_id !== task.id) continue;
+      this.setTask(child.id, { parent_task_id: null, status: protectedLane || child.status === 'done' ? 'done' : 'backlog' });
+      if (child.github_issue_num && child.status !== 'done') issueSources.set(child.github_issue_num, child.id);
+    }
+    if (!protectedLane) {
+      for (const item of this.laneItems(task)) {
+        if (item.status === 'done' || item.status === 'ready') continue;
+        this.setItem(item.id, { task_id: issueSources.get(item.issue_number ?? 0) ?? null, train_id: null, status: 'todo', note: null, verify: null, commit_sha: null });
+      }
+    }
+    if (!this.db.deleteTask(task.id)) return false;
+    this.ctx.sse.broadcast({ type: 'task_deleted', data: { id: task.id } });
+    return true;
+  }
+
+  abandonSessionLanes(sessionId: string): void {
+    for (const task of this.db.listTasks()) {
+      if (task.session_id !== sessionId || task.status === 'done' || ABOARD.has(task.status)) continue;
+      // A separate Codex job and a lane already checking/publishing do not
+      // disappear just because the chat displaying their output was removed.
+      if ((task.block_index != null && this.blockOf(task)?.kind !== 'develop') || this.usesCodex(task)) continue;
+      this.abandonTask(task.id);
+    }
+  }
+
   stopLane(task: Task, detail: string, extra: { reason?: StopReason; payload?: Record<string, unknown> } = {}): void {
     const data = this.setTask(task.id, { status: 'frozen' });
     for (const x of this.laneItems(data)) this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
