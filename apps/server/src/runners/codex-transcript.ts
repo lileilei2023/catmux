@@ -74,7 +74,7 @@ export class CodexTranscriptParser {
   private readonly under = new Map<string, string>();
   private readonly hidden = new Set<string>();
   private active: boolean | null = null;
-  private failed = false;
+  private stopped = false;
   /** Reads lines without reporting them: an existing record that only tells the state. */
   quiet = false;
 
@@ -116,23 +116,24 @@ export class CodexTranscriptParser {
     switch (p.type) {
       case 'task_started':
         this.active = true;
-        this.failed = false;
+        this.stopped = false;
         if (!this.quiet) this.cb.onTurnStart?.();
         return;
       case 'task_complete':
-        if (this.active === false && this.failed) return;
+        if (this.active === false && this.stopped) return;
         this.active = false;
         if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'complete' });
         return;
       case 'turn_aborted':
         this.active = false;
+        this.stopped = true;
         if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'aborted', reason: str(p.reason) || 'interrupted' });
         return;
       case 'error': {
         // The turn is over; a task_complete may still follow.
         const message = str(p.message) || 'Codex 报告了一个错误';
         this.active = false;
-        this.failed = true;
+        this.stopped = true;
         if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'error', message });
         return;
       }
