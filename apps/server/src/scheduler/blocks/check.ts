@@ -1,6 +1,7 @@
 import { buildFixPrompt, type GateReport, type Project, type Task, type Train } from '@relay/shared';
 import { addDetachedWorktree, execGitOrThrow, removeDetachedWorktree, resolveBaseRef, revParse } from '../../git/index.js';
 import type { FlowEngine } from '../engine.js';
+import { backToWork } from '../train-manual.js';
 import { freshenTrain, installDependencies, laneBase } from './prepare.js';
 import type { LaneBlock, Outcome, TrainBlock } from './types.js';
 
@@ -27,7 +28,8 @@ export async function checkLane(e: FlowEngine, project: Project, task: Task, com
   return { report, summary };
 }
 
-export const check: LaneBlock = async (e, { project, task, block }) => {
+export const check: LaneBlock = async (e, { project, task: found, block }) => {
+  const task = await backToWork(e, project, found);
   const { report, summary } = await checkLane(e, project, task, block.command);
   // "skipped" keeps the timeline from showing a green check where nothing was run.
   if (report.passed) return { do: 'next', summary, skipped: summary.startsWith('未配置检查命令') };

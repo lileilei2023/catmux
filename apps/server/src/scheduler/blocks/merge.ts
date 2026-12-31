@@ -9,6 +9,7 @@ import {
 } from '../../git/index.js';
 import { errorText, type FlowEngine } from '../engine.js';
 import { checkLane, checkTrainHead, checkedSha, compactFailure } from './check.js';
+import { heldTrain, leftBehind } from '../train-manual.js';
 import { freshenTrain, installDependencies, openTrain } from './prepare.js';
 import { cleanLane, landTrain, pushLatest, recordTrainPullRequest, syncPullRequest } from './publish.js';
 import type { LaneBlock, Outcome, TrainBlock } from './types.js';
@@ -20,6 +21,12 @@ export const boardTrain: LaneBlock = (e, step) => e.serial(`${step.project.id}:t
   let { task } = step;
   const o = e.git(project); const { cwd } = project;
   const dir = task.worktree_path;
+  if (leftBehind(e, task)) {
+    // Its train was called off after the lane was checked: it gets rid of what that train carried, and is checked again.
+    e.setRun(step.run.id, { status: 'interrupted' });
+    e.setTask(task.id, { block_index: e.blocksOf(task).findIndex((x) => x.kind === 'check') });
+    return { do: 'again' };
+  }
   if (!dir) return { do: 'stop', summary: '工作树不在了，没法上车' };
   if (e.lanePullRequest(task)?.state === 'closed') return { do: 'stop', summary: '这条 PR 在 GitHub 上被关闭了' };
   const train = await e.serial(`${project.id}:refs`, async () => { await e.fetch(project); return openTrain(e, project, task.train_id, e.pipelineOf(task), Boolean(task.context?.express)); });
@@ -90,7 +97,10 @@ const local = (files: string[], detail: string): Outcome => ({
   summary: files.length ? `这些文件有没提交的改动：${files.join('、')}` : detail, payload: { files },
 });
 
-export const mergeTrain: TrainBlock = (e, { project, train }) => e.serial(`${project.id}:train`, async () => {
+export const mergeTrain: TrainBlock = (e, { project, train, run }) => e.serial(`${project.id}:train`, async () => {
+  // While this waited for its turn a lane may have been taken off, or the whole train called off.
+  if (heldTrain(e, train)) return { do: 'wait' };
+  if (e.store.getRun(run.id)?.status === 'interrupted') return { do: 'again' };
   if (train.merged_sha) {
     const stuck = await advanceLocalMain(e, project, train);
     return stuck ?? { do: 'next', summary: `已经合进 ${train.base_branch}` };

@@ -54,6 +54,8 @@ export class GitHub {
   /** Set to make GitHub unreachable for issues. */
   down: string | null = null;
   comments: Array<{ author: { login: string }; body: string }> = [];
+  /** What GitHub answers instead of doing it; null lets a command through. */
+  fails: ((args: string[]) => string | null) | null = null;
   /** Runs once a command has done its work, before the caller hears of it. */
   after: ((args: string[]) => Promise<void>) | null = null;
   constructor(readonly origin: string) {}
@@ -91,6 +93,8 @@ export class GitHub {
     this.notice();
     const ok = (stdout: unknown = '') => ({ exitCode: 0, stderr: '', stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout) });
     const no = (stderr: string) => ({ exitCode: 1, stderr, stdout: '' });
+    const trouble = this.fails?.(args);
+    if (trouble) return no(trouble);
     const arg = (name: string) => args[args.indexOf(name) + 1];
     const pr = this.prs.find((x) => x.number === Number(args[2]));
     const issues = args[0] === 'api' ? args.find((x) => x.startsWith('repos/{owner}/{repo}/issues')) : undefined;
@@ -121,6 +125,10 @@ export class GitHub {
         return ok(`https://github.com/o/r/pull/${made.number}\n`);
       }
       case 'view': return pr ? ok(this.json(pr)) : no('not found');
+      case 'close':
+        if (pr!.state === 'MERGED') return no(`Pull request #${pr!.number} can't be closed because it was already merged`);
+        pr!.state = 'CLOSED';
+        return ok();
       case 'ready': pr!.draft = false; return ok();
       case 'edit':
         if (!this.labels.has(arg('--add-label'))) return no(`'${arg('--add-label')}' not found`);

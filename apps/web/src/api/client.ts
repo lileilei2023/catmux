@@ -33,6 +33,9 @@ import type {
   UpdateRemoteHostRequest,
   UpdateSessionRequest,
   FlowMode,
+  EjectResult,
+  Train,
+  TrainManual,
 } from '@relay/shared';
 
 export type SseConnectionState = 'connected' | 'connecting' | 'disconnected';
@@ -54,6 +57,14 @@ export class RelayApiClient {
       method: 'POST', body: JSON.stringify(request), signal,
     });
   }
+
+  // ---- Changing what a train carries ----
+
+  /** What would be affected, and why it cannot be done. */
+  getTrainManual = (trainId: string) => requestJson<TrainManual>(`/api/trains/${encodeURIComponent(trainId)}/manual`);
+  ejectLane = (trainId: string, taskId: string) =>
+    requestJson<EjectResult>(`/api/trains/${encodeURIComponent(trainId)}/eject/${encodeURIComponent(taskId)}`, { method: 'POST', body: '{}' });
+  cancelTrain = (trainId: string) => requestJson<Train>(`/api/trains/${encodeURIComponent(trainId)}/cancel`, { method: 'POST', body: '{}' });
 
   async getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>('/api/health');

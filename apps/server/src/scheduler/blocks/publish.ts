@@ -31,10 +31,10 @@ export async function recordLanePullRequest(e: FlowEngine, project: Project, tas
     items: e.laneItems(task).filter((x) => x.status !== 'blocked'), roots, issues: issuesOf(task), report: task.gate_report,
     changes: [...subjects, ...await changedFiles(e, project, from, head)],
   });
-  const patch = { title: publicText(task.title, roots).slice(0, 200), body, head_branch: task.branch_name!, base_branch: base, head_sha: head };
+  const patch = { title: publicText(task.title, roots).slice(0, 200), body, head_branch: task.branch_name!, base_branch: base, head_sha: head, train_id: task.train_id };
   const known = e.lanePullRequest(task);
   if (known) return e.setPullRequest(known.id, patch);
-  const pr = e.store.createPullRequest({ project_id: project.id, kind: 'lane', task_id: task.id, train_id: task.train_id, ...patch });
+  const pr = e.store.createPullRequest({ project_id: project.id, kind: 'lane', task_id: task.id, ...patch });
   e.ctx.sse.broadcast({ type: 'pull_request', data: pr });
   return pr;
 }
