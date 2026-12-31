@@ -42,6 +42,16 @@ export function formatWhen(ts: number, now = Date.now()): string {
   return d.toDateString() === new Date(now).toDateString() ? formatClockTime(ts) : `${d.getMonth() + 1}月${d.getDate()}日 ${formatClockTime(ts)}`;
 }
 
+/** "今天", "昨天", "12月28日", with the year when it is another one. */
+export function formatDay(ts: number, now = Date.now()): string {
+  const d = new Date(ts);
+  const today = new Date(now);
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return '今天';
+  if (d.toDateString() === yesterday.toDateString()) return '昨天';
+  return `${d.getFullYear() === today.getFullYear() ? '' : `${d.getFullYear()}年`}${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
 export function formatDuration(ms: number): string {
   const sec = Math.max(0, Math.round(ms / 1000));
   if (sec < 60) return `${sec} 秒`;

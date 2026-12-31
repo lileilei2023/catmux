@@ -43,7 +43,7 @@ import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
 import type { CodexRunner, Outcome } from './blocks/types.js';
 import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
-import { finishTrain, pollPullRequests } from './finish.js';
+import { finishTrain, noticeMerged, pollPullRequests } from './finish.js';
 
 /** Lanes the engine keeps moving; any other status waits for a person or is over. */
 const LIVE: ReadonlySet<TaskStatus> = new Set(['ready', 'running', 'verifying', 'repairing']);
@@ -128,7 +128,11 @@ export class FlowEngine {
       if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
     }
     for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
-    this.every(this.options.pollPullRequestsMs ?? 45_000, () => pollPullRequests(this));
+    const branches = new Map<string, string>();
+    this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
+      await pollPullRequests(this);
+      await noticeMerged(this, branches);
+    });
   }
 
   async stop(): Promise<void> {

@@ -38,6 +38,7 @@ import type {
   UpdateSessionRequest,
   FlowMode,
 } from '@relay/shared';
+import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
@@ -115,7 +116,13 @@ interface RelayContextValue {
   /** The requirement shown in place of the page, if any. */
   openItemId: string | null;
   openItem: (id: string) => void;
-  closeItem: () => void;
+  /** The train shown in place of the page, if any. */
+  openTrainId: string | null;
+  openTrain: (id: string) => void;
+  /** Goes back to the requirement or train this one was opened from, or to the page. */
+  closeDetail: () => void;
+  /** What closeDetail leads to; null for the page. */
+  detailBehind: Detail['kind'] | null;
   /** The process of one run, shown on top of the page it was opened from. */
   openRunId: string | null;
   openRun: (id: string) => void;
@@ -240,7 +247,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const [flowVersion, setFlowVersion] = useState(0);
   const [pipelinesVersion, setPipelinesVersion] = useState(0);
   const [runs, setRuns] = useState<Record<string, Run>>({});
-  const [openItemId, setOpenItemId] = useState<string | null>(null);
+  const [trail, setTrail] = useState<Detail[]>([]);
+  const shown = trail.at(-1);
+  const openItemId = shown?.kind === 'item' ? shown.id : null;
+  const openTrainId = shown?.kind === 'train' ? shown.id : null;
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [panelRunId, setPanelRunId] = useState<string | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('project');
@@ -268,7 +278,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   // UI state
   const [activePage, setPage] = useState<PageKey>('work');
   const setActivePage = useCallback((page: PageKey) => {
-    setOpenItemId(null);
+    setTrail([]);
     setOpenRunId(null);
     setPage(page);
   }, []);
@@ -504,12 +514,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [flowVersion, reloadHome]);
 
-  const openItem = useCallback((id: string) => {
-    setOpenItemId(id);
+  const openDetail = useCallback((next: Detail) => {
+    setTrail(prev => stepTo(prev, next));
     setOpenRunId(null);
     setMobileMenuOpen(false);
   }, []);
-  const closeItem = useCallback(() => setOpenItemId(null), []);
+  const openItem = useCallback((id: string) => openDetail({ kind: 'item', id }), [openDetail]);
+  const openTrain = useCallback((id: string) => openDetail({ kind: 'train', id }), [openDetail]);
+  const closeDetail = useCallback(() => setTrail(prev => prev.slice(0, -1)), []);
   const openRun = useCallback((id: string) => setOpenRunId(id), []);
   const closeRun = useCallback(() => setOpenRunId(null), []);
   const showRun = useCallback((id: string | null) => {
@@ -979,8 +991,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const clearChatAnchor = useCallback(() => setChatAnchor(null), []);
 
   const { news: sessionNews, announce, trainChanged } = useAttention({
-    sessions, needsYou, activeSessionId: activePage === 'work' && !openItemId && !openRunId ? activeSessionId : null,
-    openSession: selectSession, openHome: () => setActivePage('home'), showToast, once: onceRef.current,
+    sessions, needsYou, activeSessionId: activePage === 'work' && !shown && !openRunId ? activeSessionId : null,
+    openSession: selectSession, openHome: () => setActivePage('home'), openTrain, showToast, once: onceRef.current,
   });
   announceRef.current = announce;
   trainRef.current = trainChanged;
@@ -1407,7 +1419,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     mergeRuns,
     openItemId,
     openItem,
-    closeItem,
+    openTrainId,
+    openTrain,
+    closeDetail,
+    detailBehind: trail.at(-2)?.kind ?? null,
     openRunId,
     openRun,
     closeRun,

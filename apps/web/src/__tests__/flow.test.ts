@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_PIPELINES, validatePipeline, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
+import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type TrainLane, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
-import { formatAgo, formatWan } from '../utils/format';
+import { formatAgo, formatDay, formatWan } from '../utils/format';
 import { departs, groupHome, needTasks, splitIntake } from '../utils/home';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock } from '../utils/pipeline';
 import { contextUse, limitView, limitsOf } from '../utils/limits';
 import { buildProjectTree, projectBadge } from '../utils/projects';
 import { groupSteps, joinSubagents } from '../utils/steps';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
-import { buildTimeline } from '../utils/timeline';
+import { buildTimeline, buildTrainTimeline } from '../utils/timeline';
+import { stepTo } from '../utils/trail';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
   id: `i${number}`, number, project_id: 'p', title: `t${number}`, accept: [], session_id: 's', task_id: null, train_id: null, status: 'doing',
@@ -35,7 +36,6 @@ describe('groups of the home page', () => {
     ], []);
     expect(out.needs.map(b => [b.key, ids(b.entries)])).toEqual([['go', ['i1', 'i2']], ['stuck', ['i4', 'i3']]]);
     expect(ids(out.ready)).toEqual(['i2', 'i1']);
-    expect(out.trains).toEqual([]);   // it already asks above
     expect(ids(out.active)).toEqual(['i5']);
     expect(ids(out.todo)).toEqual(['i6']);
     expect(ids(out.done)).toEqual(['i7']);
@@ -64,10 +64,6 @@ describe('groups of the home page', () => {
     expect(fresh.needs.map(b => ids(b.entries))).toEqual([['i1']]);
     expect(fresh.active).toEqual([]);
   });
-  it('offers a train that has something on board and is not asking', () => {
-    const out = groupHome([entry(item(1, { train_id: 'T', status: 'ready' }), 'ready'), entry(item(2, { status: 'ready' }), 'ready')], []);
-    expect(out.trains).toEqual([{ trainId: 'T', count: 1 }]);
-  });
   it('takes one requirement per line, without list marks but with numbers that belong to it', () => {
     expect(splitIntake('- 一\n\n2. 二\n 3、三\n404 页面要改\n* 五')).toEqual(['一', '二', '三', '404 页面要改', '五']);
   });
@@ -91,6 +87,51 @@ describe('timeline of a requirement', () => {
     const rows = buildTimeline({ item: it1, train: null, pull_requests: [], entry: entry(it1, 'needs_you', [waiting, need('old', {}, { status: 'resolved' })]), runs: [run('opened', 299, { block: 'open_pr', status: 'failed' })] });
     expect(rows.map(r => r.key)).toEqual(['created', 'opened', 'q']);
   });
+});
+
+describe('timeline of a train', () => {
+  const train = { id: 'T', created_at: 100, released_at: null } as Train;
+  const lane = { task_id: 'L', state: 'aboard', stages: [{ kind: 'merge', state: 'passed', ended_at: 300 }] } as unknown as TrainLane;
+  const none = { train, lanes: [], runs: [], pull_request: null, needs: [], ended_at: null };
+  it('keeps the times it stopped, and says "go" when it was said', () => {
+    const rows = buildTrainTimeline({
+      ...none, phase: 'done', lanes: [lane, { ...lane, task_id: 'late', state: 'left' }], ended_at: 900,
+      runs: [run('asked', 310, { block: 'confirm', ended_at: 600 }), run('again', 305, { block: 'confirm', status: 'interrupted' }), run('merge', 610, { block: 'merge' })],
+      needs: [need('go', { reason: 'confirm_departure', trainId: 'T' }, { status: 'resolved', created_at: 310 }),
+        need('halt', { reason: 'confirm_departure', trainId: 'T', stopped: true }, { status: 'resolved', created_at: 620, resolved_at: 700 })],
+      pull_request: { id: 'pr', kind: 'train', created_at: 304, merged_at: 650 } as PullRequest,
+    });
+    expect(rows.map(r => [r.key, r.kind])).toEqual([['opened', 'state'], ['L', 'lane'], ['pr', 'pr'], ['asked', 'run'], ['merge', 'run'], ['halt', 'stop'], ['closed', 'state']]);
+  });
+  it('shows an open question once', () => {
+    const rows = buildTrainTimeline({ ...none, phase: 'asking', runs: [run('asked', 310, { block: 'confirm', status: 'waiting' })], needs: [need('go', { reason: 'confirm_departure', trainId: 'T' }, { created_at: 311 })] });
+    expect(rows.map(r => r.key)).toEqual(['opened', 'go']);
+  });
+});
+
+describe('going from a train to a requirement and back', () => {
+  it('returns to a page that is already behind instead of stacking it again', () => {
+    const a = { kind: 'train' as const, id: 'T' }; const b = { kind: 'item' as const, id: 'i' };
+    expect(stepTo(stepTo([], a), b)).toEqual([a, b]);
+    expect(stepTo([a, b], { ...a })).toEqual([a]);
+    expect(stepTo([a], { kind: 'item', id: 'T' })).toHaveLength(2);
+  });
+  it('names days the way people do', () => {
+    const now = new Date(2027, 0, 1, 9).getTime();
+    expect([0, 10, 48].map(h => formatDay(now - h * 3_600_000, now))).toEqual(['今天', '昨天', '2026年12月30日']);
+  });
+});
+
+describe('what a pipeline does that may surprise', () => {
+  const of = (id: string, project = {}) => pipelineCautions(BUILTIN_PIPELINES.find(p => p.id === id)!, { hasChecks: true, releaseCmd: 'ship', branch: 'main', ...project });
+  it('has nothing to say about a train that checks, asks and publishes', () => expect(of('builtin:train')).toEqual([]));
+  it('warns when nobody is asked before the main branch changes', () => {
+    const train = BUILTIN_PIPELINES.find(p => p.id === 'builtin:train')!;
+    const silent = { ...train, train: train.train.map(b => (b.kind === 'confirm' ? { ...b, on: false } : b)) };
+    expect(pipelineCautions(silent, { hasChecks: true, releaseCmd: null, branch: 'main' }).map(c => [c.level, c.text])).toEqual([
+      ['warn', '没有「确认」，全部上车后会自动合进 main，不会先问你'], ['info', '没有配置发布命令，走到「发布」会跳过，只合进 main']]);
+  });
+  it('warns about checks without a command', () => expect(of('builtin:changes_only', { hasChecks: false }).map(c => c.level)).toEqual(['warn', 'info']));
 });
 
 describe('calling the user back', () => {

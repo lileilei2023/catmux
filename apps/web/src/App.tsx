@@ -2,6 +2,7 @@ import { Sidebar } from './components/Sidebar';
 import { Topbar } from './components/Topbar';
 import { Modals } from './components/Modals';
 import { ItemDetail } from './components/ItemDetail';
+import { TrainDetail } from './components/TrainDetail';
 import { RunPage } from './components/RunView';
 import { AutomationPage } from './pages/AutomationPage';
 import { HomePage } from './pages/HomePage';
@@ -16,9 +17,12 @@ const PAGES: Record<PageKey, { name: string; Page: () => JSX.Element | null }> =
   settings: { name: '设置', Page: SettingsPage },
 };
 
+const BACK = { item: '返回事项', train: '返回班车' };
+
 function RelayShell() {
-  const { activePage, openItemId, openRunId, closeRun, sidebarFolded, mobileMenuOpen, setMobileMenuOpen, toast } = useRelay();
+  const { activePage, openItemId, openTrainId, detailBehind, openRunId, closeRun, sidebarFolded, mobileMenuOpen, setMobileMenuOpen, toast } = useRelay();
   const { name, Page } = PAGES[activePage];
+  const back = detailBehind ? BACK[detailBehind] : name;
 
   return (
     <>
@@ -33,8 +37,9 @@ function RelayShell() {
           }}
         >
           <Topbar />
-          {openRunId ? <RunPage runId={openRunId} onBack={closeRun} back={openItemId ? '返回事项' : name} />
-            : openItemId ? <ItemDetail itemId={openItemId} back={name} />
+          {openRunId ? <RunPage runId={openRunId} onBack={closeRun} back={openItemId ? BACK.item : openTrainId ? BACK.train : name} />
+            : openItemId ? <ItemDetail itemId={openItemId} back={back} />
+              : openTrainId ? <TrainDetail trainId={openTrainId} back={back} />
               : <Page />}
         </main>
       </div>

@@ -28,7 +28,7 @@ function readTree(): TreeState {
 export function Sidebar() {
   const {
     projects, activeProjectId, remoteHosts, sessions, activeSessionId, needsYou, home, sessionNews, pendingNeedsYouCount, gitByProject,
-    activePage, setActivePage, openItemId, openRunId, setSidebarFolded, setMobileMenuOpen, setProjectModalOpen, openNewSessionModal, openSettings,
+    activePage, setActivePage, openItemId, openTrainId, openRunId, setSidebarFolded, setMobileMenuOpen, setProjectModalOpen, openNewSessionModal, openSettings,
     selectProject, selectSession, startChat, updateSession, deleteSession, renameSessionGroup, abortSession, updateProject, deleteProject,
     openPromptDialog, showToast,
   } = useRelay();
@@ -293,7 +293,7 @@ export function Sidebar() {
       </div>
 
       <ProjectTree machines={machines} hidden={hidden} activeProjectId={activeProjectId}
-        activeSessionId={activePage === 'work' && !openItemId && !openRunId ? activeSessionId : null}
+        activeSessionId={activePage === 'work' && !openItemId && !openTrainId && !openRunId ? activeSessionId : null}
         waiting={waiting} news={sessionNews} open={tree.open} pinned={tree.pinned} searching={Boolean(query.trim())} git={gitByProject} actions={actions} />
       <QuotaOverview />
 

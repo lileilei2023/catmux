@@ -43,6 +43,7 @@ export function Topbar() {
     showToast,
     sseStatus,
     openItemId,
+    openTrainId,
     openRunId,
   } = useRelay();
 
@@ -50,7 +51,7 @@ export function Topbar() {
 
   const askRollback = useRollback();
   const fork = useFork();
-  const inDetail = Boolean(openItemId || openRunId);
+  const inDetail = Boolean(openItemId || openTrainId || openRunId);
   const isWork = activePage === 'work' && !inDetail;
   const badge = activeSession ? SESSION_BADGE[activeSession.status] ?? SESSION_BADGE.idle : null;
 
@@ -155,7 +156,7 @@ export function Topbar() {
           }
         }}
       >
-        {isWork ? (activeSession ? activeSession.title : '工作台') : openRunId ? '执行过程' : openItemId ? '事项' : PAGE_TITLES[activePage]}
+        {isWork ? (activeSession ? activeSession.title : '工作台') : openRunId ? '执行过程' : openItemId ? '事项' : openTrainId ? '班车' : PAGE_TITLES[activePage]}
       </h1>
 
       {isWork && activeSession && (

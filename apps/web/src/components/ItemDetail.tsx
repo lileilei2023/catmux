@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { BLOCK_INFO, splitAttachments, type Artifact, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
+import { BLOCK_INFO, splitAttachments, type Artifact, type GateReport, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
 import { fixPullRequest, getItem, getPullRequest, markItemSeen, syncPullRequest, updateItem } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -25,7 +25,7 @@ export function usageLine(usage: ItemUsage): string | null {
   ].filter(Boolean).join(' · ');
 }
 
-function Overlay({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Overlay({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', onKey);
@@ -64,7 +64,7 @@ function PullRequestDiff({ pr, onClose }: { pr: PullRequest; onClose: () => void
 
 const PR_STATE = { open: { label: '等合并', cls: 'blue' }, merged: { label: '已合并', cls: 'green' }, closed: { label: '已关闭', cls: '' } };
 
-function PullRequestRow({ pr, onChanged }: { pr: PullRequest; onChanged: () => void }) {
+export function PullRequestRow({ pr, onChanged }: { pr: PullRequest; onChanged: () => void }) {
   const { showToast } = useRelay();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -116,14 +116,11 @@ function ArtifactRow({ art }: { art: Artifact }) {
   </button></li>;
 }
 
-function CheckRow({ detail }: { detail: Detail }) {
+function CheckRow({ report, session }: { report: GateReport; session: string | null }) {
   const { openFilePreview, showToast } = useRelay();
   const [open, setOpen] = useState(false);
-  const report = detail.task?.gate_report;
-  if (!report) return null;
   const count = (status: string) => report.checks.filter(c => c.status === status).length;
   const skipped = report.checks.filter(c => c.status === 'skipped').map(c => c.label);
-  const session = detail.task?.session_id ?? detail.item.session_id;
   return <li className="product">
     <button type="button" className="product-main" onClick={() => setOpen(true)}>
       <Icon name="ClipboardCheck" size={16} className="blue" />
@@ -142,9 +139,11 @@ const FIX_REASON: Record<string, string> = {
   no_actionable_signals: 'CI 和评审里没有要修的内容', pr_fix_attempts_exceeded: '已经自动修过几次了，需要你看一下', no_chat: '来源对话不在了',
 };
 
-const STATE_TEXT = { created: '登记了这条需求', released: '已发布', done: '已完成', cancelled: '已取消' };
+const STATE_TEXT = { created: '登记了这条需求', opened: '开了这趟班车', released: '已发布', done: '已完成', cancelled: '已取消' };
 
-function Row({ row }: { row: TimelineRow }) {
+const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+export function Row({ row }: { row: TimelineRow }) {
   const { openRun } = useRelay();
   if (row.kind === 'run') {
     const { run } = row;
@@ -154,7 +153,7 @@ function Row({ row }: { row: TimelineRow }) {
       <Icon name={status.icon} size={16} className={status.tone} />
       <span className="tl-main">
         <span className="tl-title"><b>{isSubtask(run) ? run.title || '子任务' : runTitle(run)}</b>
-          <span className="small">{[isSubtask(run) && '子任务', status.label, !isSubtask(run) && run.ended_at && run.ended_at - run.started_at >= 1000 && formatDuration(run.ended_at - run.started_at)].filter(Boolean).join(' · ')}</span></span>
+          <span className="small">{[isSubtask(run) && '子任务', status.label, !isSubtask(run) && run.ended_at && run.ended_at - run.started_at >= 1000 && `${run.block === 'confirm' ? '等了 ' : ''}${formatDuration(run.ended_at - run.started_at)}`].filter(Boolean).join(' · ')}</span></span>
         {run.summary && <span className="tl-note"><MarkdownLine text={run.summary} /></span>}
         {isSubtask(run) && <RunMeta run={run} />}
       </span>
@@ -171,7 +170,12 @@ function Row({ row }: { row: TimelineRow }) {
       : ['GitPullRequest', 'blue', `开了${row.pr.kind === 'train' ? '班车 ' : ' '}PR #${row.pr.number}`, row.pr.title] as const
     : row.kind === 'need'
       ? ['CircleAlert', 'orange', `等你：${row.need.title}`, null] as const
-      : [row.state === 'created' ? 'Pencil' : row.state === 'cancelled' ? 'Ban' : 'CircleCheck',
+      : row.kind === 'stop'
+      ? ['CirclePause', 'orange', row.need.resolved_at ? `停下来等你，${formatDuration(row.need.resolved_at - row.need.created_at)}后继续` : '停下来等过你',
+        text(row.need.payload.detail) ?? row.need.title] as const
+      : row.kind === 'lane'
+      ? ['ListPlus', 'green', `lane ${row.lane.key} 上车了`, row.lane.title] as const
+      : [row.state === 'created' || row.state === 'opened' ? 'Pencil' : row.state === 'cancelled' ? 'Ban' : 'CircleCheck',
         row.state === 'done' || row.state === 'released' ? 'green' : 'dim', STATE_TEXT[row.state], row.note] as const;
   return <li className="tl-row"><div>
     <Icon name={icon} size={16} className={tone} />
@@ -182,7 +186,7 @@ function Row({ row }: { row: TimelineRow }) {
 
 /** One requirement from being written down to being released. */
 export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
-  const { closeItem, openItem, flowVersion, mergeRuns, reloadHome, sessions, needsYou, openChatAt, selectSession,
+  const { closeDetail, openItem, openTrain, flowVersion, mergeRuns, reloadHome, sessions, needsYou, openChatAt, selectSession,
     openPromptDialog, showToast } = useRelay();
   const { menu, openMenuAt, closeMenu } = useContextMenu();
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -203,7 +207,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
     return () => window.clearTimeout(timer);
   }, [load, flowVersion]);
 
-  const backlink = <button type="button" className="backlink" onClick={closeItem}><Icon name="ArrowLeft" size={15} />{back}</button>;
+  const backlink = <button type="button" className="backlink" onClick={closeDetail}><Icon name="ArrowLeft" size={15} />{back}</button>;
   if (!detail || detail.item.id !== itemId) return <section className="page"><div className="pageinner narrow">
     {backlink}
     {error ? <div className="empty-state"><h3>打不开这个事项</h3><p>{error}</p>
@@ -259,6 +263,8 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
           <Icon name="ArrowUpRight" size={13} />来源对话</button>}
         {detail.task?.session_id && detail.task.session_id !== item.session_id && sessions.some(s => s.id === detail.task!.session_id) &&
           <button type="button" className="textbtn" onClick={() => selectSession(detail.task!.session_id!, true)}>开发对话</button>}
+        {detail.train && <button type="button" className="textbtn" onClick={() => openTrain(detail.train!.id)}>
+          <Icon name="GitMerge" size={13} />{detail.train.name}</button>}
       </div>
       {line && <p className="small" title={usage.before_first_edit !== null ? `第一次改文件之前花了 ${Math.round(usage.before_first_edit * 100)}%` : undefined}>
         {line}</p>}
@@ -279,7 +285,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
 
     {hasProducts && <section className="home-section"><h3>产物</h3><ul className="products">
       {detail.pull_requests.map(pr => <PullRequestRow key={pr.id} pr={pr} onChanged={() => void load()} />)}
-      <CheckRow detail={detail} />
+      {detail.task?.gate_report && <CheckRow report={detail.task.gate_report} session={detail.task.session_id ?? item.session_id} />}
       {docs.map(art => <ArtifactRow key={art.id} art={art} />)}
     </ul>
     {failing && <div className="notice err row wrap">

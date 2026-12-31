@@ -32,8 +32,6 @@ export interface HomeGroups {
   todo: HomeEntry[];
   active: HomeEntry[];
   ready: HomeEntry[];
-  /** Trains with something on board that are not already asking to leave. */
-  trains: Array<{ trainId: string; count: number }>;
   done: HomeEntry[];
 }
 
@@ -57,7 +55,7 @@ export function groupHome(entries: HomeEntry[], store: NeedsYouItem[]): HomeGrou
     if (scope === 'train') waitingTrains.add(needTrain(need)!);
   }
 
-  const out: HomeGroups = { needs: [], todo: [], active: [], ready: [], trains: [], done: [] };
+  const out: HomeGroups = { needs: [], todo: [], active: [], ready: [], done: [] };
   const blocks = new Map<string, NeedBlock>();
   for (const entry of [...entries].sort(newest)) {
     const { item } = entry;
@@ -83,12 +81,6 @@ export function groupHome(entries: HomeEntry[], store: NeedsYouItem[]): HomeGrou
   }
   const since = (b: NeedBlock) => b.need?.created_at ?? b.entries[0]?.item.updated_at ?? 0;
   out.needs = [...blocks.values()].sort((a, b) => since(b) - since(a));
-
-  const trains = new Map<string, number>();
-  for (const { item } of out.ready) {
-    if (item.train_id && !waitingTrains.has(item.train_id)) trains.set(item.train_id, (trains.get(item.train_id) ?? 0) + 1);
-  }
-  out.trains = [...trains].map(([trainId, count]) => ({ trainId, count }));
   return out;
 }
 

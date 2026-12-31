@@ -2,6 +2,7 @@
 import type {
   CommandSuggestions,
   Departure,
+  HistoryResponse,
   HomeEntry,
   ImportIssuesRequest,
   Item,
@@ -15,6 +16,8 @@ import type {
   Task,
   ToolStatus,
   Train,
+  TrainDetail,
+  TrainView,
 } from '@relay/shared';
 import { requestJson } from './request';
 
@@ -48,6 +51,11 @@ export const answerMenu = (needId: string, index: number) =>
 export const skipReview = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/skip-review`);
 export const retryLane = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/retry`);
 export const listTrains = () => requestJson<{ items: Train[] }>('/api/trains').then(r => r.items ?? []);
+/** Trains under way, with where they are. */
+export const listOpenTrains = () => requestJson<{ trains: TrainView[] }>('/api/trains/open').then(r => r.trains);
+export const getTrain = (trainId: string) => requestJson<TrainDetail>(`/api/trains/${id(trainId)}`);
+export const listHistory = (projectId: string | null, query: string, limit: number) =>
+  requestJson<HistoryResponse>(`/api/history?${new URLSearchParams({ ...(projectId ? { projectId } : {}), ...(query ? { q: query } : {}), limit: String(limit) })}`);
 export const getDeparture = (trainId: string) => requestJson<Departure>(`/api/trains/${id(trainId)}/departure`);
 /** `release` answers "did it go out?" when the outcome of a release is not known. */
 export const depart = (trainId: string, release?: 'done' | 'again') =>

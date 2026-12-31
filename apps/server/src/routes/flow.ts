@@ -7,6 +7,7 @@ import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest } from '../scheduler/finish.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
+import { history, openTrains, trainDetail } from '../scheduler/record.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
 
@@ -42,6 +43,11 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   // ---- Home and requirements ----
 
   app.get<{ Querystring: { projectId?: string } }>('/api/home', async (req) => ({ entries: homeEntries(engine, req.query.projectId) }));
+
+  /** What is over, newest first; q looks for words, "#12", a commit or a pull request. */
+  app.get<{ Querystring: { projectId?: string; q?: string; limit?: string } }>('/api/history', async (req) => history(engine, {
+    projectId: req.query.projectId, query: req.query.q, limit: Math.min(500, Math.max(1, Math.floor(Number(req.query.limit)) || 30)),
+  }));
 
   app.get<{ Params: { id: string } }>('/api/items/:id', async (req, reply) => {
     const item = store.getItem(req.params.id);
@@ -219,6 +225,13 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (!pr) return missing(reply, 'PR');
     try { return pr.kind === 'train' ? await ctx.orchestrator.autoFixTrainPr(pr.train_id!) : await fixLanePullRequest(engine, pr); }
     catch (err) { return failed(reply, err); }
+  });
+
+  app.get<{ Querystring: { projectId?: string } }>('/api/trains/open', async (req) => ({ trains: openTrains(engine, req.query.projectId) }));
+
+  app.get<{ Params: { id: string } }>('/api/trains/:id', async (req, reply) => {
+    const train = db.getTrain(req.params.id);
+    return train ? trainDetail(engine, train) : missing(reply, '班车');
   });
 
   app.get<{ Params: { id: string } }>('/api/trains/:id/departure', async (req, reply) => {

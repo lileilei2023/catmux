@@ -78,5 +78,6 @@ export function itemDetail(e: FlowEngine, item: Item): ItemDetail {
     item, entry: entry(e, item, r), lane_items: task ? e.laneItems(task).filter((x) => x.id !== item.id) : [], task, train,
     runs: [...runs.values()].sort((a, b) => a.started_at - b.started_at), pull_requests: prs,
     artifacts: task ? e.db.listArtifactsByTask(task.id) : [], usage: e.usage(item.task_id ?? ''),
+    stops: task ? e.db.listNeedsYou({ status: 'resolved' }).filter((x) => x.task_id === task.id && x.payload.reason === 'lane_blocked') : [],
   };
 }

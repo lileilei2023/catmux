@@ -1,7 +1,7 @@
 // Records behind the home page: requirements, pull requests and executions.
 // A `Task` is one lane. Field names follow the database columns.
 
-import type { BlockKind } from './pipeline.js';
+import type { BlockKind, Caution } from './pipeline.js';
 import type { AgentCli, Artifact, NeedsYouItem, Task, Train } from './types.js';
 
 /** ready: merged into the train, or its pull request waits for a person. */
@@ -142,6 +142,99 @@ export interface ItemDetail {
   pull_requests: PullRequest[];
   artifacts: Artifact[];
   usage: ItemUsage;
+  /** Times its lane stopped for a person and was sent on again. */
+  stops: NeedsYouItem[];
+}
+
+/** One block of a pipeline as it went for a lane or a train. */
+export interface Stage {
+  kind: BlockKind;
+  /** todo: not reached yet, or to be done again after a repair. */
+  state: RunStatus | 'todo';
+  summary: string | null;
+  /** How often it failed on the way. */
+  failures: number;
+  started_at: number | null;
+  ended_at: number | null;
+  /** Only when there is a log to read. */
+  run_id: string | null;
+}
+
+export type TrainPhase =
+  /** Lanes are still being built. */
+  | 'boarding'
+  /** Waits for "go". */
+  | 'asking'
+  /** Stopped, and somebody has to decide. */
+  | 'stuck'
+  | 'moving'
+  | 'done'
+  | 'cancelled';
+
+export interface TrainLane {
+  task_id: string;
+  key: string;
+  title: string;
+  session_id: string | null;
+  /** aboard: its work is on the train. left: the train went without it. */
+  state: 'aboard' | 'building' | 'stopped' | 'left';
+  items: Item[];
+  stages: Stage[];
+  pull_request: PullRequest | null;
+}
+
+/** A train as the home page shows it: where it is, what it carries, what to watch out for. */
+export interface TrainView {
+  train: Train;
+  phase: TrainPhase;
+  /** "等你确认发车", "正在合进主干", ... */
+  step: string;
+  /** The pipeline it left with; later edits do not change it. */
+  pipeline: string;
+  stages: Stage[];
+  lanes: TrainLane[];
+  cautions: Caution[];
+  /** Since when it has been waiting for a person. */
+  waiting_since: number | null;
+}
+
+export interface TrainDetail extends TrainView {
+  /** Blocks of the train itself; those of a lane are in its stages. */
+  runs: Run[];
+  pull_request: PullRequest | null;
+  /** Every question it raised, answered ones too. */
+  needs: NeedsYouItem[];
+  checks: Array<{ label: string; status: 'pass' | 'fail' | 'skipped' }>;
+  release_command: string | null;
+  ended_at: number | null;
+  usage: { cost_usd: number | null; tokens: number };
+}
+
+/** Something that is over: a train, a lane that went its own way, or a requirement that was dropped. */
+export interface HistoryEntry {
+  kind: 'train' | 'lane' | 'item';
+  id: string;
+  project_id: string;
+  title: string;
+  outcome: 'released' | 'merged' | 'cancelled';
+  /** One line about how it ended. */
+  note: string | null;
+  items: Item[];
+  started_at: number;
+  ended_at: number;
+  /** The commit that brought it into the main branch. */
+  sha: string | null;
+  branch: string | null;
+  pull_request: Pick<PullRequest, 'number' | 'remote_number' | 'remote_url'> | null;
+  cautions: Caution[];
+  cost_usd: number | null;
+  tokens: number;
+}
+
+export interface HistoryResponse {
+  entries: HistoryEntry[];
+  /** How many match, also beyond the ones returned. */
+  total: number;
 }
 
 /** Shown before a train leaves, so that one click is an informed one. */

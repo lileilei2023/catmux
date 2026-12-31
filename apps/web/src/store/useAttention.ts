@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NeedsYouItem, Session, Train } from '@relay/shared';
 import { contextTokens, dueCacheReminders, hasNews } from '../utils/attention';
-import { departs, needScope } from '../utils/home';
+import { departs, needScope, needTrain } from '../utils/home';
 import { formatWan } from '../utils/format';
 
 const SEEN_KEY = 'relay_session_seen';
@@ -17,13 +17,14 @@ function readSeen(): Seen {
 }
 
 /** Which chats have news, and when to call the user back with a desktop notification. */
-export function useAttention({ sessions, needsYou, activeSessionId, openSession, openHome, showToast, once }: {
+export function useAttention({ sessions, needsYou, activeSessionId, openSession, openHome, openTrain, showToast, once }: {
   sessions: Session[];
   needsYou: NeedsYouItem[];
   /** The chat on screen, if one is. */
   activeSessionId: string | null;
   openSession: (id: string) => void;
   openHome: () => void;
+  openTrain: (id: string) => void;
   showToast: (text: string) => void;
   once: (key: string) => boolean;
 }) {
@@ -57,8 +58,8 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
     n.onclick = () => { window.focus(); open(); n.close(); };
   }, []);
 
-  const latest = useRef({ sessions, needsYou, openSession, openHome });
-  latest.current = { sessions, needsYou, openSession, openHome };
+  const latest = useRef({ sessions, needsYou, openSession, openHome, openTrain });
+  latest.current = { sessions, needsYou, openSession, openHome, openTrain };
 
   // What is already waiting when the page opens is on screen; it needs no announcement.
   const primed = useRef(false);
@@ -70,18 +71,26 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
 
   const announce = useCallback((need: NeedsYouItem) => {
     if (!once('need:' + need.id)) return;
-    const { sessions: list, openSession: toSession, openHome: toHome } = latest.current;
+    const { sessions: list, openSession: toSession, openHome: toHome, openTrain: toTrain } = latest.current;
+    const trainId = needScope(need) === 'train' ? needTrain(need) : null;
     const inChat = needScope(need) === 'chat' && list.some(s => s.id === need.session_id);
     const title = need.kind === 'blocked' && !departs(need) ? '卡住了' : '需要你';
     showToast(`${title}：${need.title}`);
-    notify('need:' + need.id, `Relay · ${title}`, need.title, () => (inChat ? toSession(need.session_id) : toHome()));
+    notify('need:' + need.id, `Relay · ${title}`, need.title, () => (inChat ? toSession(need.session_id) : trainId ? toTrain(trainId) : toHome()));
   }, [notify, once, showToast]);
 
   const trainChanged = useCallback((train: Train) => {
     // A release that failed or got lost asks for the user, so only the good end is told here.
-    if (!train.released_at || Date.now() - train.released_at > 10 * 60_000 || !once(`released:${train.id}:${train.released_at}`)) return;
-    showToast(`已发布：${train.name}`);
-    notify('released:' + train.id, 'Relay · 发布完成', train.name, () => latest.current.openHome());
+    const open = () => latest.current.openTrain(train.id);
+    if (train.released_at) {
+      if (Date.now() - train.released_at > 10 * 60_000 || !once(`released:${train.id}:${train.released_at}`)) return;
+      showToast(`已发布：${train.name}`);
+      notify('train:' + train.id, 'Relay · 发布完成', train.name, open);
+    } else if (train.merged_sha && Date.now() - train.updated_at < 10 * 60_000 && once(`merged:${train.id}`)) {
+      // A pipeline without a confirmation gets here unasked.
+      showToast(`已合进 ${train.base_branch}：${train.name}`);
+      notify('train:' + train.id, `Relay · 已合进 ${train.base_branch}`, train.name, open);
+    }
   }, [notify, once, showToast]);
 
   useEffect(() => {

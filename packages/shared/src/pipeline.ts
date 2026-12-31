@@ -120,3 +120,36 @@ export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): 
   }
   return [...new Set(problems)];
 }
+
+/** Something worth knowing before, or after, it happens. warn: may surprise you. */
+export interface Caution {
+  level: 'warn' | 'info';
+  text: string;
+}
+
+/** What this pipeline will do that its owner may not expect. */
+export function pipelineCautions(
+  p: Pick<Pipeline, 'lane' | 'train'>,
+  project: { hasChecks: boolean; releaseCmd?: string | null; branch: string },
+): Caution[] {
+  const lane = p.lane.filter((x) => x.on);
+  const train = p.train.filter((x) => x.on);
+  const out: Caution[] = [];
+  const has = (list: PipelineBlock[], kind: BlockKind) => list.some((x) => x.kind === kind);
+  const release = train.find((x) => x.kind === 'release');
+  const command = release && (release.command?.trim() || project.releaseCmd?.trim());
+
+  if (!has(lane, 'check')) out.push({ level: 'warn', text: '没有「检查」，改动不会被检查' });
+  else if (!project.hasChecks && !lane.some((x) => x.kind === 'check' && x.command?.trim())) {
+    out.push({ level: 'warn', text: '没有配置检查命令，改动会标成「未检查」' });
+  }
+  if (!has(train, 'confirm') && (has(train, 'merge') || command)) {
+    const what = [has(train, 'merge') && `合进 ${project.branch}`, command && '运行发布命令'].filter(Boolean).join(' 并');
+    out.push({ level: 'warn', text: `没有「确认」，全部上车后会自动${what}，不会先问你` });
+  }
+  if (release && !command) out.push({ level: 'info', text: `没有配置发布命令，走到「发布」会跳过，只合进 ${project.branch}` });
+  if (!train.length) {
+    out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Relay 会认出来并收尾` });
+  }
+  return out;
+}

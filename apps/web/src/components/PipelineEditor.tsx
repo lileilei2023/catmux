@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
-import { BLOCK_INFO, pipelineIdForTemplate, validatePipeline, type Pipeline, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import { BLOCK_INFO, pipelineCautions, pipelineIdForTemplate, validatePipeline, type Pipeline, type PipelineBlock, type PipelineDraft } from '@relay/shared';
 import { createPipeline, deletePipeline, listPipelines, savePipeline } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock, type Column } from '../utils/pipeline';
 import { Icon } from './Icon';
+import { Cautions } from './Stages';
 
 const COLUMN_TEXT: Record<Column, { title: string; hint: string }> = {
   lane: { title: '每条 lane', hint: '每组需求各走一遍' },
@@ -162,6 +163,10 @@ export function PipelineEditor() {
   const shown = draft ?? draftOf(current);
   const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(draftOf(current));
   const problems = readOnly ? [] : validatePipeline(shown);
+  const { lintCmd, typecheckCmd, testCmd, releaseCmd } = activeProject.config;
+  const cautions = pipelineCautions(shown, {
+    hasChecks: [lintCmd, typecheckCmd, testCmd].some(x => x?.trim()), releaseCmd, branch: activeProject.default_base_branch || 'main',
+  });
 
   const change = (patch: Partial<PipelineDraft>) => setDraft({ ...shown, ...patch });
   function pick(id: string) {
@@ -216,6 +221,7 @@ export function PipelineEditor() {
     </div>
     {readOnly && <p className="small">{current.description}。自带的不能直接改，复制一份就可以。</p>}
     <div aria-live="polite">{problems.length > 0 && <div className="notice err"><b>还不能保存</b>{problems.map(p => <span key={p}>{p}</span>)}</div>}</div>
+    {problems.length === 0 && <Cautions list={cautions} />}
     <div className="pipe-cols" key={current.id}>
       <BlockColumn column="lane" blocks={shown.lane} readOnly={readOnly} onChange={lane => change({ lane })} />
       <BlockColumn column="train" blocks={shown.train} readOnly={readOnly} onChange={train => change({ train })} />

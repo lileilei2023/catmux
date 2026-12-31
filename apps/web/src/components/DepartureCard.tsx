@@ -5,7 +5,7 @@ import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
 
-const CHECK = {
+export const CHECK = {
   pass: { icon: 'CircleCheck', tone: 'green', label: '通过' },
   fail: { icon: 'CircleX', tone: 'red', label: '没通过' },
   skipped: { icon: 'CircleDashed', tone: 'orange', label: '未检查' },
@@ -19,7 +19,7 @@ export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
   stopped?: string | null;
   onClose?: () => void;
 }) {
-  const { flowVersion, reloadHome, showToast, openItem } = useRelay();
+  const { flowVersion, reloadHome, showToast, openItem, openTrain, openTrainId } = useRelay();
   const [data, setData] = useState<Departure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -99,6 +99,7 @@ export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
         <Icon name={busy ? 'LoaderCircle' : 'Play'} size={14} className={busy ? 'spin' : ''} />{busy ? '请稍等…' : stopped ? '重试' : '发车'}
       </button>
       {blocked && <button type="button" className="btn" onClick={() => void load()}>重新核对</button>}
+      {openTrainId !== trainId && <button type="button" className="btn" onClick={() => openTrain(trainId)}>看这趟车的经过</button>}
     </div>
   </section>;
 }
