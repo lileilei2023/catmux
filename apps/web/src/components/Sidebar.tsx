@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import type { Session } from '@relay/shared';
+import { descendantIds, type Session } from '@relay/shared';
 import { Icon, RelayLogo } from './Icon';
 import type { IconName } from './icons';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
@@ -56,7 +56,25 @@ export function Sidebar() {
   const groupNames = (projectId: string) =>
     [...new Set(sessions.filter((s) => s.project_id === projectId).map((s) => s.group_name?.trim()).filter((g): g is string => Boolean(g)))];
 
-  const buildSessionMenu = (s: Session): ContextMenuEntry[] => {
+  /** Chats this one can go under: same project, not archived, not itself or one of its own lanes. */
+  const nestTargets = (s: Session): Session[] => {
+    const below = descendantIds(sessions, s.id);
+    return sessions.filter((x) => x.project_id === s.project_id && !x.archived && x.id !== s.id && x.id !== s.origin_session_id && !below.has(x.id))
+      .sort((a, b) => (b.last_active_at ?? b.created_at) - (a.last_active_at ?? a.created_at)).slice(0, 12);
+  };
+  const nestMenu = (s: Session, at: { x: number; y: number }) => {
+    const targets = nestTargets(s);
+    const items: ContextMenuEntry[] = targets.length
+      ? targets.map((t) => ({ id: `nest-${t.id}`, label: t.title, icon: 'MessageSquare', onSelect: async () => {
+        if (!await updateSession(s.id, { origin_session_id: t.id })) return;
+        setTree((prev) => ({ ...prev, open: { ...prev.open, [t.id]: true } }));
+        showToast(`已放到「${t.title.slice(0, 20)}」下面`);
+      } }))
+      : [{ type: 'label', id: 'nest-none', label: '没有可以放的对话' }];
+    openMenuAt(at.x, at.y, items, `把「${s.title.slice(0, 16)}」放到哪条对话下面`);
+  };
+
+  const buildSessionMenu = (s: Session, at: { x: number; y: number }): ContextMenuEntry[] => {
     const resume = resumeCommand(s, remoteHosts);
     const entries: ContextMenuEntry[] = [
       {
@@ -110,6 +128,18 @@ export function Sidebar() {
           });
         },
       },
+      {
+        id: 'nest',
+        label: '放到另一条对话下面',
+        icon: 'FolderTree',
+        onSelect: () => nestMenu(s, at),
+      },
+      ...(s.origin_session_id ? [{
+        id: 'unnest',
+        label: '移出来，放回顶层',
+        icon: 'ArrowUpRight' as const,
+        onSelect: async () => { if (await updateSession(s.id, { origin_session_id: null })) showToast('已移回顶层'); },
+      }] : []),
       {
         id: 'fork',
         label: '分叉出新对话',
@@ -224,10 +254,15 @@ export function Sidebar() {
     ];
   };
 
+  const spot = (e: MouseEvent, atButton: boolean) => {
+    if (!atButton) return { x: e.clientX, y: e.clientY };
+    const at = e.currentTarget.getBoundingClientRect();
+    return { x: at.right - 4, y: at.bottom + 4 };
+  };
   const show = (e: MouseEvent, items: ContextMenuEntry[], atButton: boolean) => {
     if (!atButton) return openMenu(e, items);
-    const at = e.currentTarget.getBoundingClientRect();
-    openMenuAt(at.right - 4, at.bottom + 4, items);
+    const { x, y } = spot(e, true);
+    openMenuAt(x, y, items);
   };
   const latest: TreeActions = {
     toggle: (id, open) => setTree((prev) => ({ ...prev, open: { ...prev.open, [id]: open } })),
@@ -235,7 +270,7 @@ export function Sidebar() {
     newChat: startChat,
     pickSession: (id) => selectSession(id, true),
     projectMenu: (e, node, at) => show(e, buildProjectMenu(node), at),
-    sessionMenu: (e, session, at) => show(e, buildSessionMenu(session), at),
+    sessionMenu: (e, session, at) => show(e, buildSessionMenu(session, spot(e, at)), at),
     groupMenu: (e, projectId, group, at) => show(e, buildGroupMenu(projectId, group), at),
   };
   // Every message of the stream renders this bar; the tree must not follow when nothing in it changed.

@@ -7,6 +7,7 @@ import {
   computeCacheWarmth,
   deriveSessionTitle,
   normalizePermissionModeForAgent,
+  originProblem,
   type AgentCli,
   type ArtifactKind,
   type ArtifactsListResponse,
@@ -598,6 +599,11 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     }
     const pinned = body.pinned === true;
 
+    if (body.origin_session_id !== undefined) {
+      const origin = typeof body.origin_session_id === 'string' ? ctx.db.getSession(body.origin_session_id) : null;
+      if (!origin || origin.project_id !== project.id) return reply.code(400).send({ error: '要放到的那条对话不存在，或不在这个项目里' });
+    }
+
     // Red Line 4: Cold-cache Fork protection
     let forkFromClaudeSessionId: string | undefined;
     let forked: CutResult | null = null;
@@ -675,6 +681,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       pinned,
       claude_session_id: body.claude_session_id ?? null,
       parent_session_id: body.parent_session_id ?? null,
+      origin_session_id: body.origin_session_id ?? null,
       title,
       cwd,
       status: 'idle',
@@ -900,6 +907,15 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         if (!fitted.error) patch.effort = fitted.effort;
       }
 
+      if (body.origin_session_id !== undefined) {
+        if (body.origin_session_id !== null && typeof body.origin_session_id !== 'string') {
+          return reply.code(400).send({ error: 'origin_session_id must be a string or null' });
+        }
+        const problem = originProblem(ctx.db.listSessions({ projectId: existing.project_id }), existing.id, body.origin_session_id);
+        if (problem) return reply.code(409).send({ error: problem });
+      }
+
+      if (body.origin_session_id !== undefined) ctx.db.setSessionOrigin(existing.id, body.origin_session_id);
       let updated = ctx.db.updateSession(existing.id, patch);
       if (!updated) {
         return reply.code(404).send({ error: 'Session not found' });
@@ -954,8 +970,13 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     await ctx.endCliSoon(session);
     ctx.clearTerminalBuffer(session.id);
 
+    const children = ctx.db.listSessionChildren(session.id);
     ctx.db.deleteSessionCascade(session.id);
     ctx.sse.broadcast({ type: 'session_deleted', data: { id: session.id } });
+    for (const child of children) {
+      const moved = ctx.db.getSession(child.id);
+      if (moved) ctx.sse.broadcast({ type: 'session', data: moved });
+    }
     return reply.code(200).send({ ok: true, id: session.id });
   });
 

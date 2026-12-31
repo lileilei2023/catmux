@@ -132,14 +132,15 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     return result.error ? reply.code(502).send({ error: result.error }) : result;
   });
 
-  app.post<{ Body: { ids?: unknown; session_id?: string } }>('/api/items/start', async (req, reply) => {
-    const { ids, session_id } = req.body ?? {};
+  app.post<{ Body: { ids?: unknown; session_id?: string; origin_session_id?: string } }>('/api/items/start', async (req, reply) => {
+    const { ids, session_id, origin_session_id } = req.body ?? {};
     try {
       const chosen = takeable(ctx, strings(ids) ? ids : []);
       const session = session_id ? db.getSession(session_id) : null;
       const blocked = session && (session.archived ? '对话已归档' : ctx.flow.blocker(session));
       if (session_id && (!session || blocked)) return reply.code(409).send({ error: blocked ?? '对话不存在' });
-      const started = await startItems(ctx, chosen, session);
+      const from = typeof origin_session_id === 'string' && db.getSession(origin_session_id)?.project_id === chosen[0].project_id ? origin_session_id : null;
+      const started = await startItems(ctx, chosen, session, from);
       ctx.automation?.settle(chosen[0].project_id);
       return reply.code(202).send(started);
     } catch (err) { return failed(reply, err); }
