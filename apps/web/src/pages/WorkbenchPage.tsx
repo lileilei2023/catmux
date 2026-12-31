@@ -13,6 +13,7 @@ import {
 } from '@relay/shared';
 import { Icon } from '../components/Icon';
 import { ChatFeed } from '../components/ChatFeed';
+import { ChatTabs } from '../components/ChatTabs';
 import { TerminalDrawer } from '../components/TerminalDrawer';
 import { MessageModePicker } from '../components/MessageModePicker';
 import { StatusBar } from '../components/StatusBar';
@@ -572,6 +573,7 @@ export function WorkbenchPage() {
   return (
     <div className={`work ${inspectorHidden ? 'noright' : ''}`}>
       <section className="chat">
+        <ChatTabs session={activeSession}>
         <div className="flow-dock"><ChatProgress session={activeSession} /></div>
         <ChatFeed
           session={activeSession}
@@ -718,6 +720,7 @@ export function WorkbenchPage() {
           )}
           <StatusBar session={activeSession} branch={diff?.branch} />
         </div>
+        </ChatTabs>
       </section>
 
       <Inspector

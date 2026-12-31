@@ -2993,3 +2993,19 @@ label.field > * {
 .setting-switch { gap: 18px; cursor: pointer; }
 .setting-switch b, .setting-switch .small { display: block; }
 @media (hover: none) { .suggestion kbd { display: none; } }
+
+/* ---- Tabs above a chat ---- */
+.chat-tabs { flex: none; display: flex; align-items: center; gap: 4px; min-height: 36px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+.chat-tablist { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.chat-tab { display: flex; align-items: center; flex: none; max-width: 190px; padding-right: 4px; border-bottom: 2px solid transparent; font-size: 13px; color: var(--muted); }
+.chat-tab.sel { border-color: var(--accent); color: var(--accent-text); font-weight: 550; }
+.chat-tab.is-ended .chat-tab-main span { text-decoration: line-through; }
+.chat-tab-main { min-width: 0; height: 100%; padding: 0 5px 0 8px; gap: 6px; }
+.chat-tab .icon { width: 20px; height: 20px; color: var(--soft); }
+.chat-tabs > .icon { width: 26px; height: 26px; flex: none; }
+.chat-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.chat-pane[hidden] { display: none; }
+.tab-terminal { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #1f1e1c; color: #f0d5c8; }
+.tab-terminal .term-output { flex: 1; height: auto; min-height: 0; }
+.tab-terminal .term-head { flex: none; min-height: 34px; }
+@media (hover: none) { .chat-tab .icon { width: 28px; height: 28px; } }

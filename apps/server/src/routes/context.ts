@@ -20,11 +20,12 @@ import type {
 } from '@relay/shared';
 import type { RelayDatabase } from '../db/database.js';
 import { SettingsStore } from '../db/settings.js';
+import { ChatTabs } from './tabs.js';
 import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
 import { SuggestionWatcher } from '../runners/suggestions.js';
 import { ToolChecker } from '../runners/tools.js';
-import { shellExec } from '../runners/tmux.js';
+import { shellExec, type TmuxOptions } from '../runners/tmux.js';
 import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
@@ -84,6 +85,7 @@ export class RouteContext {
   public readonly menus: MenuWatcher = new MenuWatcher(this);
   public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
   public readonly settings: SettingsStore;
+  public readonly tabs: ChatTabs;
   /** What a chat was doing when a question came up; it goes back to that. */
   private readonly beforeAsk = new Map<string, SessionStatus>();
   /** Chats whose settings changed while their CLI ran with the old ones. */
@@ -117,6 +119,7 @@ export class RouteContext {
     ghExec?: GhExecFn;
     gitRunner?: CommandRunner;
     claudeProjectsRoot?: string;
+    tmux?: TmuxOptions;
   }) {
     this.db = params.db;
     this.settings = new SettingsStore(params.db.db);
@@ -134,6 +137,7 @@ export class RouteContext {
     this.tools = new ToolChecker(params.remoteSshOpts);
     this.limits = new LimitsTracker(this);
     this.git = new GitStates(this);
+    this.tabs = new ChatTabs(this, params.tmux);
   }
 
   public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler, engine: FlowEngine): void {

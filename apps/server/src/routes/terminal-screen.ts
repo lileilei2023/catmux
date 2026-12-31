@@ -66,6 +66,11 @@ export class TerminalScreen {
     return { text: rows[at]!.slice(2).trim() || null, busy };
   }
 
+  /** The last thing on the screen, such as an error. */
+  async lastLine(): Promise<string> {
+    return (await this.rows()).map((row) => row.trim()).filter(Boolean).at(-1) ?? '';
+  }
+
   dispose() {
     this.term.dispose();
   }

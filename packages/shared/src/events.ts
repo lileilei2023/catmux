@@ -3,6 +3,7 @@
 // ============================================================================
 
 import type { FlowMode } from './flow.js';
+import type { ChatTab } from './tabs.js';
 import type { Item, PullRequest, Run } from './flow-types.js';
 import type {
   AgentLimits,
@@ -89,6 +90,7 @@ export interface NormalizedEvent<TPayload = Record<string, unknown>> {
 }
 
 export interface TerminalOutputPayload {
+  /** A chat, or a terminal tab. */
   sessionId: string;
   data: string;
   sequence?: number;
@@ -115,6 +117,8 @@ export type SseEventType =
   | 'git'
   | 'terminal'
   | 'suggestion'
+  | 'tab'
+  | 'tab_closed'
   | 'heartbeat';
 
 export type SseEnvelope =
@@ -139,6 +143,8 @@ export type SseEnvelope =
   | { type: 'terminal'; data: TerminalOutputPayload }
   /** What Claude suggests to say next; null when that is over. */
   | { type: 'suggestion'; data: { sessionId: string; text: string | null } }
+  | { type: 'tab'; data: ChatTab }
+  | { type: 'tab_closed'; data: { id: string; sessionId: string } }
   | { type: 'heartbeat'; data: { ts: number } };
 
 /**

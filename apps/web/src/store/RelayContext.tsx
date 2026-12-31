@@ -12,6 +12,7 @@ import {
 } from 'react';
 import type {
   Artifact,
+  ChatTab,
   CreateArtifactRequest,
   CreateProjectRequest,
   CreateRemoteHostRequest,
@@ -44,6 +45,7 @@ import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
+import { listTabs } from '../api/tabsApi';
 import { onceStore } from '../utils/attention';
 import type { AgentLimits, GitState } from '@relay/shared';
 import { useAttention } from './useAttention';
@@ -101,6 +103,8 @@ interface RelayContextValue {
   subscribeTerminal: (fn: TerminalListener) => () => void;
   /** What Claude suggests to say next, by chat. */
   suggestions: Record<string, string>;
+  /** Terminals beside a chat; undefined until they were read. */
+  tabsBySession: Record<string, ChatTab[] | undefined>;
   insights: InsightsToday | null;
   health: HealthResponse | null;
   loading: boolean;
@@ -558,6 +562,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     setActivePage('settings');
   }, [setActivePage]);
 
+  const [tabsBySession, setTabs] = useState<Record<string, ChatTab[] | undefined>>({});
+  useEffect(() => {
+    if (!activeSessionId || sseStatus !== 'connected') return;
+    let stale = false;
+    listTabs(activeSessionId).then(list => { if (!stale) setTabs(prev => ({ ...prev, [activeSessionId]: list })); }, () => {});
+    return () => { stale = true; };
+  }, [activeSessionId, sseStatus]);
+
   // Load session details when activeSessionId changes
   useEffect(() => {
     if (!activeSessionId) return;
@@ -723,6 +735,18 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           case 'pull_request':
             setFlowVersion(v => v + 1);
             break;
+          case 'tab': {
+            const tab = env.data;
+            // A list that was not read yet comes whole.
+            setTabs(({ [tab.session_id]: list, ...rest }) => ({ ...rest, [tab.session_id]: list
+              && (list.some(t => t.id === tab.id) ? list.map(t => (t.id === tab.id ? tab : t)) : [...list, tab]) }));
+            break;
+          }
+          case 'tab_closed': {
+            const { id, sessionId } = env.data;
+            setTabs(({ [sessionId]: list, ...rest }) => ({ ...rest, [sessionId]: list?.filter(t => t.id !== id) }));
+            break;
+          }
           case 'suggestion': {
             const { sessionId, text } = env.data;
             setSuggestions(({ [sessionId]: _, ...rest }) => (text === null ? rest : { ...rest, [sessionId]: text }));
@@ -1422,6 +1446,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     diffBySession,
     subscribeTerminal,
     suggestions,
+    tabsBySession,
     insights,
     health,
     loading,

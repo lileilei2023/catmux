@@ -28,6 +28,7 @@ import { registerRunRoutes } from './routes/runs.js';
 import { registerScheduleRoutes } from './routes/schedules.js';
 import { registerSessionRoutes } from './routes/sessions.js';
 import { registerSettingsRoutes } from './routes/settings.js';
+import { registerTabRoutes } from './routes/tabs.js';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTrainRoutes } from './routes/trains.js';
@@ -209,6 +210,7 @@ export async function createRelayApp(
     ghExec: options.ghExec,
     gitRunner: options.gitRunner,
     claudeProjectsRoot: options.claudeProjectsRoot,
+    tmux: tmuxOptionsFromEnv(env),
   });
 
   const engine = new FlowEngine(ctx, options.engine);
@@ -230,6 +232,7 @@ export async function createRelayApp(
 
   ctx.attachScheduler(orchestrator, cronScheduler, engine);
   ctx.subagents.resume();
+  ctx.tabs.resume();
   await ctx.reattachUnfinished();
   engine.start();
 
@@ -281,6 +284,7 @@ export async function createRelayApp(
   registerHookRoutes(app, ctx);
   registerNeedsYouRoutes(app, ctx);
   registerInsightsRoutes(app, ctx);
+  registerTabRoutes(app, ctx);
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
   registerFlowRoutes(app, ctx);
@@ -348,6 +352,7 @@ export async function createRelayApp(
         await remoteRunner.dispose(sid).catch(() => {});
       }
     }
+    await ctx.tabs.shutdown();
     ctx.disposeTerminals();
     sse.closeAll();
     db.close();

@@ -382,6 +382,8 @@ export class RelayApiClient {
       'usage',
       'terminal',
       'suggestion',
+      'tab',
+      'tab_closed',
       'heartbeat',
     ];
 
