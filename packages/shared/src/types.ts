@@ -509,6 +509,8 @@ export interface TaskContext {
   builder?: 'claude' | 'codex';
   /** P00: a train of its own, which leaves by itself once its checks have passed. */
   express?: boolean;
+  /** For a chat that goes on with somebody else's lane: what is there already. */
+  handover?: string;
   /** Started by a rule while nobody was there; needs an API key. */
   auto?: boolean;
   /** Taken off a train: its work waits on `branch_name`, made anew at this commit, until it is sent on again. */

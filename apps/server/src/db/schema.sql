@@ -252,6 +252,17 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at          INTEGER NOT NULL,
   ended_at            INTEGER
 );
+-- What people did to requirements by hand. Stays with the requirement when it leaves its lane.
+CREATE TABLE IF NOT EXISTS item_log (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id             TEXT NOT NULL,
+  project_id          TEXT NOT NULL,
+  at                  INTEGER NOT NULL,
+  action              TEXT NOT NULL,
+  note                TEXT NOT NULL,
+  detail              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_item_log_item ON item_log(item_id, at);
 -- Small things Relay has to remember about a project, such as the last look at its issues.
 CREATE TABLE IF NOT EXISTS project_state (
   project_id          TEXT NOT NULL,

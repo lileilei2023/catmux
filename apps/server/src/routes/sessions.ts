@@ -960,18 +960,26 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     },
   );
 
+  /** Requirements that would stop if this chat were deleted. */
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/unfinished', async (req, reply) => {
+    if (!ctx.db.getSession(req.params.id)) return reply.code(404).send({ error: 'Session not found' });
+    return { items: ctx.db.unfinishedOf(req.params.id).items };
+  });
+
   app.delete<{ Params: { id: string } }>('/api/sessions/:id', async (req, reply) => {
     const session = ctx.db.getSession(req.params.id);
     if (!session) {
       return reply.code(404).send({ error: 'Session not found' });
     }
 
+    // The records first: when they cannot be written, the chat goes on as it was.
+    const children = ctx.db.listSessionChildren(session.id);
+    const left = ctx.db.unfinishedOf(session.id);
+    ctx.db.deleteSessionCascade(session.id);
+    ctx.engine.stranded(left.tasks, left.items);
     ctx.cancelPendingNeedsYouForSession(session.id, 'Session deleted');
     await ctx.endCliSoon(session);
     ctx.clearTerminalBuffer(session.id);
-
-    const children = ctx.db.listSessionChildren(session.id);
-    ctx.db.deleteSessionCascade(session.id);
     ctx.sse.broadcast({ type: 'session_deleted', data: { id: session.id } });
     for (const child of children) {
       const moved = ctx.db.getSession(child.id);

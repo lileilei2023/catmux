@@ -773,7 +773,7 @@ function PromptDialogModal({
 
         <form onSubmit={(e) => void handleSubmit(e)}>
           {dialog.description && (
-            <p className="small" style={{ color: '#64625a', lineHeight: 1.65, marginBottom: 12 }}>
+            <p className="small" style={{ color: '#64625a', lineHeight: 1.65, marginBottom: 12, whiteSpace: 'pre-line', maxHeight: '50vh', overflow: 'auto' }}>
               {dialog.description}
             </p>
           )}

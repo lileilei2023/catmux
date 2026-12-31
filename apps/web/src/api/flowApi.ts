@@ -44,6 +44,14 @@ export const getItem = (itemId: string) => requestJson<ItemDetail>(`/api/items/$
 export const markItemSeen = (itemId: string) => send<Item>('POST', `/api/items/${id(itemId)}/seen`);
 export const updateItem = (itemId: string, patch: { title?: string; accept?: string[]; status?: 'cancelled' | 'todo'; priority?: Priority; confirmed?: true }) =>
   send<Item>('PATCH', `/api/items/${id(itemId)}`, patch);
+/** Requirements that stop when this chat is deleted. */
+export const getUnfinished = (sessionId: string) => requestJson<{ items: Item[] }>(`/api/sessions/${id(sessionId)}/unfinished`).then(r => r.items);
+/** By hand. With a commit that is not in the main branch the server asks again, unless `anyway`. */
+export const completeItem = (itemId: string, body: { note: string; commit?: string; anyway?: boolean }) => send<Item>('POST', `/api/items/${id(itemId)}/complete`, body);
+export const releaseItem = (itemId: string, note: string) => send<Item>('POST', `/api/items/${id(itemId)}/release`, { note });
+/** Its whole lane goes to that chat, or to a new one with null. */
+export const handOverItem = (itemId: string, session_id: string | null, note: string) =>
+  send<{ item: Item; session_id: string }>('POST', `/api/items/${id(itemId)}/handover`, { session_id, note });
 export const createItem = (project_id: string, title: string, accept: string[] = [], source: 'manual' | 'chat' = 'manual') =>
   send<Item>('POST', '/api/items', { project_id, title, accept, source });
 export const getPool = (projectId: string) => requestJson<PoolState>(`/api/projects/${id(projectId)}/pool`);

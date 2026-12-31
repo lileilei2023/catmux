@@ -5,8 +5,10 @@ import type { IconName } from './icons';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { ProjectTree, type TreeActions } from './ProjectTree';
 import { QuotaOverview } from './Quota';
+import { getUnfinished } from '../api/flowApi';
 import { useRelay, type PageKey } from '../store/RelayContext';
 import { copyToClipboard } from '../utils/format';
+import { deletionText } from '../utils/home';
 import { buildProjectTree, type ProjectNode } from '../utils/projects';
 import { resumeCommand } from '../utils/resume';
 import { useFork, useRollback } from './useChatActions';
@@ -198,12 +200,13 @@ export function Sidebar() {
         label: '删除对话',
         icon: 'Trash2',
         danger: true,
-        onSelect: () => {
+        onSelect: async () => {
+          const items = await getUnfinished(s.id).catch(() => null);
           openPromptDialog({
             mode: 'confirm',
             danger: true,
             title: '删除对话',
-            description: `确定要永久删除对话「${s.title}」吗？该会话的历史记录将被移除且不可撤销。`,
+            description: deletionText(s.title, items),
             confirmLabel: '确认删除',
             onConfirm: async () => {
               await deleteSession(s.id);
