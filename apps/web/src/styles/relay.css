@@ -746,7 +746,7 @@ textarea::placeholder, input::placeholder { color: #a7a59d; }
 .meta .branch { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 
 /* Cache Warmth Lamp */
-.cache-lamp {
+.cache-lamp, .runner-lamp {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -757,7 +757,7 @@ textarea::placeholder, input::placeholder { color: #a7a59d; }
   font-family: var(--mono);
   white-space: nowrap;
 }
-.cache-lamp.warm-1h {
+.cache-lamp.warm-1h, .runner-lamp {
   background: #e7f7ef;
   color: #117a5c;
 }
@@ -765,7 +765,7 @@ textarea::placeholder, input::placeholder { color: #a7a59d; }
   background: #fff3dc;
   color: #a05d0a;
 }
-.cache-lamp.cold {
+.cache-lamp.cold, .cache-lamp.cache-usage {
   background: #f5f4f1;
   color: #8c8a80;
 }
@@ -3085,9 +3085,10 @@ label.field > * {
 #toast { white-space: pre-line; overflow-wrap: anywhere; }
 
 /* Whole-chat cache hit rate beside the countdown. */
-.cache-lamp .cache-hit-total {
+.cache-lamp .cache-hit-total, .cache-lamp .cache-hit-unknown {
   opacity: 0.8;
 }
+.cache-usage .cache-hit-total { color: #4c5146; opacity: 1; }
 
 /* Lane chats under the chat they were sent out from */
 .tree-chat { --indent: 24px; --step: 15px; }

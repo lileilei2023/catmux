@@ -44,6 +44,7 @@ import {
   type RemoteHostStatus,
   type Run,
   type RunnerMode,
+  type RunnerCallbacks,
   type Schedule,
   type Session,
   type SessionEvent,
@@ -235,6 +236,7 @@ function mapSession(row: RawRow): Session {
     cache_ttl_sec: asNumber(row.cache_ttl_sec, CACHE_TTL_5M_SEC),
     last_active_at: asNullableNumber(row.last_active_at),
     last_cache_hit_rate: asNumber(row.last_cache_hit_rate),
+    last_request_cache_hit_rate: asNullableNumber(row.last_request_cache_hit_rate),
     total_input_tokens: asNumber(row.total_input_tokens),
     total_cache_read: asNumber(row.total_cache_read),
     total_cache_create: asNumber(row.total_cache_create),
@@ -488,6 +490,10 @@ export class RelayDatabase {
     this.ensureColumnExists('sessions', 'context_window', 'INTEGER');
     this.ensureColumnExists('sessions', 'context_model', 'TEXT');
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
+    if (this.ensureColumnExists('sessions', 'last_request_cache_hit_rate', 'REAL')) {
+      // Before measured rates were nullable, only a positive value was unambiguous.
+      this.db.exec('UPDATE sessions SET last_request_cache_hit_rate = last_cache_hit_rate WHERE last_cache_hit_rate > 0');
+    }
     this.ensureColumnExists('runs', 'before_edit_cost_usd', 'REAL');
     this.ensureColumnExists('runs', 'first_edit_at', 'INTEGER');
     this.ensureColumnExists('runs', 'block_id', 'TEXT');
@@ -539,11 +545,13 @@ export class RelayDatabase {
     }
   }
 
-  private ensureColumnExists(table: string, column: string, definition: string): void {
+  private ensureColumnExists(table: string, column: string, definition: string): boolean {
     const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === column)) {
       this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      return true;
     }
+    return false;
   }
 
   // ---- Remote Hosts ----
@@ -1041,29 +1049,63 @@ export class RelayDatabase {
 
     const cacheableTotal =
       usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens;
-    const cacheHitRate =
-      cacheableTotal > 0
-        ? Number((usage.cacheReadTokens / cacheableTotal).toFixed(4))
-        : existing.last_cache_hit_rate;
+    const requestRate = usage.requestCacheHitRate !== undefined ? usage.requestCacheHitRate
+      : cacheableTotal > 0 ? usage.cacheReadTokens / cacheableTotal : null;
+    const cacheHitRate = requestRate === null ? existing.last_cache_hit_rate : Number(requestRate.toFixed(4));
     const costUsd = deltaCostUsd(usage, existing.model);
     if (usage.contextTokens) {
       const { context_model } = this.db.prepare('SELECT context_model FROM sessions WHERE id = ?').get(id) as { context_model: string | null };
       // What the CLI itself said about this model is better than the table.
-      const same = !usage.model || context_model === usage.model;
+      // Codex reports its real context window via the limits reader, not the Claude pricing table.
+      const same = usage.codexSnapshot || !usage.model || context_model === usage.model;
       this.saveContext(id, { tokens: usage.contextTokens, ...(same ? {} : { model: usage.model, window: contextWindow(usage.model) }) });
     }
     this.db
       .prepare(
         `UPDATE sessions
-         SET cache_ttl_sec = ?, last_active_at = ?, last_cache_hit_rate = ?,
+         SET cache_ttl_sec = ?, last_active_at = ?, last_cache_hit_rate = ?, last_request_cache_hit_rate = ?,
              context_pct = COALESCE(?, context_pct)
          WHERE id = ?`,
       )
       .run(
-        cacheTtlSec, nowMs, cacheHitRate, usage.contextPct ?? null, id,
+        cacheTtlSec, nowMs, cacheHitRate, requestRate, usage.contextPct ?? null, id,
       );
     this.addToTotals(id, usage, costUsd, nowMs);
     return { session: this.getSession(id)!, cacheTtlSec, cacheHitRate, costUsd };
+  }
+
+  /** Keep the usage ledger and its totals atomic; the byte cursor may lag this checkpoint. */
+  public recordSessionUsage(id: string, usage: UsageDelta): { session: Session; event: SessionEvent } | null {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const snapshot = usage.codexSnapshot;
+      const previous = snapshot && this.codexUsageSnapshot(id, snapshot.recordId);
+      // The persisted checkpoint wins if an observer is replaying after a stale byte cursor.
+      if (snapshot && previous) {
+        const delta = {
+          inputTokens: snapshot.inputTokens - previous.inputTokens,
+          cacheReadTokens: snapshot.cacheReadTokens - previous.cacheReadTokens,
+          cacheCreateTokens: snapshot.cacheCreateTokens - previous.cacheCreateTokens,
+          outputTokens: snapshot.outputTokens - previous.outputTokens,
+        };
+        const counts = Object.values(delta);
+        if (counts.some((n) => n < 0) || counts.every((n) => n === 0)) {
+          this.db.exec('COMMIT');
+          return null;
+        }
+        usage = { ...usage, ...delta };
+      }
+      const result = this.applySessionUsage(id, usage);
+      const event = result && this.appendEvent({
+        session_id: id, kind: 'usage', created_at: usage.at,
+        payload: { usage, cacheTtlSec: result.cacheTtlSec, cacheHitRate: result.cacheHitRate },
+      });
+      this.db.exec('COMMIT');
+      return result && event ? { session: result.session, event } : null;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   /** Keeps the percentage in step with its two numbers. Returns the chat when something changed. */
@@ -1312,9 +1354,12 @@ export class RelayDatabase {
     };
   }
 
-  public transcriptCursor(sessionId: string): { offset: number; through: number; lastUsage?: UsageDelta } {
-    const row = this.db.prepare('SELECT transcript_offset FROM sessions WHERE id = ?')
-      .get(sessionId) as { transcript_offset: number } | undefined;
+  public transcriptCursor(sessionId: string): NonNullable<RunnerCallbacks['transcriptCursor']> {
+    const row = this.db.prepare('SELECT transcript_offset, agent_cli, claude_session_id FROM sessions WHERE id = ?')
+      .get(sessionId) as { transcript_offset: number; agent_cli: AgentCli; claude_session_id: string | null } | undefined;
+    if (row?.agent_cli === 'codex' && row.claude_session_id) {
+      return { offset: row.transcript_offset, through: 0, codexSnapshot: this.codexUsageSnapshot(sessionId, row.claude_session_id) };
+    }
     if (row?.transcript_offset) return { offset: row.transcript_offset, through: 0, lastUsage: this.lastRequest(sessionId) };
     // Older databases have no byte cursor. Use timestamps from the transcript,
     // not local wall time (the SSH host's clock may differ).
@@ -1322,6 +1367,14 @@ export class RelayDatabase {
       AND kind = 'assistant' AND json_extract(payload_json, '$.messageId') IS NOT NULL
       ORDER BY id DESC LIMIT 1`).get(sessionId) as { created_at: number } | undefined;
     return { offset: 0, through: last?.created_at ?? 0 };
+  }
+
+  private codexUsageSnapshot(sessionId: string, recordId: string): UsageDelta['codexSnapshot'] {
+    const row = this.db.prepare(`SELECT json_extract(payload_json, '$.usage.codexSnapshot') AS snapshot
+      FROM events WHERE session_id = ? AND kind = 'usage'
+        AND json_extract(payload_json, '$.usage.codexSnapshot.recordId') = ? ORDER BY id DESC LIMIT 1`)
+      .get(sessionId, recordId) as { snapshot: string } | undefined;
+    return row && JSON.parse(row.snapshot) as UsageDelta['codexSnapshot'];
   }
 
   /** What the newest request has been charged so far; its last lines may still be unread. */

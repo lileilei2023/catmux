@@ -8,7 +8,8 @@
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import type { NormalizedEvent, RunnerCallbacks, ToolResultEventPayload, ToolUseEventPayload } from '@relay/shared';
+import type { CodexUsageSnapshot, NormalizedEvent, RunnerCallbacks, ToolResultEventPayload, ToolUseEventPayload, UsageDelta } from '@relay/shared';
+import { promptTokens, readCodexUsage, requestCacheHitRate } from '../usage/meter.js';
 import { shellQuote, shellQuoteRemotePath } from './remote/ssh-control.js';
 
 type Json = Record<string, unknown>;
@@ -22,6 +23,7 @@ export type CodexTurnEnd =
 
 export interface CodexTranscriptCallbacks {
   onEvent: (event: NormalizedEvent) => void;
+  onUsage?: (usage: UsageDelta) => void;
   onTurnStart?: () => void;
   onTurnEnd?: (end: CodexTurnEnd) => void;
 }
@@ -75,6 +77,9 @@ export class CodexTranscriptParser {
   private readonly hidden = new Set<string>();
   private active: boolean | null = null;
   private failed = false;
+  private recordId: string | undefined;
+  private model: string | undefined;
+  private counted: CodexUsageSnapshot | undefined;
   /** Reads lines without reporting them: an existing record that only tells the state. */
   quiet = false;
 
@@ -83,6 +88,12 @@ export class CodexTranscriptParser {
   /** Whether a turn runs; null until the record says. */
   get turnActive(): boolean | null {
     return this.active;
+  }
+
+  setUsageRecord(recordId: string, saved?: CodexUsageSnapshot): void {
+    this.recordId = recordId;
+    this.counted = saved?.recordId === recordId ? saved : undefined;
+    this.model = undefined;
   }
 
   parseLine(line: string): void {
@@ -96,6 +107,9 @@ export class CodexTranscriptParser {
     const p = raw.payload;
     const parsed = typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN;
     const at = Number.isNaN(parsed) ? Date.now() : parsed;
+    if (raw.type === 'session_meta' && !this.recordId && typeof p.id === 'string') this.setUsageRecord(p.id);
+    if (raw.type === 'turn_context') this.model = str(p.model) || undefined;
+    if (raw.type === 'token_usage_record') return this.usage(p.thread_token_usage, p.usage, at);
     if (raw.type === 'event_msg') return this.progress(p, at);
     if (raw.type === 'response_item') return this.item(p, at);
   }
@@ -114,6 +128,9 @@ export class CodexTranscriptParser {
 
   private progress(p: Json, at: number): void {
     switch (p.type) {
+      case 'token_count':
+        if (isRecord(p.info)) this.usage(p.info.total_token_usage, p.info.last_token_usage, at);
+        return;
       case 'task_started':
         this.active = true;
         this.failed = false;
@@ -149,6 +166,33 @@ export class CodexTranscriptParser {
         return;
       }
     }
+  }
+
+  private usage(total: unknown, latest: unknown, at: number): void {
+    if (!this.recordId || !this.cb.onUsage || !isRecord(total)) return;
+    const counts = readCodexUsage(total);
+    if (!counts) return;
+    const snapshot: CodexUsageSnapshot = {
+      recordId: this.recordId, inputTokens: counts.input, cacheReadTokens: counts.cacheRead,
+      cacheCreateTokens: counts.cacheWrite5m, outputTokens: counts.output,
+    };
+    const prev = this.counted;
+    const delta = {
+      inputTokens: snapshot.inputTokens - (prev?.inputTokens ?? 0),
+      cacheReadTokens: snapshot.cacheReadTokens - (prev?.cacheReadTokens ?? 0),
+      cacheCreateTokens: snapshot.cacheCreateTokens - (prev?.cacheCreateTokens ?? 0),
+      outputTokens: snapshot.outputTokens - (prev?.outputTokens ?? 0),
+    };
+    // New and old formats may describe the same request; quota-only updates also repeat the totals.
+    const sum = Object.values(delta).reduce((a, b) => a + b, 0);
+    if (sum <= 0 || Object.values(delta).some((v) => v < 0)) return;
+    const last = isRecord(latest) ? readCodexUsage(latest) : null;
+    this.cb.onUsage({
+      ...delta, at, codexSnapshot: snapshot, model: this.model, costUsd: null,
+      requestCacheHitRate: last ? requestCacheHitRate(last) : null,
+      contextTokens: last ? promptTokens(last) : undefined,
+    });
+    this.counted = snapshot;
   }
 
   private item(p: Json, at: number): void {
@@ -425,7 +469,10 @@ export function codexTailCommand(file: string, offset: number): string {
 
 /** What differs between the agents that keep such a record; following it is the same. */
 export interface RecordKind {
-  parser: (cb: CodexTranscriptCallbacks, through: number) => { parseLine: (line: string) => void; readonly turnActive: boolean | null; quiet: boolean };
+  parser: (cb: CodexTranscriptCallbacks, through: number) => {
+    parseLine: (line: string) => void; readonly turnActive: boolean | null; quiet: boolean;
+    setUsageRecord?: (recordId: string, saved?: CodexUsageSnapshot) => void;
+  };
   /** Prints what parseCodexLocate reads. */
   locate: (o: { root: CodexRoot; id?: string; candidates: boolean; withinMinutes?: number }) => string;
   pick: (candidates: CodexLocateResult['candidates'], cwd: string, since: number, taken: (path: string) => boolean, sent: string[]) => string | null;
@@ -486,6 +533,8 @@ export class CodexSessionObserver {
   private lookedAt = 0;
   private pidWorks = false;
   private catchingUp: boolean;
+  /** An older Relay may have saved the displayed transcript but not its usage. */
+  private replayUsageThrough = 0;
   private watcher: fs.FSWatcher | null = null;
 
   constructor(private readonly o: CodexObserverOptions, private readonly cb: CodexObserverCallbacks) {
@@ -575,15 +624,25 @@ export class CodexSessionObserver {
     const owner = followed.get(this.key(next));
     if (owner && owner !== this.o.sessionId) return;
     const first = this.path === null;
+    this.replayUsageThrough = 0;
     this.release();
     this.path = next;
     followed.set(this.key(next), this.o.sessionId);
-    // A new record of the same CLI starts from its beginning; the first keeps the saved place.
-    if (!first) {
+    const id = this.kind.idOf(next);
+    const sameRecord = first && id === this.o.knownId;
+    const usageSnapshot = sameRecord ? this.cb.transcriptCursor?.codexSnapshot : undefined;
+    if (id && this.parser.setUsageRecord) {
+      this.parser.setUsageRecord(id, usageSnapshot);
+      if (sameRecord && !usageSnapshot) {
+        // Backfill actual usage in a pre-upgrade transcript without repeating the chat itself.
+        this.replayUsageThrough = this.offset;
+        this.offset = 0;
+      }
+    }
+    if (!first || (id && id !== this.o.knownId)) {
       this.offset = 0;
       this.rest = Buffer.alloc(0);
     }
-    const id = this.kind.idOf(next);
     if (id && id !== this.o.knownId) this.cb.onSessionId?.(id);
     this.watch();
   }
@@ -605,18 +664,19 @@ export class CodexSessionObserver {
     const chunk = await this.o.io.read(path, this.offset);
     if (this.stopped || path !== this.path || chunk === null) return;
     if (chunk.length > 0) {
+      const chunkStart = this.offset - this.rest.length;
       this.offset += chunk.length;
       const all = this.rest.length ? Buffer.concat([this.rest, chunk]) : chunk;
       let start = 0;
-      this.parser.quiet = this.catchingUp;
       for (let nl = all.indexOf(0x0a, start); nl !== -1; nl = all.indexOf(0x0a, start)) {
         const line = all.subarray(start, nl).toString('utf8').trim();
         start = nl + 1;
+        this.parser.quiet = this.catchingUp || chunkStart + start <= this.replayUsageThrough;
         if (line) this.parser.parseLine(line);
       }
       this.parser.quiet = false;
       this.rest = Buffer.from(all.subarray(start));
-      if (start > 0) this.cb.onTranscriptOffset?.(this.offset - this.rest.length);
+      if (start > 0 && chunkStart + start >= this.replayUsageThrough) this.cb.onTranscriptOffset?.(chunkStart + start);
     }
     if (this.catchingUp) {
       this.catchingUp = false;
@@ -638,6 +698,7 @@ export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, a
     onTranscriptOffset: cb.onTranscriptOffset,
     onSessionId: (id) => cb.onCliSessionId?.(id),
     onEvent: (event) => cb.onEvent(event),
+    onUsage: (usage) => cb.onUsage(usage),
     onTurnStart: () => { if (live()) cb.onStatus('running'); },
     onTurnEnd: (end) => {
       if (end.kind === 'aborted') {
@@ -724,15 +785,13 @@ export class CodexAgentLog {
         case 'token_count': {
           const total = isRecord(p.info) && isRecord(p.info.total_token_usage) ? p.info.total_token_usage : null;
           if (!total) return;
-          const n = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 0);
-          const read = n(total.cached_input_tokens);
-          const write = n(total.cache_write_input_tokens);
-          const sum = n(total.total_tokens) || n(total.input_tokens) + n(total.output_tokens);
-          if (sum === this.lastTotal) return;
+          const counts = readCodexUsage(total);
+          if (!counts) return;
+          const sum = promptTokens(counts) + counts.output;
+          if (sum <= this.lastTotal) return;
           this.lastTotal = sum;
           this.totals.requests += 1;
-          // Codex counts cached and newly cached tokens as part of its input.
-          Object.assign(this.totals, { input: Math.max(0, n(total.input_tokens) - read - write), cacheRead: read, cacheWrite: write, output: n(total.output_tokens) });
+          Object.assign(this.totals, { input: counts.input, cacheRead: counts.cacheRead, cacheWrite: counts.cacheWrite5m, output: counts.output });
           break;
         }
         default: return;

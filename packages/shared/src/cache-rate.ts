@@ -7,11 +7,11 @@ export interface CacheHitRates {
   main: number | null;
   /** null when the chat has no lane usage. */
   lane: number | null;
-  /** The main chat's latest request. */
-  last: number;
+  /** The main chat's latest request, when it reported a measurable prompt. */
+  last: number | null;
 }
 
-const rate = (read: number, prompt: number) => (prompt > 0 ? read / prompt : null);
+const rate = (read: number, prompt: number) => (prompt > 0 && read >= 0 && read <= prompt ? read / prompt : null);
 
 /** Hit rates of a chat from its stored totals; null while it has no usage yet. */
 export function cacheHitRates(session: Session): CacheHitRates | null {
@@ -25,7 +25,8 @@ export function cacheHitRates(session: Session): CacheHitRates | null {
     total,
     main: rate(read - (lane?.cache_read ?? 0), prompt - lanePrompt),
     lane: lane ? rate(lane.cache_read, lanePrompt) : null,
-    last: session.last_cache_hit_rate,
+    last: session.last_request_cache_hit_rate !== undefined ? session.last_request_cache_hit_rate
+      : session.last_cache_hit_rate > 0 ? session.last_cache_hit_rate : null,
   };
 }
 

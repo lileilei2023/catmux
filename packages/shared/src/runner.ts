@@ -6,6 +6,7 @@ import type { ClaudeHookPayload, NormalizedEvent } from './events.js';
 import type {
   AgentCli,
   ArtifactKind,
+  CodexUsageSnapshot,
   EffortLevel,
   NeedsYouKind,
   PermissionMode,
@@ -90,7 +91,7 @@ export interface RunnerCallbacks {
   /** Whether Claude Code suggests the next message; said either way when it starts. */
   promptSuggestions?: boolean;
   /** Resume reading at the last complete transcript line, scoped to this CLI session. */
-  transcriptCursor?: { offset: number; through: number; lastUsage?: UsageDelta };
+  transcriptCursor?: { offset: number; through: number; lastUsage?: UsageDelta; codexSnapshot?: CodexUsageSnapshot };
   onTranscriptOffset?: (offset: number) => void;
   /** The CLI's own conversation id became known after the start (Codex picks it itself). */
   onCliSessionId?: (id: string) => void;
