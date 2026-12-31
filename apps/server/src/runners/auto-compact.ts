@@ -8,6 +8,7 @@
 
 import { CACHE_TTL_1H_SEC, type Session, type TaskStatus } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
+import { isAsked } from './menu-watcher.js';
 
 export const AUTO_COMPACT = {
   /** Once a batch is finished: from here on the context costs more than a summary saves. */
@@ -36,7 +37,7 @@ export interface CompactFacts {
   /** Its CLI is running here: Relay never starts one only to compact it. */
   active: boolean;
   lanesBusy: boolean;
-  /** A question or a card of the chat is open. */
+  /** The chat waits for an answer, or a lane of it for a decision. */
   asking: boolean;
   /** Messages waiting to go into the chat, Relay's or the user's. */
   unsent: boolean;
@@ -126,7 +127,8 @@ export class AutoCompactor {
       enabled: this.ctx.settings.get().auto_compact,
       active: this.ctx.isSessionActive(session.id),
       lanesBusy: busy,
-      asking: session.status === 'needs_you' || db.listNeedsYou({ sessionId: session.id, status: 'pending' }).length > 0,
+      // The chat's own questions, and a stopped lane of it. Whether a train may leave is not asked of the chat.
+      asking: session.status === 'needs_you' || db.listNeedsYou({ sessionId: session.id, status: 'pending' }).some((x) => isAsked(x) || x.task_id),
       unsent: db.outbox(session.id).list().length > 0 || lanes.some((x) => store?.outbox(x.id)),
       typing: session.runner_mode === 'native' && await this.ctx.terminalScreen(session.id).typedInput(),
       lastCompactAt: db.lastEventAt(session.id, COMPACTED_CODES),

@@ -80,14 +80,21 @@ it('sends /compact once a batch is finished, with a line saying why, and the nex
   w.commit(w.lane('A'), 'a1.txt', '1\n', 1);
   w.chat.say(chat, report(done(1), 'A'));
   await w.wait(() => w.lane('A').status === 'boarded');
+  // Whether the train may leave is asked of the user, not of the chat: it does not hold the compaction back.
+  expect((await w.confirmed()).session_id).toBe(chat);
   large();
   await new Promise((r) => setTimeout(r, 5));
   expect(await compactor.check()).toEqual([chat]);
   expect(w.chat.to(chat).at(-1)).toBe('/compact');
   const notes = w.db.listEvents(chat).filter((x) => x.payload.code === AUTO_COMPACT_CODE);
   expect(notes.map((x) => x.payload.message)).toEqual(['这批需求都做完了，上下文有 15 万 token，自动压缩，之后每轮少读一些']);
+  // /compact ends without a Stop hook: its output says the chat is free again.
+  expect(w.db.getSession(chat)?.status).toBe('running');
+  w.chat.notice(chat, { level: 'info', code: 'claude_context_compacted', message: '上下文已压缩', detail: '摘要' });
+  expect(w.db.getSession(chat)?.status).toBe('running');
+  w.chat.notice(chat, { level: 'info', code: 'claude_command_output', message: '压缩完成' });
+  expect(w.db.getSession(chat)?.status).toBe('idle');
   // The same state is no reason to compact again.
-  w.chat.say(chat, '');
   expect(await compactor.check()).toEqual([]);
 
   // Switched off in the settings: nothing.
