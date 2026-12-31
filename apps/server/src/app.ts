@@ -46,6 +46,7 @@ import {
 import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
 import { AutoCompactor } from './runners/auto-compact.js';
 import { Automation } from './scheduler/automation.js';
+import { Intake } from './scheduler/intake.js';
 import { CronScheduler, FlowEngine, TaskOrchestrator, type FlowEngineOptions } from './scheduler/index.js';
 import { SseHub } from './sse.js';
 
@@ -153,6 +154,7 @@ export interface RelayAppHandle {
   engine: FlowEngine;
   cronScheduler: CronScheduler;
   automation: Automation;
+  intake: Intake;
   compactor: AutoCompactor;
   hookToken: string;
   reconcileResult: ReconcileResult;
@@ -193,6 +195,7 @@ export async function createRelayApp(
     registry.register(new ApiSdkRunner({ env }));
   }
 
+  const hookRoute = new HookRoute({ token: hookToken, port, stateDir: relayStateDir(env), ssh: options.remoteSshOpts, env: options.env });
   const remoteRunner: RunnerAdapter =
     options.remoteRunner ??
     createRemoteNativeCliRunner({
@@ -203,7 +206,7 @@ export async function createRelayApp(
       execFileFn: options.remoteSshOpts?.execFileFn,
       remoteClaudeProjectsRoot: options.claudeProjectsRoot,
       tmux: tmuxOptionsFromEnv(env),
-      hooks: new HookRoute({ token: hookToken, port, stateDir: relayStateDir(env), ssh: options.remoteSshOpts }),
+      hooks: hookRoute,
       statusLine: true,
     });
 
@@ -260,6 +263,9 @@ export async function createRelayApp(
     void cronScheduler.reconcileMissedWindows().catch(() => {});
     automation.start();
   }
+  const intake = new Intake(ctx, hookRoute);
+  ctx.intake = intake;
+  if (options.startCron !== false) intake.start();
   const compactor = new AutoCompactor(ctx);
   if (options.startCron !== false) compactor.start();
 
@@ -383,6 +389,7 @@ export async function createRelayApp(
     ctx.isClosed = true;
     cronScheduler.stopAll();
     compactor.close();
+    await intake.stop();
     await engine.stop();
     await Promise.race([automation.stop(), new Promise((r) => setTimeout(r, 3_000).unref())]);
     ctx.subagents.close();
@@ -426,6 +433,7 @@ export async function createRelayApp(
     engine,
     cronScheduler,
     automation,
+    intake,
     compactor,
     hookToken,
     reconcileResult,

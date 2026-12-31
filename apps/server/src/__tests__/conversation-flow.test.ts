@@ -225,13 +225,14 @@ it('explains "auto" in a chat that only had a message to build so far', async ()
   } finally { await t.done(); }
 });
 
-it('leaves commands, other workflows and other agents alone', async () => {
+it('leaves commands, other workflows and custom commands alone', async () => {
   const t = await setup();
   try {
     await t.chat('/compact');
     expect(t.runner.sent.at(-1)).toBe('/compact');
-    const codex = await t.post('/api/sessions', { project_id: t.project.id, prompt: '改', flow: 'train', agent_cli: 'codex' });
-    expect(codex.statusCode).toBe(409);
+    // Relay does not know how to read what a command of the user's own says.
+    const custom = await t.post('/api/sessions', { project_id: t.project.id, prompt: '改', flow: 'train', agent_cli: 'custom' });
+    expect(custom.statusCode).toBe(409);
     t.handle.db.updateProject(t.project.id, { workflow_template: 'custom' });
     await t.chat('改');
     expect(t.runner.sent.at(-1)).toBe('改');

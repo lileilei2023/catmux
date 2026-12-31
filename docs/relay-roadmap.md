@@ -330,6 +330,8 @@ type Pipeline = { id: string; name: string; lane: Block[]; train: Block[] };
 - [x] **6.4 按优先级开始**（#21）：P00 立即开始，单独一趟车，检查通过就自己上线；P0 立即开始，上下一班车；P1 攒够 5 条；P2 只积累。只数数，不调模型；问过什么存在库里，重启不会再问。
 - [x] **6.5 相似的一起做**（#22）：开始前按标签、涉及的文件和标题分组，默认最多 2 个对话、每个最多 6 条，可以先看先改。P2 攒到 10 条提醒整理；点了才用模型排优先级、找可合并的，确认后才生效。
 - [x] **6.6 定时发车**（#23）：到点把车上做完的检查、合并、发布，本机和 SSH 都行，不启动 AI，所以不要 API Key。没有新内容就不发并写明原因；有「确认」的只提醒；冲突或检查失败就停下，不自动修；一个时间只用一次，错过了按设置跳过或补发一次。
+- [x] **6.7 Codex、Antigravity 也能拆需求**（#37）：附说明、登记、当 lane 对话都和 Claude 一样；同一对话里重复输出只记一次。Antigravity 的回复从它自己的记录里读（`~/.gemini/antigravity-cli/brain/<编号>/.system_generated/logs/`），用 Relay 发出的消息认出是哪一份；它没有写明一轮何时结束，以「不再调用工具的回复」为准。格式按公开资料写，还没有用真实的 `agy` 试过。
+- [x] **6.8 不经 Relay 起的对话也能登记**（#37）：Relay 在执行机上放一条命令 `~/.relay/bin/relay-items`，`plan` 登记、`report` 回报。在项目里运行一次 `~/.relay/bin/relay-items init`，会把用法写进 AGENTS.md（Codex、Antigravity 读），并让 CLAUDE.md 引用它（Claude 读）。沙箱里连不上 Relay 时，先存进项目的 `.relay/inbox/`，Relay 每 10 秒收一次。
 
 ---
 

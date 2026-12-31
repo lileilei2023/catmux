@@ -21,6 +21,7 @@ import {
   resolveClaudeTranscriptPath,
 } from './jsonl-observer.js';
 import { claudeSettingsArg } from '../claude-settings.js';
+import { agyRecords } from '../agy-transcript.js';
 import { CodexSessionObserver, codexStatusCallbacks, localCodexRead } from '../codex-transcript.js';
 import type { HookRoute } from '../hook-route.js';
 import { shellQuote } from '../remote/ssh-control.js';
@@ -66,6 +67,8 @@ export interface NativeCliObserverRunnerOptions extends NativeAgentBinaries {
   env?: NodeJS.ProcessEnv;
   /** Override Codex's home folder, where its session records are (default: $CODEX_HOME or ~/.codex). */
   codexHome?: string;
+  /** Override Antigravity's folder, where its conversations are (default: ~/.gemini/antigravity-cli). */
+  agyHome?: string;
 }
 
 interface ManagedNativeSession {
@@ -75,7 +78,7 @@ interface ManagedNativeSession {
   cwd: string;
   link: CliLink;
   observer: JsonlSessionObserver | null;
-  /** Codex's own record of the conversation. */
+  /** Codex's or Antigravity's own record of the conversation. */
   codex: CodexSessionObserver | null;
   /** What Relay typed into this CLI. */
   sent: string[];
@@ -254,6 +257,7 @@ export function buildNativeAgentInvocation(
  * - Spawns unmodified native `claude` / `codex` / `agy` / `custom` CLI inside a pure-Python 3 PTY helper.
  * - For `claude`, observes `~/.claude/projects/<encoded-cwd>/<claudeSessionId>.jsonl` read-only at 0 Tokens
  *   and receives official Claude Code Hook events for precise status & NeedsYou notifications.
+ * - For `codex` and `agy`, follows the CLI's own record of the conversation, also read-only.
  * - For `codex` / `agy` / `custom`, provides full interactive PTY terminal streaming and lifecycle management.
  * - Explicitly forbids unattended / Cron execution (`supportsUnattended = false`).
  */
@@ -363,8 +367,9 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         : null;
 
     const knownId = input.forkFromClaudeSessionId ? undefined : input.claudeSessionId || undefined;
-    const codex = agentCli === 'codex'
+    const codex = agentCli === 'codex' || agentCli === 'agy'
       ? new CodexSessionObserver({
+        ...(agentCli === 'agy' ? { kind: agyRecords(this.options.agyHome) } : {}),
         sessionId: input.sessionId,
         cwd: input.cwd,
         hostKey: 'local',
@@ -379,7 +384,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         catchUp: again || Boolean(knownId),
         pollIntervalMs: this.options.jsonlPollIntervalMs,
         codexHome: this.options.codexHome,
-      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again))
+      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again, agentCli === 'agy' ? 'Antigravity' : 'Codex'))
       : null;
 
     const managed: ManagedNativeSession = {

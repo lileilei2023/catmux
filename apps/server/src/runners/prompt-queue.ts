@@ -103,11 +103,13 @@ export class PromptQueue {
     while (this.ready && !this.enterTimer && !this.closed && !this.pty.exited && this.pending.length) {
       const text = this.pending.shift()!;
       const codex = this.agentCli === 'codex';
-      if (this.agentCli !== 'claude' && !codex) {
+      // Typed into Antigravity, each line of a longer text would be sent on its own.
+      const paste = this.agentCli === 'agy' && /[\r\n]/.test(text.replace(/[\r\n]+$/, ''));
+      if (this.agentCli !== 'claude' && !codex && !paste) {
         this.pty.write(/[\r\n]$/.test(text) ? text : text + '\r');
         continue;
       }
-      // Claude and Codex treat Enter in the same burst as pasted text as a newline.
+      // They treat Enter in the same burst as pasted text as a newline.
       // Codex gets every message as a paste: typed, it can lose keys.
       const body = text.replace(/[\r\n]+$/, '');
       this.pty.write(codex || /[\r\n]/.test(body) ? '\x1b[200~' + body + '\x1b[201~' : body);
