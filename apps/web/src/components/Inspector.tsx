@@ -3,8 +3,7 @@ import type {
   Artifact,
   ArtifactKind,
   DiffFile,
-  GateCheckId,
-  GateCheckResult,
+  GateCheckStatus,
   GateEventPayload,
   GateReport,
   Session,
@@ -18,6 +17,7 @@ import { useRelay } from '../store/RelayContext';
 import { useKept } from '../store/useKept';
 import { DiffBlock } from './DiffBlock';
 import { FilesPanel } from './FilesPanel';
+import { GateReportView, NoGateReport } from './GateReport';
 import { HistoryPanel } from './HistoryPanel';
 import { ProgressPanel } from './ProgressPanel';
 import { isLive, isSubtask } from '../utils/timeline';
@@ -25,8 +25,7 @@ import {
   basename,
   copyToClipboard,
   dirname,
-  formatClockTime,
-  formatDuration,
+  formatWhen,
 } from '../utils/format';
 
 interface InspectorProps {
@@ -38,33 +37,6 @@ interface InspectorProps {
   /** Worktree the chat is currently building in, if any. */
   worktree?: string | null;
 }
-
-const CANONICAL_GATES: Array<{
-  checkId: GateCheckId;
-  title: string;
-  desc: string;
-}> = [
-  {
-    checkId: 'scope',
-    title: '变更范围',
-    desc: '验证修改文件均在工作区内，无凭据文件或异常大文件误提交',
-  },
-  {
-    checkId: 'static_anti_gaming',
-    title: '静态与反作弊',
-    desc: '拦截 test.skip / xfail / 删断言与过程废话注释，并执行 Lint',
-  },
-  {
-    checkId: 'typecheck',
-    title: '类型检查',
-    desc: '执行项目配置的静态类型校验命令（如 tsc --noEmit）',
-  },
-  {
-    checkId: 'test',
-    title: '单元测试',
-    desc: '执行项目配置的单元测试与构建校验命令',
-  },
-];
 
 const ARTIFACT_META: Record<Artifact['kind'], { label: string; icon: IconName }> = {
   plan: { label: '实施计划', icon: 'FileText' },
@@ -88,33 +60,26 @@ function getArtifactCustomGroup(art: Artifact): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+const COMMIT = /^[0-9a-f]{40}$/;
+
+function reportOf(art: Artifact): GateReport | null {
+  const report = art.kind === 'gate_report' ? art.meta?.report as GateReport | undefined : undefined;
+  return Array.isArray(report?.checks) ? report : null;
+}
+
+/** "没通过 · #12 标题": the result first, then what was checked. */
+export function reportTitle(art: Artifact): string | null {
+  if (art.kind !== 'gate_report') return null;
+  const report = reportOf(art);
+  const about = typeof art.meta?.about === 'string' ? art.meta.about : '';
+  return [report ? (report.passed ? '通过' : '没通过') : '检查报告', about].filter(Boolean).join(' · ');
+}
+
 function looksLikeFilePath(ref: string): boolean {
   const trimmed = ref.trim();
   if (!trimmed || /^https?:\/\//i.test(trimmed)) return false;
   if (trimmed.includes('/') || trimmed.includes('\\')) return true;
   return /\.[a-zA-Z0-9]{1,8}$/.test(trimmed);
-}
-
-function buildCompactDiagJson(report: GateReport): string {
-  if (report.compactFailureJson) return report.compactFailureJson;
-  return JSON.stringify(
-    {
-      passed: report.passed,
-      checkedAt: report.checkedAt,
-      checks: report.checks.map((c) => ({
-        checkId: c.checkId,
-        status: c.status,
-        durationMs: c.durationMs,
-        summary: c.summary,
-        ...(c.file ? { file: c.file } : {}),
-        ...(c.line !== undefined ? { line: c.line } : {}),
-        ...(c.violations && c.violations.length > 0 ? { violations: c.violations } : {}),
-        ...(c.tailError ? { tailError: c.tailError.slice(0, 600) } : {}),
-      })),
-    },
-    null,
-    2,
-  );
 }
 
 function ProjectTabs() {
@@ -188,9 +153,12 @@ export function Inspector({
   const [newArtGroup, setNewArtGroup] = useState('');
   const [newArtSummary, setNewArtSummary] = useState('');
   const [creatingArt, setCreatingArt] = useState(false);
+  /** The run of the checks that is being read, by its record. */
+  const [openReport, setOpenReport] = useState<number | null>(null);
 
   // Reset session-scoped Inspector UI state whenever active session changes
   useEffect(() => {
+    setOpenReport(null);
     setDiffQuery('');
     setArtQuery('');
     setAddingArt(false);
@@ -238,6 +206,7 @@ export function Inspector({
         art.path_or_ref.toLowerCase().includes(q) ||
         (art.summary && art.summary.toLowerCase().includes(q)) ||
         group.includes(q) ||
+        reportTitle(art)?.toLowerCase().includes(q) ||
         metaLabel.includes(q)
       );
     });
@@ -273,41 +242,9 @@ export function Inspector({
     return null;
   }, [events, propGateReport]);
 
-  const orderedChecks: GateCheckResult[] = useMemo(() => {
-    if (!latestGateReport) return [];
-    const byId = new Map<GateCheckId, GateCheckResult>(
-      latestGateReport.checks.map((c) => [c.checkId, c]),
-    );
-    const list: GateCheckResult[] = [];
-    for (const def of CANONICAL_GATES) {
-      const found = byId.get(def.checkId);
-      if (found) {
-        list.push({
-          ...found,
-          label: found.label || def.title,
-        });
-        byId.delete(def.checkId);
-      }
-    }
-    for (const extra of byId.values()) {
-      list.push(extra);
-    }
-    return list;
-  }, [latestGateReport]);
-
-  const passedCount = orderedChecks.filter((c) => c.status === 'pass').length;
-  const failedCount = orderedChecks.filter((c) => c.status === 'fail').length;
-  const totalChecks = orderedChecks.length || 4;
-  const skippedCount = orderedChecks.filter((c) => c.status === 'skipped').length;
-  const totalDurationMs = orderedChecks.reduce((sum, c) => sum + (c.durationMs || 0), 0);
-  const hasGateFail = Boolean(latestGateReport && (!latestGateReport.passed || failedCount > 0));
-
-  const handleCopyDiagnosticJson = async () => {
-    if (!latestGateReport) return;
-    const text = buildCompactDiagJson(latestGateReport);
-    const ok = await copyToClipboard(text);
-    showToast(ok ? '已复制检查结果' : '复制失败');
-  };
+  const count = (status: GateCheckStatus) => latestGateReport?.checks.filter((c) => c.status === status).length ?? 0;
+  const hasGateFail = latestGateReport?.passed === false;
+  const readReport = artifacts.find((art) => art.id === openReport && reportOf(art));
 
   // ---- Diff Context Menus ----
 
@@ -410,8 +347,9 @@ export function Inspector({
       art.kind === 'plan';
     if (isFileKind && looksLikeFilePath(art.path_or_ref)) {
       void openFilePreview(session.id, art.path_or_ref);
-    } else if (art.kind === 'gate_report') {
-      setInspectorTab('tests');
+    } else if (reportOf(art)) {
+      setInspectorTab('art');
+      setOpenReport(art.id);
     } else if (art.kind === 'diff') {
       setInspectorTab('diff');
     } else {
@@ -579,59 +517,6 @@ export function Inspector({
     }
   };
 
-  // ---- Gate Check Context Menu ----
-
-  const buildGateCheckMenu = (check: GateCheckResult): ContextMenuEntry[] => {
-    const entries: ContextMenuEntry[] = [];
-    if (check.file) {
-      entries.push({
-        id: 'open-err-file',
-        label: `打开报错文件 (${basename(check.file)})`,
-        icon: 'Eye',
-        onSelect: () => openFilePreview(session.id, check.file!),
-      });
-    }
-    if (check.tailError) {
-      entries.push({
-        id: 'copy-tail',
-        label: '复制错误输出',
-        icon: 'Copy',
-        onSelect: async () => {
-          const ok = await copyToClipboard(check.tailError ?? '');
-          showToast(ok ? `已复制 ${check.label} 错误输出` : '复制失败');
-        },
-      });
-    }
-    entries.push(
-      {
-        id: 'copy-diag-json',
-        label: '复制检查结果',
-        icon: 'Code',
-        onSelect: async () => {
-          const text = latestGateReport
-            ? buildCompactDiagJson(latestGateReport)
-            : JSON.stringify(check, null, 2);
-          const ok = await copyToClipboard(text);
-          showToast(ok ? '已复制检查结果' : '复制失败');
-        },
-      },
-      { type: 'separator', id: 'sep-gate' },
-      {
-        id: 'send-to-ai',
-        label: '发送到对话让 AI 修复',
-        icon: 'WandSparkles',
-        onSelect: () => {
-          const prompt = `请修复没通过的检查「${check.label}」：\n${check.summary}${
-            check.tailError ? `\n\`\`\`\n${check.tailError.slice(0, 800)}\n\`\`\`` : ''
-          }`;
-          insertIntoComposer(prompt, 'replace');
-          showToast('已将修复指令填入输入框');
-        },
-      },
-    );
-    return entries;
-  };
-
   const renderDiffFileRow = (f: DiffFile) => {
     const isSel = openFiles.includes(f.path);
     return (
@@ -692,11 +577,12 @@ export function Inspector({
         art.kind === 'plan') &&
       looksLikeFilePath(art.path_or_ref);
     const customGroup = getArtifactCustomGroup(art);
+    const report = reportOf(art);
 
     return (
       <div
         key={art.id}
-        className="art-row"
+        className={`art-row${report && !report.passed ? ' is-fail' : ''}`}
         onContextMenu={(e) => {
           e.stopPropagation();
           openMenu(e, buildArtifactMenu(art));
@@ -708,17 +594,20 @@ export function Inspector({
           onClick={() => openArtifactAction(art)}
           title={`${art.path_or_ref}（右键编辑/分组/删除）`}
         >
-          <Icon name={meta.icon} size={18} className="blue" />
+          <Icon name={!report ? meta.icon : report.passed ? 'CircleCheck' : 'CircleX'} size={18} className={!report ? 'blue' : report.passed ? 'green' : 'red'} />
           <span className="cut grow">
             <span className="row" style={{ gap: 6 }}>
               <b className="cut">
-                {isReadableFile ? basename(art.path_or_ref) : art.path_or_ref || meta.label}
+                {reportTitle(art) ?? (isReadableFile ? basename(art.path_or_ref) : art.path_or_ref || meta.label)}
               </b>
+              {report && <time className="small">{formatWhen(report.checkedAt || art.created_at)}</time>}
               {!artGrouped && customGroup && (
                 <span className="art-group-pill">{customGroup}</span>
               )}
             </span>
-            <small className="cut">{art.summary || art.path_or_ref}</small>
+            <small className="cut">{report
+              ? [art.summary, COMMIT.test(art.path_or_ref) && `提交 ${art.path_or_ref.slice(0, 7)}`].filter(Boolean).join(' · ')
+              : art.summary || art.path_or_ref}</small>
           </span>
         </button>
         <button
@@ -762,7 +651,7 @@ export function Inspector({
           验证
           {hasGateFail ? (
             <span className="dot red" />
-          ) : latestGateReport?.passed ? (
+          ) : latestGateReport ? (
             <span className="dot green" />
           ) : null}
         </button>
@@ -894,6 +783,7 @@ export function Inspector({
                     filteredFiles.map(renderDiffFileRow)
                   )}
                 </div>
+
               </>
             ) : (
               <div className="box">
@@ -916,92 +806,20 @@ export function Inspector({
 
         {inspectorTab === 'tests' && (
           <>
-            {latestGateReport ? (
-              <>
-                <div className="box">
-                  <div className="row spread">
-                    <h3>
-                      <Icon
-                        name={latestGateReport.passed ? 'CircleCheck' : 'CircleX'}
-                        size={17}
-                        className={latestGateReport.passed ? 'green' : 'red'}
-                      />
-                      {latestGateReport.passed ? (skippedCount ? '已配置的检查通过' : '全部通过') : '验证未通过'}
-                    </h3>
-                    <span className={`tag ${latestGateReport.passed ? 'green' : 'red'}`}>
-                      {passedCount} / {totalChecks}
-                    </span>
-                  </div>
-
-                  <div className="bar">
-                    <i
-                      style={{
-                        width: `${Math.round((passedCount / Math.max(1, totalChecks)) * 100)}%`,
-                        background: latestGateReport.passed ? 'var(--green)' : 'var(--red)',
-                      }}
-                    />
-                  </div>
-
-                  <div className="row spread wrap" style={{ gap: 8 }}>
-                    <small>
-                      共用时 {formatDuration(totalDurationMs)}
-                      {latestGateReport.checkedAt
-                        ? ` · ${formatClockTime(latestGateReport.checkedAt)}`
-                        : ''}
-                    </small>
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      title="复制检查结果，方便发给别人看"
-                      onClick={() => void handleCopyDiagnosticJson()}
-                    >
-                      <Icon name="Copy" size={12} />
-                      复制结果
-                    </button>
-                  </div>
-                </div>
-
-                <div className="stack" style={{ gap: 10 }}>
-                  {orderedChecks.map((check) => (
-                    <GateCheckCard
-                      key={check.checkId}
-                      check={check}
-                      onOpenFile={(filePath) => void openFilePreview(session.id, filePath)}
-                      onCopyError={async (txt) => {
-                        const ok = await copyToClipboard(txt);
-                        showToast(ok ? `已复制 ${check.label} 错误输出` : '复制失败');
-                      }}
-                      onContextMenu={(e) => {
-                        e.stopPropagation();
-                        openMenu(e, buildGateCheckMenu(check));
-                      }}
-                    />
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div className="box">
-                <h3>还没有检查</h3>
-                <p>做完后会自动跑下面几项，不花 token。</p>
-                {CANONICAL_GATES.map((def) => (
-                  <div key={def.checkId} className="gate">
-                    <div className="row">
-                      <Icon name="CircleDashed" size={15} className="dim" />
-                      <b>{def.title}</b>
-                      <code className="gate-id">{def.checkId}</code>
-                      <span className="push small">待执行</span>
-                    </div>
-                    <small style={{ display: 'block', marginTop: 4, paddingLeft: 24 }}>
-                      {def.desc}
-                    </small>
-                  </div>
-                ))}
-              </div>
-            )}
+            {latestGateReport ? <GateReportView report={latestGateReport} sessionId={session.id} /> : <NoGateReport />}
           </>
         )}
 
-        {inspectorTab === 'art' && (
+        {inspectorTab === 'art' && readReport && (
+          <>
+            <button type="button" className="backlink" onClick={() => setOpenReport(null)}><Icon name="ArrowLeft" size={15} />产物</button>
+            <h3 className="report-title">{reportTitle(readReport)}
+              {COMMIT.test(readReport.path_or_ref) && <code className="gate-id" title={readReport.path_or_ref}>{readReport.path_or_ref.slice(0, 7)}</code>}</h3>
+            <GateReportView report={reportOf(readReport)!} sessionId={session.id} />
+          </>
+        )}
+
+        {inspectorTab === 'art' && !readReport && (
           <>
             <div className="row ins-toolbar">
               <button
@@ -1192,110 +1010,12 @@ export function Inspector({
         <Icon name={latestGateReport.passed ? 'CircleCheck' : 'CircleAlert'} size={16} className={latestGateReport.passed ? 'green' : 'red'} />
         <span className={`cut ${latestGateReport.passed ? 'green' : 'red'}`}>
           {latestGateReport.passed
-            ? `检查通过 ${passedCount} 项${skippedCount ? `，${skippedCount} 项没配置` : ''}`
-            : `检查有 ${failedCount} 项没通过`}
+            ? `检查通过 ${count('pass')} 项${count('skipped') ? `，${count('skipped')} 项没配置` : ''}`
+            : `检查有 ${count('fail')} 项没通过`}
         </span>
       </div>}
 
       <ContextMenu menu={menu} onClose={closeMenu} />
     </aside>
-  );
-}
-
-export function GateCheckCard({
-  check,
-  onOpenFile,
-  onCopyError,
-  onContextMenu,
-}: {
-  check: GateCheckResult;
-  onOpenFile: (path: string) => void;
-  onCopyError: (text: string) => void;
-  onContextMenu?: (e: MouseEvent<HTMLDivElement>) => void;
-}) {
-  const statusIcon: IconName =
-    check.status === 'pass'
-      ? 'CircleCheck'
-      : check.status === 'fail'
-        ? 'CircleX'
-        : 'CircleDashed';
-  const statusTone =
-    check.status === 'pass' ? 'green' : check.status === 'fail' ? 'red' : 'dim';
-  const badgeText =
-    check.status === 'pass' ? '通过' : check.status === 'fail' ? '失败' : '跳过';
-  const badgeCls =
-    check.status === 'pass' ? 'green' : check.status === 'fail' ? 'red' : '';
-
-  const locationText = check.file
-    ? `${check.file}${check.line !== undefined ? `:${check.line}` : ''}`
-    : null;
-
-  return (
-    <div
-      className={`box gate-card ${check.status === 'fail' ? 'is-fail' : ''}`}
-      onContextMenu={onContextMenu}
-      title="右键可复制诊断或发送给 AI 修复"
-    >
-      <div className="row gate-head">
-        <Icon name={statusIcon} size={16} className={statusTone} />
-        <b className="cut">{check.label}</b>
-        <code className="gate-id">{check.checkId}</code>
-        <span className="push" />
-        <span className="small mono">{check.durationMs}ms</span>
-        <span className={`tag ${badgeCls}`}>{badgeText}</span>
-      </div>
-
-      {check.summary && <p className="gate-summary">{check.summary}</p>}
-
-      {locationText && check.file && (
-        <div className="row" style={{ marginTop: 6 }}>
-          <button
-            type="button"
-            className="gate-loc mono"
-            title={`点击预览 ${check.file}`}
-            onClick={() => onOpenFile(check.file!)}
-          >
-            <Icon name="FileText" size={12} />
-            <span className="cut">{locationText}</span>
-          </button>
-        </div>
-      )}
-
-      {check.violations && check.violations.length > 0 && (
-        <ul className="gate-violations">
-          {check.violations.map((v, idx) => (
-            <li key={idx}>
-              <Icon name="CircleAlert" size={12} className="red" />
-              <span>{v}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {check.tailError && (
-        <details className="gate-tail" open={check.status === 'fail'}>
-          <summary>
-            <Icon name="Terminal" size={13} className="dim" />
-            <span>错误输出</span>
-            <span className="push" />
-            <button
-              type="button"
-              className="icon"
-              title="复制错误输出"
-              aria-label="复制错误输出"
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onCopyError(check.tailError ?? '');
-              }}
-            >
-              <Icon name="Copy" size={12} />
-            </button>
-            <Icon name="ChevronRight" size={13} className="chev dim" />
-          </summary>
-          <pre>{check.tailError}</pre>
-        </details>
-      )}
-    </div>
   );
 }

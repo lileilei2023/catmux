@@ -2972,3 +2972,8 @@ label.field > * {
 /* ---- Changes: each file opens below its own row ---- */
 .filelist .differ { flex: none; min-height: 0; max-height: 60vh; margin: 2px 0 8px; }
 .filelist .diffbar > .filetype, .filelist .diffbar > .cut { display: none; }
+
+/* ---- Reports of the checks ---- */
+.art-row.is-fail .art { border-color: #efc4c7; background: #fff6f6; box-shadow: inset 3px 0 0 var(--red); }
+.art time { margin-left: auto; flex: none; }
+.report-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 0; font-size: 14px; }

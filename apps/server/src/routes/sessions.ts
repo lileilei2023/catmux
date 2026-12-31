@@ -54,6 +54,7 @@ import {
   shellQuoteRemotePath,
 } from '../runners/remote/index.js';
 import { shellExec } from '../runners/tmux.js';
+import { aboutLane } from '../scheduler/lane-name.js';
 import { cutPoint, userPrompts, type CutResult } from '../runners/transcript-cut.js';
 import type { RouteContext } from './context.js';
 
@@ -1401,7 +1402,9 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       }
       return {
         sessionId: session.id,
-        artifacts: ctx.db.listArtifacts(session.id),
+        // Reports from before they carried it say what they are about, too.
+        artifacts: ctx.db.listArtifacts(session.id).map((art) => (art.kind === 'gate_report' && !art.meta.about
+          ? { ...art, meta: { ...art.meta, about: aboutLane(ctx.db, art.task_id) } } : art)),
       };
     },
   );

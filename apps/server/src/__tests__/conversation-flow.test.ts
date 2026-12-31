@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import {
   messageKey, parseFlowBlock, parseFlowBlocks, parseReview, planLanes, splitAttachments, stripFlowNote, withFlowNote,
-  type RunnerAdapter, type RunnerCallbacks, type StartSessionInput,
+  type Artifact, type RunnerAdapter, type RunnerCallbacks, type StartSessionInput,
 } from '@relay/shared';
 import { createRelayApp } from '../app.js';
 import { RelayDatabase } from '../db/database.js';
@@ -109,6 +109,13 @@ it('splits a dictated message, builds in the same chat and boards once every ite
     const train = t.handle.db.listTrains(t.project.id)[0];
     expect(t.git('show', `${train.branch_name}:new.txt`)).toBe('done');
     expect(existsSync(running.worktree_path!)).toBe(false);
+
+    // Each report says what it was about, also one from before it carried that.
+    const reports = async () => ((await get('artifacts')).artifacts as Artifact[]).filter(a => a.kind === 'gate_report');
+    const [first] = await reports();
+    expect(first.meta).toMatchObject({ about: '#1 改颜色 等 2 项', report: { passed: true } });
+    t.handle.db.updateArtifact(first.id, { meta: { report: first.meta.report } });
+    expect((await reports())[0].meta.about).toBe('#1 改颜色 等 2 项');
     expect(existsSync(join(t.cwd, 'new.txt'))).toBe(false);
 
     // The same chat takes the next batch onto the same train.
