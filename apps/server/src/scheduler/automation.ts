@@ -36,6 +36,13 @@ export class Automation {
     this.woken.unref();
   }
 
+  /** The user has just acted on the pool: a question that is answered by it goes at once. */
+  settle(projectId: string): void {
+    const project = this.engine.db.getProject(projectId);
+    if (project && !this.engine.stopped) applyRules(this.ctx, project);
+    this.wake();
+  }
+
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     if (this.woken) clearTimeout(this.woken);

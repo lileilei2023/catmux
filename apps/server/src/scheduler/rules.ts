@@ -7,7 +7,8 @@ import type { RouteContext } from '../routes/context.js';
 import { errorText, type FlowEngine } from './engine.js';
 import { inPool, lastSync } from './issues.js';
 import { TaskAdmissionError } from './queue.js';
-import { queueAuto } from './start.js';
+import { planBatch, queueAuto } from './start.js';
+import { tidying } from './tidy.js';
 
 const ASKED = 'asked';
 const AUTO_PROBLEM = 'auto_problem';
@@ -30,7 +31,7 @@ export function ruleMode(ctx: RouteContext, project: Project): RuleMode {
 }
 
 export const poolState = (ctx: RouteContext, project: Project): PoolState =>
-  ({ sync: lastSync(ctx.engine, project.id), mode: ruleMode(ctx, project), auto_blocked: autoBlocked(ctx, project) });
+  ({ sync: lastSync(ctx.engine, project.id), mode: ruleMode(ctx, project), auto_blocked: autoBlocked(ctx, project), tidying: tidying(ctx.engine, project.id) });
 
 /** Requirements a rule may act on, by priority, oldest first. */
 function counted(e: FlowEngine, project: Project): Record<Priority, Item[]> {
@@ -41,10 +42,11 @@ function counted(e: FlowEngine, project: Project): Record<Priority, Item[]> {
 const idsOf = (card: NeedsYouItem): string[] => (Array.isArray(card.payload.itemIds) ? card.payload.itemIds as string[] : []);
 
 function batchCard(e: FlowEngine, projectId: string, priority: Priority): NeedsYouItem | undefined {
-  return e.db.listNeedsYou({ status: 'pending' }).find((x) => x.payload.reason === 'batch_ready' && x.payload.projectId === projectId && x.payload.priority === priority);
+  return e.db.listNeedsYou({ status: 'pending' }).find((x) => (x.payload.reason === 'batch_ready' || x.payload.reason === 'pool_tidy') && x.payload.projectId === projectId && x.payload.priority === priority);
 }
 
 function titleOf(priority: Priority, count: number): string {
+  if (priority === 'P2') return `P2 攒了 ${count} 条，可以整理一下`;
   if (priority === 'P1') return `P1 攒了 ${count} 条，可以一起开始`;
   return count > 1 ? `有 ${count} 条 ${priority}，要立即开始` : `有一条 ${priority}，要立即开始`;
 }
@@ -67,7 +69,7 @@ function remind(e: FlowEngine, project: Project, priority: Priority, items: Item
   if (card ? ids.join() === idsOf(card).join() : ids.filter((x) => !known.has(x)).length < need) return;
   settle();
   const data = e.db.createNeedsYou({ session_id: `project:${project.id}`, kind: 'blocked', title: titleOf(priority, items.length),
-    payload: { reason: 'batch_ready', projectId: project.id, priority, itemIds: ids } });
+    payload: { reason: priority === 'P2' ? 'pool_tidy' : 'batch_ready', projectId: project.id, priority, itemIds: ids } });
   e.ctx.sse.broadcast({ type: 'needs_you', data });
   asked[priority] = ids;
 }
@@ -85,15 +87,14 @@ export function applyRules(ctx: RouteContext, project: Project): void {
     // Nothing is asked in the other modes, also not what was asked before.
     remind(e, project, priority, [], asked);
     if (mode !== 'auto' || items.length < batchSize(priority, project.config)) continue;
-    for (const group of groupsOf(items)) queueAuto(ctx, project, group);
+    for (const { ids } of planBatch(ctx, items).groups) queueAuto(ctx, project, items.filter((x) => ids.includes(x.id)));
   }
+  // Tidying asks a model, so it always waits for a click.
+  const busy = Boolean(tidying(e, project.id));
+  remind(e, project, 'P2', mode === 'off' || busy ? [] : pool.P2, asked);
+  // What is being tidied is no news once that is done.
+  if (busy) asked.P2 = pool.P2.map((x) => x.id);
   if (JSON.stringify(asked) !== JSON.stringify(before)) e.store.setState(project.id, ASKED, asked);
-}
-
-/** Who is built together. P00 always goes alone. */
-export function groupsOf(items: Item[]): Item[][] {
-  const rest = items.filter((x) => x.priority !== 'P00');
-  return [...items.filter((x) => x.priority === 'P00').map((x) => [x]), ...(rest.length ? [rest] : [])];
 }
 
 /** Lanes a rule has queued and that have no chat yet, the urgent ones first. */
@@ -133,7 +134,7 @@ export function whyWaiting(ctx: RouteContext, projectId: string): (item: Item) =
     if (mode === 'off') return '还没开始';
     const { priority } = item;
     const have = pool[priority].length; const need = batchSize(priority, project.config);
-    if (priority === 'P2') return `P2 只积累，已攒 ${have}/${need} 条`;
+    if (priority === 'P2') return `P2 只积累，已攒 ${have}/${need} 条${have >= need ? '，可以整理' : ''}`;
     const open = cards.get(priority)!.has(item.id);
     const then = mode === 'auto' ? '马上自动开始' : open ? '等你点开始' : (e.store.getState<Asked>(projectId, ASKED)?.[priority] ?? []).includes(item.id) ? '提醒过了，你还没开始' : '马上提醒你';
     if (priority === 'P1') return `P1 已攒 ${have}/${need} 条${have >= need || open ? `，${then}` : ''}`;

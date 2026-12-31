@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, pipelineIdForTemplate, type PoolState, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
+import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, pipelineIdForTemplate, type PoolState, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
 import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -35,6 +35,8 @@ function Form({ project }: { project: Project }) {
   const [rules, setRules] = useState<RuleMode>(project.config.rules ?? 'remind');
   const [p1, setP1] = useState(String(project.config.p1Batch ?? DEFAULT_P1_BATCH));
   const [p2, setP2] = useState(String(project.config.p2Batch ?? DEFAULT_P2_BATCH));
+  const [chats, setChats] = useState(String(project.config.maxChats ?? DEFAULT_MAX_CHATS));
+  const [perChat, setPerChat] = useState(String(project.config.itemsPerChat ?? DEFAULT_ITEMS_PER_CHAT));
   const [pool, setPool] = useState<PoolState | null>(null);
   const [pipelines, setPipelines] = useState<Pipeline[]>([]);
   const [looked, setLooked] = useState<'looking' | 'found' | 'none' | { error: string }>('looking');
@@ -67,6 +69,7 @@ function Form({ project }: { project: Project }) {
         maxLanes: Math.min(8, Math.max(1, Math.round(Number(lanes)) || 3)),
         allowedBashPrefixes: prefixes.split(/[\n,，]/).map(x => x.trim()).filter(Boolean),
         rules, p1Batch: Math.min(50, Math.max(1, Math.round(Number(p1)) || DEFAULT_P1_BATCH)), p2Batch: Math.min(100, Math.max(2, Math.round(Number(p2)) || DEFAULT_P2_BATCH)),
+        maxChats: Math.min(10, Math.max(1, Math.round(Number(chats)) || DEFAULT_MAX_CHATS)), itemsPerChat: Math.min(30, Math.max(1, Math.round(Number(perChat)) || DEFAULT_ITEMS_PER_CHAT)),
         issueSync: sync, issueSyncMinutes: Math.min(1440, Math.max(1, Math.round(Number(minutes)) || 10)),
         trustedIssueAuthors: authors.split(/[\s,，]+/).map(x => x.replace(/^@/, '')).filter(Boolean),
         commandsReviewed: true,
@@ -115,6 +118,7 @@ function Form({ project }: { project: Project }) {
         <dt>P0</dt><dd>立即开始，上下一班车</dd>
         <dt>P1</dt><dd className="row wrap">攒够<input type="number" min={1} max={50} className="tiny-number" aria-label="P1 攒够几条" value={p1} onChange={e => setP1(e.target.value)} />条一起开始</dd>
         <dt>P2</dt><dd className="row wrap">只积累；到<input type="number" min={2} max={100} className="tiny-number" aria-label="P2 到几条提醒整理" value={p2} onChange={e => setP2(e.target.value)} />条时提醒你整理</dd>
+        <dt>分组</dt><dd className="row wrap">一批最多开<input type="number" min={1} max={10} className="tiny-number" aria-label="一批最多开几个对话" value={chats} onChange={e => setChats(e.target.value)} />个对话，每个最多<input type="number" min={1} max={30} className="tiny-number" aria-label="每个对话最多几条" value={perChat} onChange={e => setPerChat(e.target.value)} />条；相似的放在一起</dd>
       </dl>
     </section>
     <section>

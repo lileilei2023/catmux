@@ -1,7 +1,7 @@
 // Takes requirements out of the pool and has them built: in the chat they came
 // from, in one the user chose, or in a new one.
 
-import type { Item, PlannedItem, Project, Session, Task, TaskContext } from '@relay/shared';
+import { PRIORITIES, groupItems, type BatchPlan, type Item, type PlannedItem, type Project, type Session, type Task, type TaskContext } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { inPool } from './issues.js';
 import { TaskAdmissionError } from './queue.js';
@@ -74,6 +74,16 @@ async function startOne(ctx: RouteContext, chosen: Item[], wanted: Session | nul
   absorb();
   const started = await ctx.orchestrator.startTask(task.id);
   return { tasks: [started.task], session: started.session };
+}
+
+/** Who would be built together. P00 always goes alone; the most urgent and oldest are taken first. */
+export function planBatch(ctx: RouteContext, chosen: Item[]): BatchPlan {
+  const { config } = ctx.engine.project(chosen[0].project_id);
+  const sorted = [...chosen].sort((a, b) => PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority) || a.created_at - b.created_at || a.number - b.number);
+  const textOf = (x: Item) => [...x.accept, (x.task_id && ctx.db.getTask(x.task_id)?.description) || ''].join('\n');
+  const { groups, left } = groupItems(sorted.filter((x) => x.priority !== 'P00').map((x) => ({ id: x.id, title: x.title, labels: x.labels, text: textOf(x) })),
+    { maxChats: config.maxChats, perChat: config.itemsPerChat });
+  return { groups: [...sorted.filter((x) => x.priority === 'P00').map((x) => ({ ids: [x.id], reason: '单独一趟班车', express: true })), ...groups], left };
 }
 
 /** P00 requirements never share a lane, not even with each other: none of them waits for another. */

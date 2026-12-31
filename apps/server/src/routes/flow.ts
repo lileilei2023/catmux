@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { BLOCK_INFO, PRIORITIES, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolState, type Priority } from '@relay/shared';
+import { BLOCK_INFO, PRIORITIES, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolState, type Priority, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -11,7 +11,8 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { poolState } from '../scheduler/rules.js';
-import { startItems, takeable } from '../scheduler/start.js';
+import { planBatch, startItems, takeable } from '../scheduler/start.js';
+import { applyTidy, startTidy } from '../scheduler/tidy.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
 
@@ -138,8 +139,56 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
       const session = session_id ? db.getSession(session_id) : null;
       const blocked = session && (session.archived ? '对话已归档' : ctx.flow.blocker(session));
       if (session_id && (!session || blocked)) return reply.code(409).send({ error: blocked ?? '对话不存在' });
-      return reply.code(202).send(await startItems(ctx, chosen, session));
-    } catch (err) { return failed(reply, err); } finally { ctx.automation?.wake(); }
+      const started = await startItems(ctx, chosen, session);
+      ctx.automation?.settle(chosen[0].project_id);
+      return reply.code(202).send(started);
+    } catch (err) { return failed(reply, err); }
+  });
+
+  /** How these would be spread over chats. Counting only: nothing is started, no model is asked. */
+  app.post<{ Body: { ids?: unknown } }>('/api/items/plan-batch', async (req, reply) => {
+    try { return planBatch(ctx, takeable(ctx, strings(req.body?.ids) ? req.body.ids : [])); } catch (err) { return failed(reply, err); }
+  });
+
+  /** Every group in a chat of its own, as the user has arranged them. */
+  app.post<{ Body: { groups?: unknown } }>('/api/items/start-batch', async (req, reply) => {
+    const { groups } = req.body ?? {};
+    if (!Array.isArray(groups) || !groups.length || groups.length > 50 || !groups.every((x) => strings(x) && x.length)) return reply.code(400).send({ error: '分组不对，请刷新后重试' });
+    const all = (groups as string[][]).flat();
+    if (new Set(all).size !== all.length) return reply.code(400).send({ error: '同一条需求不能放在两组里' });
+    let projectId: string;
+    try { projectId = takeable(ctx, all)[0].project_id; } catch (err) { return failed(reply, err); }
+    const tasks: Task[] = []; const problems: string[] = [];
+    // One that cannot start does not hold the others up; it stays in the pool or stops as its own lane.
+    for (const ids of groups as string[][]) {
+      try { tasks.push(...(await startItems(ctx, takeable(ctx, ids))).tasks); } catch (err) { problems.push(err instanceof Error ? err.message : String(err)); }
+    }
+    ctx.automation?.settle(projectId);
+    return reply.code(tasks.length ? 202 : 409).send({ tasks, ...(problems.length ? { problems, error: problems.join('；') } : {}) });
+  });
+
+  /** Asks a model to sort the pool. Only ever after a click: it costs tokens. */
+  app.post<{ Params: { id: string } }>('/api/projects/:id/tidy', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    try {
+      const session = await startTidy(ctx, project, async (prompt) => {
+        const res = await app.inject({ method: 'POST', url: '/api/sessions', payload: { project_id: project.id, agent_cli: 'claude', title: '整理需求池', prompt } });
+        const body = res.json() as { session?: { id: string }; error?: string };
+        if (!body.session) throw new Error(body.error ?? '没能打开对话');
+        return body.session.id;
+      });
+      ctx.automation?.settle(project.id);
+      return reply.code(202).send({ session_id: session });
+    } catch (err) { return failed(reply, err); }
+  });
+
+  /** What the user kept of the suggestions. */
+  app.post<{ Params: { id: string }; Body: { need_id?: string; skip?: unknown } }>('/api/projects/:id/tidy/apply', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    try { return applyTidy(ctx, project, String(req.body?.need_id ?? ''), strings(req.body?.skip) ? req.body.skip : []); }
+    catch (err) { return failed(reply, err); } finally { ctx.automation?.settle(project.id); }
   });
 
   app.post<{ Params: { id: string } }>('/api/tasks/:id/retry', async (req, reply) => {

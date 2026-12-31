@@ -7,6 +7,7 @@ import { formatAgo } from '../utils/format';
 import { splitIntake, type HomeGroups } from '../utils/home';
 import { filterPool, type PoolFilter } from '../utils/pool';
 import { Icon } from './Icon';
+import { BatchDialog, useTidy } from './Batch';
 import { ItemRow } from './ItemRow';
 
 /** Kept over a visit to a requirement. */
@@ -34,6 +35,7 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
   const [busy, setBusy] = useState<'add' | 'start' | 'sync' | null>(null);
   const [filter, setFilter] = useState(kept);
   const [pool, setPool] = useState<PoolState | null>(null);
+  const [planning, setPlanning] = useState<string[] | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   const project = activeProject!;
   const lines = splitIntake(text);
@@ -76,6 +78,8 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
     <button key={label} type="button" className={`prompt-chip ${filter[key] === value ? 'active' : ''}`} aria-pressed={filter[key] === value} title={title}
       onClick={() => pick({ [key]: value })}>{label}<small>{count({ [key]: value })}</small></button>;
   const { sync } = pool ?? { sync: null };
+  const tidy = useTidy(project.id);
+  const sortable = todo.filter(e => e.item.project_id === project.id && e.item.priority !== 'P00' && isTrustedItem(e.item, project.config)).length;
 
   return <section className="home-section pool"><h3>需求池<span>{todo.length}</span></h3>
     <div className="intake">
@@ -112,13 +116,13 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
       <div className="row wrap intake-foot">
         {todo.length > 0 && <>
           {!ids.length ? <span className="small intake-hint">勾选后可以一起开始</span> : <button type="button" className="btn primary" disabled={busy !== null}
-            onClick={() => void run('start', async () => {
+            onClick={() => ids.length > 1 && !(here && canUseChat) ? setPlanning(ids) : void run('start', async () => {
               await startItems(ids, here && canUseChat ? activeSession.id : undefined);
               setPicked(new Set());
               showToast(`已开始 ${ids.length} 项`);
             })}>
             <Icon name={busy === 'start' ? 'LoaderCircle' : 'Play'} size={13} className={busy === 'start' ? 'spin' : ''} />
-            {`开始这 ${ids.length} 项`}
+            {ids.length > 1 && !(here && canUseChat) ? `分组并开始这 ${ids.length} 项` : `开始这 ${ids.length} 项`}
           </button>}
           {ids.length > 0 && canUseChat && <select aria-label="在哪里做" value={here ? 'here' : 'new'} onChange={e => setHere(e.target.value === 'here')}>
             <option value="new">在新对话里做</option>
@@ -128,6 +132,7 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
         <span className="row wrap push">
           <span className={`small ${sync?.error ? 'orange' : ''}`} title={sync?.error ?? undefined}>
             {sync?.error ? `Issue 没同步上：${sync.error.slice(0, 60)}` : sync ? `Issue ${Date.now() - sync.at < 60_000 ? '刚刚' : `${formatAgo(sync.at)}前`}同步过` : ''}</span>
+          {sortable > 2 && (pool?.tidying ? <span className="small">正在整理…</span> : <button type="button" className="textbtn" onClick={tidy}>整理</button>)}
           <button type="button" className="textbtn" disabled={busy !== null} onClick={() => void run('sync', async () => {
             const res = await syncIssues(project.id);
             showToast(res.added || res.closed ? `新增 ${res.added} 个 Issue，关闭 ${res.closed} 个` : '没有新的 Issue');
@@ -136,6 +141,7 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
         </span>
       </div>
     </div>
+    {planning && <BatchDialog ids={planning} onClose={() => setPlanning(null)} onStarted={() => { setPlanning(null); setPicked(new Set()); void reloadHome(); }} />}
   </section>;
 }
 

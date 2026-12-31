@@ -302,6 +302,9 @@ export interface ProjectConfig {
   rules?: 'off' | 'remind' | 'auto';
   p1Batch?: number;
   p2Batch?: number;
+  /** How many chats a batch may open, and how many requirements each takes at most. */
+  maxChats?: number;
+  itemsPerChat?: number;
   dailyBudgetUsd?: number;
   forbiddenPaths?: string[];
   maxBinaryBytes?: number;

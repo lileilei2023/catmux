@@ -49,7 +49,8 @@ function refresh(e: FlowEngine, item: Item, issue: OpenIssue): void {
     ...(item.priority_by === 'user' ? {} : priorityOf(issue.labels)) };
   const task = item.task_id ? e.db.getTask(item.task_id) : null;
   const body = issue.body || issue.title;
-  if (task && (task.title !== issue.title || task.description !== body)) {
+  // Several issues put together have a text of their own.
+  if (task && !task.context?.issueNumbers && (task.title !== issue.title || task.description !== body)) {
     // A title the user has changed stays; what the issue says is always the newest.
     if (item.title === task.title) Object.assign(patch, { title: issue.title, accept: issue.acceptance });
     // The user confirmed another text than this one.

@@ -2989,3 +2989,10 @@ label.field > * {
 .settings-form dd.row { gap: 0; }
 .need .plainlist .linkrow { display: block; max-width: 100%; text-align: left; }
 .need .plainlist .linkrow:hover { text-decoration: underline; }
+.batch-group { margin: 12px 0 4px; }
+.batch-group h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 9px; margin: 0 0 4px; font-size: 13.5px; }
+.batch-group h3 span { font-size: 12px; font-weight: 400; color: var(--muted); }
+.batch-group li { min-width: 0; padding: 3px 0; font-size: 13.5px; }
+.batch-group select { flex: none; width: auto; height: 28px; padding: 0 6px; font-size: 12.5px; }
+.tidy .option { margin: 0 0 6px; }
+.tidy small { display: block; color: var(--muted); }

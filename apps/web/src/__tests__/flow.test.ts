@@ -10,6 +10,7 @@ import { buildProjectTree, projectBadge } from '../utils/projects';
 import { groupSteps, joinSubagents } from '../utils/steps';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { buildTimeline, buildTrainTimeline } from '../utils/timeline';
+import { moveTo } from '../utils/batch';
 import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
 
@@ -182,6 +183,18 @@ describe('the pool', () => {
     expect(ids(filterPool(list, { priority: 'P0', source: null }))).toEqual(['i4', 'i2']);
     expect(ids(filterPool(list, { priority: 'P0', source: 'chat' }))).toEqual(['i2']);
     expect(ids(filterPool(list, { priority: 'P1', source: null }))).toEqual([]);
+  });
+});
+
+describe('arranging a batch', () => {
+  it('moves a requirement and drops a chat that is left empty', () => {
+    const groups = [['a', 'b'], ['c']];
+    expect(moveTo(groups, 'c', 0)).toEqual([['a', 'b', 'c']]);
+    expect(moveTo(groups, 'a', 1)).toEqual([['b'], ['c', 'a']]);
+    expect(moveTo(groups, 'a', 'new')).toEqual([['b'], ['c'], ['a']]);
+    expect(moveTo(groups, 'c', 'later')).toEqual([['a', 'b']]);
+    expect(moveTo([['a', 'b']], 'x', 0)).toEqual([['a', 'b', 'x']]);
+    expect(moveTo(groups, 'a', 0)).toBe(groups);
   });
 });
 
