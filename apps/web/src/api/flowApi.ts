@@ -13,6 +13,8 @@ import type {
   PipelineDraft,
   PipelineUsage,
   PoolState,
+  PoolLaunchRequest,
+  PoolLaunchResponse,
   Priority,
   PullRequest,
   RelaySettings,
@@ -49,12 +51,9 @@ export const createItem = (project_id: string, title: string, accept: string[] =
 export const getPool = (projectId: string) => requestJson<PoolState>(`/api/projects/${id(projectId)}/pool`);
 /** Looks at the open issues on GitHub now. */
 export const syncIssues = (projectId: string) => send<IssueSync>('POST', `/api/projects/${id(projectId)}/sync-issues`);
-export const startItems = (ids: string[], session_id?: string) =>
-  send<{ session_id?: string; sessionId?: string; session?: { id: string } }>('POST', '/api/items/start', { ids, session_id });
-
 /** How these would be spread over chats; nothing starts yet. */
 export const planBatch = (ids: string[]) => send<BatchPlan>('POST', '/api/items/plan-batch', { ids });
-export const startBatch = (groups: string[][]) => send<{ tasks: Task[]; problems?: string[] }>('POST', '/api/items/start-batch', { groups });
+export const startPoolDraft = (draft: PoolLaunchRequest) => send<PoolLaunchResponse>('POST', '/api/items/start-batch', draft);
 /** Has a model sort the pool, in a chat of its own. Costs tokens. */
 export const tidyPool = (projectId: string) => send<{ session_id: string }>('POST', `/api/projects/${id(projectId)}/tidy`);
 export const applyTidy = (projectId: string, need_id: string, skip: string[]) =>

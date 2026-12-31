@@ -59,7 +59,7 @@ export type InspectorTab = 'progress' | 'files' | 'history' | 'diff' | 'tests' |
 
 export interface PoolDraft {
   key: string;
-  groups: { items: Pick<Item, 'id' | 'number'>[]; text: string }[];
+  groups: { key: number; items: Pick<Item, 'id' | 'number'>[]; text: string }[];
 }
 
 export function poolDraftText(items: Item[]): string {
@@ -166,6 +166,7 @@ interface RelayContextValue {
   poolDraft: PoolDraft | null;
   draftPoolItems: (groups: string[][]) => boolean;
   dismissPoolDraft: (projectId: string, key: string) => void;
+  retainPoolDraftGroups: (projectId: string, key: string, failedIds: string[]) => void;
   settingsTab: SettingsTab;
   openSettings: (tab: SettingsTab) => void;
   /** Chats with something new since they were last open. */
@@ -594,7 +595,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     const items = selected as Item[][];
     const draft = {
       key: `pool:${projectId}:${++poolDraftSerial.current}`,
-      groups: items.map(group => ({ items: group.map(({ id, number }) => ({ id, number })), text: poolDraftText(group) })),
+      groups: items.map((group, key) => ({ key, items: group.map(({ id, number }) => ({ id, number })), text: poolDraftText(group) })),
     };
     setPoolDrafts(prev => ({ ...prev, [projectId]: prev[projectId] ?? draft }));
     startChat(projectId);
@@ -606,6 +607,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       const next = { ...prev };
       delete next[projectId];
       return next;
+    });
+  };
+  const retainPoolDraftGroups = (projectId: string, key: string, failedIds: string[]) => {
+    setPoolDrafts(prev => {
+      const current = prev[projectId];
+      if (!current || current.key !== key) return prev;
+      return { ...prev, [projectId]: { ...current, groups: current.groups.filter(g => g.items.some(item => failedIds.includes(item.id))) } };
     });
   };
   const { limits, gitBySession, gitByProject, refreshGit, onLimits, onGit } = useStatus({
@@ -1539,6 +1547,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     poolDraft: !activeSessionId && activeProjectId ? poolDrafts[activeProjectId] ?? null : null,
     draftPoolItems,
     dismissPoolDraft,
+    retainPoolDraftGroups,
     settingsTab,
     openSettings,
     sessionNews,

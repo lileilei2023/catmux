@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { BLOCK_INFO, PRIORITIES, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolState, type Priority, type Task } from '@relay/shared';
+import { BLOCK_INFO, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -11,7 +11,7 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { poolState } from '../scheduler/rules.js';
-import { planBatch, startItems, takeable } from '../scheduler/start.js';
+import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
 import { applyTidy, startTidy } from '../scheduler/tidy.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
@@ -20,6 +20,14 @@ const MAX_DIFF = 1_000_000;
 
 const isPriority = (x: unknown): x is Priority => PRIORITIES.includes(x as Priority);
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
+
+function launchChoice(raw: unknown): PoolLaunchChoice | null {
+  const x = raw as PoolLaunchChoice | null | undefined;
+  if (!x || !FLOW_AGENTS.includes(x.agent_cli) || (x.effort !== 'default' && !EFFORT_ORDER.includes(x.effort)) || typeof x.fast_mode !== 'boolean' ||
+      !(x.model === null || (typeof x.model === 'string' && x.model.trim().length > 0 && x.model.length <= 200 && !/[\x00-\x1f\x7f]/.test(x.model))) ||
+      !getPermissionOptionsForAgent(x.agent_cli).some(opt => opt.mode === x.permission_mode)) return null;
+  return { ...x, model: x.model?.trim() ?? null };
+}
 
 function draftOf(body: unknown): PipelineDraft | null {
   const b = body as Partial<PipelineDraft> | null;
@@ -152,8 +160,35 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   });
 
   /** Every group in a chat of its own, as the user has arranged them. */
-  app.post<{ Body: { groups?: unknown } }>('/api/items/start-batch', async (req, reply) => {
-    const { groups } = req.body ?? {};
+  app.post<{ Body: { groups?: unknown; launch?: unknown } }>('/api/items/start-batch', async (req, reply) => {
+    const { groups, launch } = req.body ?? {};
+    if (launch !== undefined) {
+      const choice = launchChoice(launch);
+      const validGroups = (x: unknown): x is PoolLaunchRequest['groups'] => Array.isArray(x) && x.length > 0 && x.length <= 50 &&
+        x.every(g => g && strings(g.ids) && g.ids.length && typeof g.prompt === 'string' && g.prompt.length <= 60_000);
+      if (!choice || !validGroups(groups)) return reply.code(400).send({ error: '分组、模型或权限配置无效，请检查后重试' });
+      const ids = groups.flatMap(g => g.ids);
+      if (new Set(ids).size !== ids.length) return reply.code(400).send({ error: '同一条需求不能放在两组里' });
+      const records = ids.map(id => store.getItem(id));
+      const projectId = records.find(x => x)?.project_id;
+      if (records.some(x => x && x.project_id !== projectId)) return reply.code(400).send({ error: '请选择同一项目里的事项' });
+      const result: PoolLaunchResponse = { tasks: [], sessions: [], failed: [] };
+      for (const group of groups) {
+        try {
+          const started = await launchPoolGroup(ctx, group.ids, choice, group.prompt);
+          result.tasks.push(...started.tasks);
+          if (started.session) result.sessions.push(started.session);
+        } catch (err) {
+          const items = group.ids.map(id => store.getItem(id)).map(x => x && `#${x.number}`).filter(Boolean);
+          result.failed.push({ ids: group.ids, error: `${items.length ? items.join('、') : '所选需求'}：${err instanceof Error ? err.message : String(err)}`,
+            ...(err instanceof TaskAdmissionError ? { code: err.code } : {}) });
+        }
+      }
+      if (projectId && result.tasks.length) ctx.automation?.settle(projectId);
+      if (result.failed.length) result.problems = result.failed.map(x => x.error);
+      return reply.code(result.tasks.length ? 202 : 409).send(result);
+    }
+
     if (!Array.isArray(groups) || !groups.length || groups.length > 50 || !groups.every((x) => strings(x) && x.length)) return reply.code(400).send({ error: '分组不对，请刷新后重试' });
     const all = (groups as string[][]).flat();
     if (new Set(all).size !== all.length) return reply.code(400).send({ error: '同一条需求不能放在两组里' });

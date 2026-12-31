@@ -30,6 +30,27 @@ import type {
 import type { NeedsYouResolution } from './runner.js';
 import type { FlowMode } from './flow.js';
 
+/** Manually submitted pool requirements, not a request to register new ones. */
+export interface PoolLaunchChoice {
+  agent_cli: AgentCli;
+  model: string | null;
+  effort: EffortLevel;
+  fast_mode: boolean;
+  permission_mode: PermissionMode;
+}
+
+export interface PoolLaunchRequest {
+  groups: Array<{ ids: string[]; prompt: string }>;
+  launch: PoolLaunchChoice;
+}
+
+export interface PoolLaunchResponse {
+  tasks: Task[];
+  sessions: Session[];
+  failed: Array<{ ids: string[]; error: string; code?: string }>;
+  problems?: string[];
+}
+
 // ---- Health & Runners ----
 
 export interface RunnerInfo {

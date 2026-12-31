@@ -1,5 +1,6 @@
 import { useAttachments } from '../components/Attachments';
-import { createItem, listPipelines, listTasks, startBatch } from '../api/flowApi';
+import { createItem, listPipelines, listTasks, startPoolDraft } from '../api/flowApi';
+import { errorText } from '../api/request';
 import type { FlowMode, Task } from '@relay/shared';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
@@ -70,6 +71,8 @@ export function WorkbenchPage() {
     composerDraftSeed,
     poolDraft,
     dismissPoolDraft,
+    retainPoolDraftGroups,
+    selectSession,
     suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
@@ -82,10 +85,12 @@ export function WorkbenchPage() {
   const [drafts, setDrafts] = useState(keptDrafts);
   keptDrafts = drafts;
   const [poolGroup, setPoolGroup] = useState<{ key: string; index: number }>();
-  const poolIndex = poolDraft && poolGroup?.key === poolDraft.key ? poolGroup.index : 0;
+  const [poolFailure, setPoolFailure] = useState<{ key: string; message: string }>();
+  const currentPoolGroup = poolDraft?.groups.find(group => poolGroup?.key === poolDraft.key && group.key === poolGroup.index)
+    ?? poolDraft?.groups[0];
   const poolKey = (index: number) => `${poolDraft?.key}:${index}`;
-  const draftKey = poolDraft ? poolKey(poolIndex) : activeSession?.id ?? 'project:' + activeProject?.id;
-  const initialDraft = poolDraft?.groups[poolIndex]?.text ?? '';
+  const draftKey = currentPoolGroup ? poolKey(currentPoolGroup.key) : activeSession?.id ?? 'project:' + activeProject?.id;
+  const initialDraft = currentPoolGroup?.text ?? '';
   const draft = drafts[draftKey] ?? initialDraft;
   function setDraft(value: string | ((prev: string) => string)) {
     setDrafts(prev => ({ ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] ?? initialDraft) : value }));
@@ -299,16 +304,32 @@ export function WorkbenchPage() {
   if (!activeSession) {
     const handleQuickStart = async () => {
       if (!activeProject || sending) return;
-      if (!draft.trim() && !attachments.hasFiles) return;
+      if (!poolDraft && !draft.trim() && !attachments.hasFiles) return;
       setSending(true);
       try {
         if (poolDraft) {
-          const result = await startBatch(poolDraft.groups.map(group => group.items.map(item => item.id)));
-          if (result.problems?.length) {
-            showToast(`部分没有开始：${result.problems.join('；')}`);
+          if (!canPlan(quickPicker.agentCli)) {
+            setPoolFailure({ key: poolDraft.key, message: '需求池任务需要 Claude、Codex 或 Antigravity 来回报结果，请换一个执行器。' });
+            return;
+          }
+          setPoolFailure(undefined);
+          const result = await startPoolDraft({
+            groups: poolDraft.groups.map(group => ({
+              ids: group.items.map(item => item.id),
+              prompt: (drafts[poolKey(group.key)] ?? group.text).trim(),
+            })),
+            launch: {
+              agent_cli: quickPicker.agentCli, model: quickPicker.model || null, effort: quickPicker.effort,
+              fast_mode: quickPicker.fastMode, permission_mode: normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm),
+            },
+          });
+          if (result.failed.length) {
+            retainPoolDraftGroups(activeProject.id, poolDraft.key, result.failed.flatMap(group => group.ids));
+            setPoolFailure({ key: poolDraft.key, message: `部分没有开始：${result.failed.map(group => group.error).join('；')}` });
           } else {
             dismissPoolDraft(activeProject.id, poolDraft.key);
             showToast(`已开始 ${poolDraft.groups.flatMap(group => group.items).length} 项`);
+            if (result.sessions[0]) selectSession(result.sessions[0].id);
           }
           void reloadHome();
           return;
@@ -330,7 +351,10 @@ export function WorkbenchPage() {
           startedWith(created);
           clearSent();
         }
-      } catch (err) { showToast(String(err)); } finally {
+      } catch (err) {
+        if (poolDraft) setPoolFailure({ key: poolDraft.key, message: `需求未能全部开始：${errorText(err)}` });
+        else showToast(errorText(err));
+      } finally {
         setSending(false);
       }
     };
@@ -382,14 +406,15 @@ export function WorkbenchPage() {
             {!poolDraft && preview}
             {poolDraft && <div className="row wrap">
               {poolDraft.groups.map((group, index) => <button type="button" className="btn tiny"
-                key={index} aria-pressed={poolIndex === index} disabled={busy}
-                onClick={() => { setPoolGroup({ key: poolDraft.key, index }); textareaRef.current?.focus(); }}>
+                key={group.key} aria-pressed={currentPoolGroup?.key === group.key} disabled={busy}
+                onClick={() => { setPoolGroup({ key: poolDraft.key, index: group.key }); textareaRef.current?.focus(); }}>
                 {poolDraft.groups.length > 1 ? `对话 ${index + 1} · ` : ''}{group.items.map(item => `#${item.number}`).join('、')}
               </button>)}
               <button className="textbtn push" type="button" disabled={busy} onClick={() => dismissPoolDraft(activeProject.id, poolDraft.key)}>
                 取消需求池草稿
               </button>
             </div>}
+            {poolDraft && poolFailure?.key === poolDraft.key && <div className="notice err" role="alert">{poolFailure.message}</div>}
             <textarea
               ref={textareaRef}
               value={draft}
@@ -430,7 +455,7 @@ export function WorkbenchPage() {
                 className="icon send"
                 aria-label={poolDraft ? '发送全部草稿组' : '创建并发送'}
                 title={poolDraft ? '发送全部草稿组 (Enter)' : '创建并发送 (Enter)'}
-                disabled={(!draft.trim() && !attachments.hasFiles) || busy}
+                disabled={(!poolDraft && !draft.trim() && !attachments.hasFiles) || busy}
                 onClick={() => void handleQuickStart()}
               >
                 <Icon name="ArrowUp" size={17} />

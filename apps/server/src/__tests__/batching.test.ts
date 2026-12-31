@@ -1,6 +1,6 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { done, report, world, type World, type WorldOptions } from './flow-world.js';
-import { buildTidyPrompt, groupItems, parseTidy, type BatchPlan, type Groupable, type HomeEntry, type Item, type Priority, type Task, type TidyPlan } from '@relay/shared';
+import { buildTidyPrompt, groupItems, parseTidy, type BatchPlan, type Groupable, type HomeEntry, type Item, type PoolLaunchChoice, type PoolLaunchResponse, type Priority, type Task, type TidyPlan } from '@relay/shared';
 
 let w: World;
 const open = async (o?: WorldOptions) => (w = await world(o));
@@ -70,6 +70,69 @@ it('shows a batch before it starts, takes the user\'s changes, and builds severa
   w.chat.say(first.session_id!, report(done(1, 3)));
   await w.wait(() => w.db.getTask(first.id)!.status === 'boarded');
 }, 30_000);
+
+const launchChoice: PoolLaunchChoice = { agent_cli: 'codex', model: 'gpt-5.6-luna', effort: 'high', fast_mode: false, permission_mode: 'accept_edits' };
+const launch = (groups: Item[][], choice: PoolLaunchChoice = launchChoice) => w.post('/api/items/start-batch', {
+  groups: groups.map((items, i) => ({ ids: items.map(x => x.id), prompt: `我修改了第 ${i + 1} 组的草稿` })),
+  launch: choice,
+});
+
+it.each([
+  ['claude', 'sonnet', 'auto'],
+  ['codex', 'gpt-5.6-luna', 'accept_edits'],
+  ['agy', 'gemini-3.5-pro', 'ask'],
+] as const)('starts a new %s chat using the selected model and permissions, not the source chat', async (agent, model, permission) => {
+  await open();
+  const source = await w.say('只用作来源的 Claude 对话');
+  const a = await add('甲', 'P1', { session_id: source, source: 'chat' });
+  const b = await add('乙');
+  const left = await add('留在池中');
+  const res = await launch([[b, a]], { ...launchChoice, agent_cli: agent, model, permission_mode: permission });
+  expect(res.statusCode, res.body).toBe(202);
+  const { sessions, failed } = res.json<PoolLaunchResponse>();
+  expect(failed).toEqual([]);
+  expect(sessions).toHaveLength(1);
+  expect(sessions[0]).toMatchObject({ agent_cli: agent, model, effort: 'high', permission_mode: permission });
+  expect(sessions[0].id).not.toBe(source);
+  expect(w.chat.starts.at(-1)).toMatchObject({ sessionId: sessions[0].id, agentCli: agent, model, effort: 'high', permissionMode: permission });
+  expect(w.chat.to(sessions[0].id)[0]).toContain('我修改了第 1 组的草稿');
+  expect(w.chat.to(source)).toHaveLength(1);
+  expect(w.items().map(x => x.id)).toEqual([a.id, b.id, left.id]);
+  expect(w.flow.getItem(a.id)).toMatchObject({ session_id: source, source: 'chat', status: 'doing' });
+  expect(w.flow.getItem(left.id)?.status).toBe('todo');
+});
+
+it('keeps a rejected group retryable and returns its IDs alongside groups that did start', async () => {
+  await open();
+  const [a, b, c] = await Promise.all(['甲', '乙', '丙'].map(x => add(x)));
+  const start = w.chat.start.bind(w.chat);
+  const runner = vi.spyOn(w.chat, 'start').mockImplementationOnce(async () => { throw new Error('CLI stopped before dispatch'); }).mockImplementation(start);
+  const res = await launch([[a, b], [c]]);
+  expect(res.statusCode, res.body).toBe(202);
+  const { tasks, failed } = res.json<PoolLaunchResponse>();
+  expect(failed).toEqual([{ ids: [a.id, b.id], error: '#1、#2：CLI stopped before dispatch' }]);
+  expect(tasks).toHaveLength(1);
+  expect(chats()).toHaveLength(1);
+  expect(w.flow.getItem(a.id)).toMatchObject({ status: 'todo', task_id: null, session_id: null, accept: a.accept });
+  expect(w.flow.getItem(b.id)?.status).toBe('todo');
+  expect(w.flow.getItem(c.id)?.task_id).toBe(tasks[0].id);
+  const retry = await launch([[a, b]]);
+  expect(retry.statusCode, retry.body).toBe(202);
+  const duplicate = await launch([[c]]);
+  expect(duplicate.statusCode).toBe(409);
+  expect(duplicate.json<PoolLaunchResponse>().failed[0]).toMatchObject({ ids: [c.id], code: 'ALREADY_STARTED' });
+  expect(runner).toHaveBeenCalledTimes(3);
+  expect(w.items()).toHaveLength(3);
+});
+
+it('admits only one concurrent attempt for the same requirement', async () => {
+  await open();
+  const item = await add('不要重复开始');
+  const replies = await Promise.all([launch([[item]]), launch([[item]])]);
+  expect(replies.map(res => res.statusCode).sort()).toEqual([202, 409]);
+  expect(w.chat.starts).toHaveLength(1);
+  expect(w.lanes()).toHaveLength(1);
+});
 
 it('spreads what starts by itself over few chats as well', async () => {
   await open({ api: true, config: { rules: 'auto', p1Batch: 4 } });
