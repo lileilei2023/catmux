@@ -157,6 +157,75 @@ it('does not treat an unreachable executor as deleted, but reconciles a missing 
   expect(w.exists(other.worktree_path!)).toBe(true);
 });
 
+it('rolls back all execution cleanup on a database failure, then broadcasts only the committed retry', async () => {
+  await open();
+  const chat = await w.begin([item('事务测试', 'A')]);
+  const task = w.lane('A');
+  const req = w.items()[0];
+  const engine = w.handle.engine;
+  const run = w.flow.listRuns({ taskId: task.id }).find(x => x.block === 'develop')!;
+  const card = w.db.createNeedsYou({ session_id: chat, task_id: task.id, kind: 'permission', title: 'test', payload: {} });
+  const oldBox = { kind: 'text' as const, text: '不要发送' };
+  w.flow.setOutbox(task.id, oldBox);
+  const unsent = w.db.sendingForTasks([task.id], () => w.db.outbox(chat).add('队列中的任务消息'));
+  const user = w.db.outbox(chat).add('无关的用户消息');
+  const packets: string[] = [];
+  w.handle.sse.listen(ev => {
+    packets.push(ev.type);
+    if (ev.type === 'task_deleted') {
+      expect(w.db.getTask(task.id)).toBeNull();
+      expect(w.flow.getItem(req.id)?.status).toBe('todo');
+      expect(w.flow.getRun(run.id)?.status).toBe('interrupted');
+      expect(w.db.getNeedsYou(card.id)?.status).toBe('dismissed');
+      expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([user]);
+    }
+  });
+  w.db.db.exec(`CREATE TRIGGER inject_delete_failure BEFORE DELETE ON tasks
+    BEGIN SELECT RAISE(ABORT, '故障注入'); END`);
+  expect(() => engine.abandonTask(task.id)).toThrow('故障注入');
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.flow.getItem(req.id)?.task_id).toBe(task.id);
+  expect(w.flow.getRun(run.id)?.status).toBe('running');
+  expect(w.flow.outbox(task.id)).toEqual(oldBox);
+  expect(w.db.getNeedsYou(card.id)?.status).toBe('pending');
+  expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([unsent, user]);
+  expect(packets).toEqual([]);
+  w.db.db.exec('DROP TRIGGER inject_delete_failure');
+  expect(engine.abandonTask(task.id)).toBe(true);
+  expect(packets.filter(x => x === 'task_deleted')).toHaveLength(1);
+  expect(engine.abandonTask(task.id)).toBe(false);
+  expect(engine.report(chat, [{ id: req.number, status: 'done', verify: '迟来的回报' }])).toBe(false);
+  expect(engine.setRun(run.id, { status: 'passed' }).status).toBe('interrupted');
+  expect(w.flow.getItem(req.id)).toMatchObject({ status: 'todo', verify: null });
+});
+
+it('interrupts a task atomically and does not accept a late report from the stopped turn', async () => {
+  await open();
+  const chat = await w.begin([item('暂停的事项', 'A'), item('不能回滚的事项', 'A')]);
+  const engine = w.handle.engine;
+  const task = w.lane('A');
+  const [current, complete] = w.items();
+  w.flow.updateItem(complete.id, { status: 'done', verify: '原结果' });
+  const box = w.db.sendingForTasks([task.id], () => w.db.outbox(chat).add('任务队列'));
+  w.db.db.exec(`CREATE TRIGGER inject_pause_failure BEFORE INSERT ON needs_you
+    BEGIN SELECT RAISE(ABORT, '暂停故障'); END`);
+  expect(() => engine.pauseExecution(task, '暂停')).toThrow('暂停故障');
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.flow.getItem(current.id)?.status).toBe('doing');
+  expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([box]);
+  w.db.db.exec('DROP TRIGGER inject_pause_failure');
+  engine.pauseExecution(task, '暂停');
+  engine.pauseExecution(task, '重复暂停');
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+  expect(w.flow.getItem(current.id)).toMatchObject({ status: 'blocked', note: '暂停' });
+  expect(w.flow.getItem(complete.id)).toMatchObject({ status: 'done', verify: '原结果' });
+  expect(w.cards('lane_blocked')).toHaveLength(1);
+  expect(w.db.outbox(chat).list()).toEqual([]);
+  w.handle.engine.ctx.createRunnerCallbacks(w.db.getSession(chat)!).onStatus('idle');
+  expect(engine.report(chat, [current.number, complete.number].map(id => ({ id, status: 'done' as const, verify: '迟来的回报' })))).toBe(false);
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+});
+
 it('takes three requirements on two lanes from one message to main, without any GitHub', async () => {
   await open({ files: { 'notes.txt': 'x\n' }, config: { releaseCmd: 'cat a1.txt >> "$HOME/released"; pwd >> "$HOME/where"' } });
   // The user has work of their own in the main folder the whole time.

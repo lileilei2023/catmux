@@ -499,11 +499,14 @@ export class RouteContext {
   public async deliver(session: Session, text: string, extra: Record<string, unknown> = {}): Promise<void> {
     const resolved = this.resolveRunnerForSession(session);
     await this.ensureStarted(session, resolved);
+    const lanes = Array.isArray(extra.lanes) ? extra.lanes.filter((id): id is string => typeof id === 'string') : [];
+    if (!this.db.getSession(session.id) || (lanes.length && !this.engine.ownsExecution(lanes))) throw new Error('任务已停止，消息未发送');
     const event = this.db.appendEvent({
       session_id: session.id, kind: 'user', payload: { text, relay: true, ...extra },
     });
     this.sse.broadcast({ type: 'event', data: event });
-    await resolved.runner.sendMessage(session.id, text);
+    if (lanes.length) await this.db.sendingForTasks(lanes, () => resolved.runner.sendMessage(session.id, text));
+    else await resolved.runner.sendMessage(session.id, text);
   }
 
   public isSessionActive(sessionId: string): boolean {
@@ -680,6 +683,7 @@ export class RouteContext {
       },
 
       onNeedsYou: (req: NewNeedsYouRequest): Promise<NeedsYouResolution> => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return Promise.resolve({ decision: 'dismiss', note: 'Session closed' });
         if (session.runner_mode === 'native') this.menus.touch(sessionId);
         if (req.payload.hookEvent === 'PermissionRequest') {
           const { agentId, agentType } = req.payload;
@@ -741,6 +745,7 @@ export class RouteContext {
       },
 
       onTerminalData: (chunk: string) => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         this.appendTerminalBuffer(sessionId, chunk);
         const sequence = this.terminalScreen(sessionId).write(chunk);
         this.sse.broadcast({
@@ -754,6 +759,7 @@ export class RouteContext {
       },
 
       onArtifact: (notice: NewArtifactNotice) => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         const artifact = this.db.createArtifact({
           session_id: notice.sessionId || sessionId,
           task_id: notice.taskId ?? this.db.getSession(sessionId)?.task_id ?? null,

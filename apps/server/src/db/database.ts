@@ -1,6 +1,7 @@
 import { internalNotice, readInternalText } from '../runners/internal-text.js';
 import { taskNotice } from '../runners/task-notification.js';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -423,6 +424,7 @@ export class RelayDatabase {
   /** Pipelines, requirements, pull requests and runs. */
   public readonly flow: FlowStore;
   private closed = false;
+  private readonly outboxTasks = new AsyncLocalStorage<string[]>();
 
   constructor(dbPath?: string) {
     this.dbPath = dbPath ?? process.env.RELAY_DB_PATH ?? DEFAULT_RELAY_DB_PATH;
@@ -458,6 +460,7 @@ export class RelayDatabase {
     this.ensureColumnExists('tasks', 'block_index', 'INTEGER');
     this.ensureColumnExists('tasks', 'pipeline_json', 'TEXT');
     this.ensureColumnExists('tasks', 'outbox_json', 'TEXT');
+    this.ensureColumnExists('outbox', 'task_ids_json', 'TEXT');
     this.ensureColumnExists('trains', 'pipeline_json', 'TEXT');
     this.ensureColumnExists('trains', 'block_index', 'INTEGER');
     this.ensureColumnExists('trains', 'merged_sha', 'TEXT');
@@ -1301,12 +1304,31 @@ export class RelayDatabase {
         .map((row) => ({ id: String((row as RawRow).id), text: String((row as RawRow).text) })),
       add: (text) => {
         const id = randomUUID();
-        this.db.prepare('INSERT INTO outbox (id, session_id, text, created_at) VALUES (?, ?, ?, ?)').run(id, sessionId, text, Date.now());
+        const tasks = this.outboxTasks.getStore();
+        this.db.prepare('INSERT INTO outbox (id, session_id, text, created_at, task_ids_json) VALUES (?, ?, ?, ?, ?)')
+          .run(id, sessionId, text, Date.now(), tasks ? JSON.stringify(tasks) : null);
         return id;
       },
       remove: (id) => { this.db.prepare('DELETE FROM outbox WHERE id = ?').run(id); },
       clear: () => { this.db.prepare('DELETE FROM outbox WHERE session_id = ?').run(sessionId); },
     };
+  }
+
+  public sendingForTasks<T>(taskIds: string[], send: () => T): T {
+    return this.outboxTasks.run(taskIds, send);
+  }
+
+  public removeTaskMessages(taskId: string): string[] {
+    const rows = this.db.prepare(`DELETE FROM outbox WHERE EXISTS (
+      SELECT 1 FROM json_each(outbox.task_ids_json) WHERE value = ?
+    ) RETURNING task_ids_json`).all(taskId) as Array<{ task_ids_json: string }>;
+    return [...new Set(rows.flatMap((row) => safeJsonParse<string[]>(row.task_ids_json, [])).filter((id) => id !== taskId))];
+  }
+
+  public unlinkDeletedTask(taskId: string): Session[] {
+    const rows = this.db.prepare(`UPDATE sessions SET task_id = NULL, updated_at = ?
+      WHERE task_id = ? RETURNING id`).all(Date.now(), taskId) as Array<{ id: string }>;
+    return rows.map((row) => this.getSession(row.id)!);
   }
 
   /** When the newest system event with one of these codes was written. */
@@ -1462,6 +1484,12 @@ export class RelayDatabase {
 
   public updateNeedsYouPayload(id: string, payload: Record<string, unknown>): NeedsYouItem | null {
     this.db.prepare('UPDATE needs_you SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), id);
+    return this.getNeedsYou(id);
+  }
+
+  public moveNeedsYou(id: string, taskId: string, payload: Record<string, unknown>): NeedsYouItem | null {
+    this.db.prepare('UPDATE needs_you SET task_id = ?, payload_json = ? WHERE id = ? AND status = ?')
+      .run(taskId, JSON.stringify(payload), id, 'pending');
     return this.getNeedsYou(id);
   }
 

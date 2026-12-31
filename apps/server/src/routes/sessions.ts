@@ -966,18 +966,9 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       return reply.code(404).send({ error: 'Session not found' });
     }
 
-    ctx.cancelPendingNeedsYouForSession(session.id, 'Session deleted');
+    if (!ctx.engine.abandonSession(session.id)) return reply.code(404).send({ error: 'Session not found' });
     await ctx.endCliSoon(session);
     ctx.clearTerminalBuffer(session.id);
-
-    const children = ctx.db.listSessionChildren(session.id);
-    ctx.engine.abandonSessionLanes(session.id);
-    ctx.db.deleteSessionCascade(session.id);
-    ctx.sse.broadcast({ type: 'session_deleted', data: { id: session.id } });
-    for (const child of children) {
-      const moved = ctx.db.getSession(child.id);
-      if (moved) ctx.sse.broadcast({ type: 'session', data: moved });
-    }
     return reply.code(200).send({ ok: true, id: session.id });
   });
 
