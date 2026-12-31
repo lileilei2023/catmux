@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { computeCacheWarmth, type Session } from '@relay/shared';
+import { cacheHitRates, computeCacheWarmth, formatHitRate, type CacheHitRates, type Session } from '@relay/shared';
 import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
 import { AGENT_META } from './ModelEffortPicker';
@@ -49,6 +49,16 @@ function GitChip({ session, branch }: { session: Session; branch?: string }) {
   </button>;
 }
 
+/** One line per part; the lane line only when the chat has lanes. */
+export function hitRateLines(rates: CacheHitRates): string[] {
+  return [
+    `整个对话累计缓存命中 ${formatHitRate(rates.total)}，含所有 lane`,
+    rates.main !== null && `主对话 ${formatHitRate(rates.main)}`,
+    rates.lane !== null && `lane ${formatHitRate(rates.lane)}`,
+    `最近一次请求 ${formatHitRate(rates.last)}`,
+  ].filter((line): line is string => Boolean(line));
+}
+
 export function StatusBar({ session, branch }: StatusBarProps) {
   const { openSettings, limits: quotas, projects } = useRelay();
 
@@ -65,9 +75,7 @@ export function StatusBar({ session, branch }: StatusBarProps) {
     nowMs,
   );
 
-  const hitPct = Math.round(
-    (warmth.hitRate > 1 ? warmth.hitRate : warmth.hitRate * 100),
-  );
+  const rates = cacheHitRates(session);
   const context = contextUse(session);
   const totalTokens =
     session.total_input_tokens +
@@ -92,11 +100,14 @@ export function StatusBar({ session, branch }: StatusBarProps) {
       {isClaude && !session.last_active_at ? null : isClaude ? (
         <span
           className={`cache-lamp ${warmthClass}`}
-          title={warmth.isWarm ? `这段时间内继续对话，上下文按缓存价算。上次命中 ${hitPct}%` : '缓存过期了，下一次回复要重新读入上下文，会多花 token'}
+          title={[
+            warmth.isWarm ? '主对话在这段时间内继续，上下文按缓存价算' : '主对话缓存过期了，下一次回复要重新读入上下文，会多花 token',
+            ...(rates ? hitRateLines(rates) : []),
+          ].join('\n')}
         >
           <span className={`dot ${warmth.isWarm ? 'live' : ''}`} />
           <span>{warmthLabel}</span>
-          {hitPct > 0 && <span style={{ opacity: 0.8 }}>· {hitPct}%</span>}
+          {rates && <span className="cache-hit-total">· {formatHitRate(rates.total)}</span>}
         </span>
       ) : (
         <span

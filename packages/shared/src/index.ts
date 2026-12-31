@@ -8,3 +8,5 @@ export * from './pipeline.js';
 export * from './flow-types.js';
 export * from './pool.js';
 export * from './grouping.js';
+export * from './cache-rate.js';
+export * from './chat-tree.js';

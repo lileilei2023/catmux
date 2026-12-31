@@ -84,6 +84,7 @@ export interface CreateSessionRecordInput {
   archived?: boolean;
   claude_session_id?: string | null;
   parent_session_id?: string | null;
+  origin_session_id?: string | null;
   title: string;
   cwd: string;
   status?: SessionStatus;
@@ -199,6 +200,12 @@ function mapTrain(row: RawRow): Train {
   };
 }
 
+/** What the chat's lanes used; already part of its totals. NULL when it has none. */
+const laneSum = (column: string) => `(SELECT SUM(${column}) FROM runs WHERE runs.session_id = sessions.id
+  AND runs.kind = 'subagent' AND runs.task_id IS NOT NULL)`;
+const SESSION_COLUMNS = `sessions.*, ${laneSum('input_tokens')} AS lane_input, ${laneSum('cache_read_tokens')} AS lane_cache_read,
+  ${laneSum('cache_write_tokens')} AS lane_cache_create FROM sessions`;
+
 function mapSession(row: RawRow): Session {
   return {
     id: asString(row.id),
@@ -216,6 +223,7 @@ function mapSession(row: RawRow): Session {
     archived: asNumber(row.archived, 0) === 1,
     claude_session_id: asNullableString(row.claude_session_id),
     parent_session_id: asNullableString(row.parent_session_id),
+    origin_session_id: asNullableString(row.origin_session_id),
     title: asString(row.title),
     cwd: asString(row.cwd),
     status: asString(row.status, 'idle') as SessionStatus,
@@ -231,6 +239,9 @@ function mapSession(row: RawRow): Session {
     total_cache_create: asNumber(row.total_cache_create),
     total_output_tokens: asNumber(row.total_output_tokens),
     total_cost_usd: asNumber(row.total_cost_usd),
+    ...(row.lane_input !== undefined && row.lane_input !== null ? { lane_usage: {
+      input: asNumber(row.lane_input), cache_read: asNumber(row.lane_cache_read), cache_create: asNumber(row.lane_cache_create),
+    } } : {}),
     created_at: asNumber(row.created_at),
     updated_at: asNumber(row.updated_at),
   };
@@ -472,6 +483,7 @@ export class RelayDatabase {
     this.ensureColumnExists('remote_hosts', 'agy_bin', "TEXT NOT NULL DEFAULT 'agy'");
     this.ensureColumnExists('remote_hosts', 'default_agent', "TEXT NOT NULL DEFAULT 'claude'");
     this.ensureColumnExists('sessions', 'context_tokens', 'INTEGER');
+    this.ensureColumnExists('sessions', 'origin_session_id', 'TEXT');
     this.ensureColumnExists('sessions', 'context_window', 'INTEGER');
     this.ensureColumnExists('sessions', 'context_model', 'TEXT');
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
@@ -847,13 +859,13 @@ export class RelayDatabase {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM sessions ${where} ORDER BY pinned DESC, updated_at DESC, created_at DESC`)
+      .prepare(`SELECT ${SESSION_COLUMNS} ${where} ORDER BY pinned DESC, updated_at DESC, created_at DESC`)
       .all(...params) as RawRow[];
     return rows.map(mapSession);
   }
 
   public getSession(id: string): Session | null {
-    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
+    const row = this.db.prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.id = ?`).get(id) as
       | RawRow
       | undefined;
     return row ? mapSession(row) : null;
@@ -861,7 +873,7 @@ export class RelayDatabase {
 
   public getSessionByClaudeSessionId(claudeSessionId: string): Session | null {
     const row = this.db
-      .prepare('SELECT * FROM sessions WHERE claude_session_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.claude_session_id = ? ORDER BY sessions.updated_at DESC LIMIT 1`)
       .get(claudeSessionId) as RawRow | undefined;
     return row ? mapSession(row) : null;
   }
@@ -877,11 +889,11 @@ export class RelayDatabase {
         `INSERT INTO sessions (
           id, project_id, task_id, remote_host_id, runner_mode, agent_cli, model, effort, fast_mode,
           permission_mode, group_name, pinned, archived,
-          claude_session_id, parent_session_id,
+          claude_session_id, parent_session_id, origin_session_id,
           title, cwd, status, active_subagents, context_pct, cache_ttl_sec,
           last_active_at, last_cache_hit_rate, total_input_tokens, total_cache_read,
           total_cache_create, total_output_tokens, total_cost_usd, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
       )
       .run(
         id,
@@ -899,6 +911,7 @@ export class RelayDatabase {
         input.archived ? 1 : 0,
         input.claude_session_id ?? null,
         input.parent_session_id ?? null,
+        input.origin_session_id ?? null,
         input.title,
         input.cwd,
         input.status ?? 'idle',
@@ -1139,7 +1152,20 @@ export class RelayDatabase {
     return Number(res.changes) > 0;
   }
 
+  /** Puts a chat under another one in the side bar, or back on top with null. Checks nothing: see originProblem. */
+  public setSessionOrigin(id: string, origin: string | null): Session | null {
+    this.db.prepare('UPDATE sessions SET origin_session_id = ?, updated_at = ? WHERE id = ?').run(origin, Date.now(), id);
+    return this.getSession(id);
+  }
+
+  /** The chats directly under this one. */
+  public listSessionChildren(id: string): Session[] {
+    return (this.db.prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.origin_session_id = ? ORDER BY sessions.created_at`).all(id) as RawRow[]).map(mapSession);
+  }
+
   public deleteSessionCascade(id: string): boolean {
+    // Its lane chats stay where it was: under its own origin, or on top.
+    this.db.prepare('UPDATE sessions SET origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM artifacts WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM needs_you WHERE session_id = ?').run(id);
