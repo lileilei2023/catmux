@@ -295,8 +295,8 @@ if [ -n "$ROOT" ] && kill -0 "$ROOT" 2>/dev/null; then
   fi | grep '/rollout-[^/]*\\.jsonl$' | sed -n '1s/^/@open /p'
 fi
 ${o.id ? `find "$H" -name ${shellQuote(`rollout-*-${o.id}.jsonl`)} 2>/dev/null | sort | tail -n 1 | sed 's/^/@id /'\n` : ''}${o.candidates ? `find "$H" -name 'rollout-*.jsonl' -mmin -${Math.max(1, Math.floor(o.withinMinutes ?? 15))} 2>/dev/null | sort | tail -n 40 | while IFS= read -r f; do
-  printf '@cand %s\\t' "$f"; head -c 2000 "$f" | head -n 1 | tr '\\t\\r' '  '; echo
-  printf '@user %s\\t' "$f"; grep -m 1 -E '"type":"(user_message|UserMessage)"' "$f" 2>/dev/null | head -c 2000 | tr '\\t\\r\\n' '   '; echo
+  printf '@cand %s\\t' "$f"; head -c 2000 "$f" | head -n 1 | LC_ALL=C tr '\\t\\r' '  '; echo
+  printf '@user %s\\t' "$f"; grep -m 1 -E '"type":"(user_message|UserMessage)"' "$f" 2>/dev/null | head -c 2000 | LC_ALL=C tr '\\t\\r\\n' '   '; echo
 done
 ` : ''}exit 0`;
 }
@@ -324,11 +324,10 @@ const samePath = (a: string, b: string) => {
   return norm(a) === norm(b);
 };
 
-/** The text of the first user message in a line that may be cut off. */
-function firstUserText(line: string): string | null {
-  const m = /"(?:message|text)":"((?:[^"\\]|\\.)*)/.exec(line);
-  if (!m) return null;
-  const raw = m[1].replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, '');
+/** A JSON string's inside that may be cut off. */
+function unescape(value: string): string {
+  // The cut can also go through a character.
+  const raw = value.replace(/\uFFFD+$/, '').replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, '');
   try {
     return JSON.parse(`"${raw}"`) as string;
   } catch {
@@ -336,7 +335,31 @@ function firstUserText(line: string): string | null {
   }
 }
 
+/** The text of the first user message in a line that may be cut off. */
+function firstUserText(line: string): string | null {
+  const m = /"(?:message|text)":"((?:[^"\\]|\\.)*)/.exec(line);
+  return m ? unescape(m[1]) : null;
+}
+
 const squeeze = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** What was stored can be cut short; the start has to agree. */
+function saidBy(sent: string[], text: string): boolean {
+  const said = squeeze(text);
+  return Boolean(said) && sent.some((m) => m.startsWith(said) || said.startsWith(m));
+}
+
+/** The one record whose first message this chat sent; null while there is none, or several. */
+export function pickBySent(
+  candidates: CodexLocateResult['candidates'], sent: string[], find: (line: string) => string | null, clean: (text: string) => string,
+): string | null {
+  const mine = sent.map(squeeze).filter(Boolean);
+  const fits = candidates.filter(({ user }) => {
+    const raw = find(user);
+    return raw !== null && saidBy(mine, clean(unescape(raw)));
+  });
+  return fits.length === 1 ? fits[0].path : null;
+}
 
 /**
  * The record of this folder that started after `since`, nobody else follows and,
@@ -356,11 +379,8 @@ export function pickCodexCandidate(
     try { decoded = JSON.parse(`"${folder}"`) as string; } catch { /* as written */ }
     if (!samePath(decoded, cwd) || Date.parse(stamp) / 1000 < since) return false;
     if (!mine.length) return true;
-    // What Codex stored can be cut short above; the start has to agree.
     const said = firstUserText(user);
-    if (said === null) return false;
-    const text = squeeze(said);
-    return Boolean(text) && mine.some((m) => m.startsWith(text) || text.startsWith(m));
+    return said !== null && saidBy(mine, said);
   });
   return fits.length === 1 ? fits[0].path : null;
 }
@@ -403,7 +423,25 @@ export function codexTailCommand(file: string, offset: number): string {
   return `if [ -f ${q} ]; then tail -c +${Math.max(0, Math.floor(offset)) + 1} ${q}; else exit 3; fi`;
 }
 
+/** What differs between the agents that keep such a record; following it is the same. */
+export interface RecordKind {
+  parser: (cb: CodexTranscriptCallbacks, through: number) => { parseLine: (line: string) => void; readonly turnActive: boolean | null; quiet: boolean };
+  /** Prints what parseCodexLocate reads. */
+  locate: (o: { root: CodexRoot; id?: string; candidates: boolean; withinMinutes?: number }) => string;
+  pick: (candidates: CodexLocateResult['candidates'], cwd: string, since: number, taken: (path: string) => boolean, sent: string[]) => string | null;
+  idOf: (path: string) => string | null;
+}
+
+export const codexRecords = (codexHome?: string): RecordKind => ({
+  parser: (cb, through) => new CodexTranscriptParser(cb, through),
+  locate: (o) => codexLocateScript({ ...o, codexHome }),
+  pick: pickCodexCandidate,
+  idOf: codexIdFromPath,
+});
+
 export interface CodexObserverOptions {
+  /** Whose record it is; Codex's when left out. */
+  kind?: RecordKind;
   sessionId: string;
   cwd: string;
   /** The executor; records are only unique per executor. */
@@ -434,7 +472,8 @@ const followed = new Map<string, string>();
 const LOOK_AGAIN_MS = 10_000;
 
 export class CodexSessionObserver {
-  private readonly parser: CodexTranscriptParser;
+  private readonly kind: RecordKind;
+  private readonly parser: ReturnType<RecordKind['parser']>;
   private readonly pollMs: number;
   private path: string | null = null;
   private offset: number;
@@ -451,7 +490,8 @@ export class CodexSessionObserver {
 
   constructor(private readonly o: CodexObserverOptions, private readonly cb: CodexObserverCallbacks) {
     this.offset = cb.transcriptCursor?.offset ?? 0;
-    this.parser = new CodexTranscriptParser(cb, cb.transcriptCursor?.through ?? 0);
+    this.kind = o.kind ?? codexRecords(o.codexHome);
+    this.parser = this.kind.parser(cb, cb.transcriptCursor?.through ?? 0);
     this.catchingUp = Boolean(o.catchUp) && this.offset === 0;
     this.pollMs = Math.max(50, o.pollIntervalMs ?? 1000);
   }
@@ -519,8 +559,8 @@ export class CodexSessionObserver {
     // Any older record in the folder could be the one of a CLI from before; only its messages tell.
     const old = Boolean(this.o.catchUp && !this.o.knownId);
     // A Codex that holds its record only while it works may not tell yet; the folder's recent records can.
-    const script = codexLocateScript({
-      root, id: this.path ? undefined : this.o.knownId, candidates: !this.path, codexHome: this.o.codexHome,
+    const script = this.kind.locate({
+      root, id: this.path ? undefined : this.o.knownId, candidates: !this.path,
       withinMinutes: old ? 7 * 24 * 60 : 15,
     });
     const found = parseCodexLocate(await this.o.io.locate(script));
@@ -530,7 +570,7 @@ export class CodexSessionObserver {
     if (found.now !== null && this.since === null) this.since = old ? 0 : found.now - 10;
     if (found.open) this.pidWorks = true;
     const next = found.open ?? (this.path ? null : found.byId)
-      ?? (this.path || (old && !sent.length) ? null : pickCodexCandidate(found.candidates, this.o.cwd, this.since ?? 0, (p) => followed.has(this.key(p)), sent));
+      ?? (this.path || (old && !sent.length) ? null : this.kind.pick(found.candidates, this.o.cwd, this.since ?? 0, (p) => followed.has(this.key(p)), sent));
     if (!next || next === this.path) return;
     const owner = followed.get(this.key(next));
     if (owner && owner !== this.o.sessionId) return;
@@ -543,7 +583,7 @@ export class CodexSessionObserver {
       this.offset = 0;
       this.rest = Buffer.alloc(0);
     }
-    const id = codexIdFromPath(next);
+    const id = this.kind.idOf(next);
     if (id && id !== this.o.knownId) this.cb.onSessionId?.(id);
     this.watch();
   }
@@ -589,7 +629,8 @@ export class CodexSessionObserver {
  * What the chat shows and which state it is in, from what the record says.
  * `live`: this CLI is still the chat's. `again`: Relay joined a CLI from before.
  */
-export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, again: boolean): CodexObserverCallbacks {
+export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, again: boolean, name: 'Codex' | 'Antigravity' = 'Codex'): CodexObserverCallbacks {
+  const prefix = name === 'Codex' ? 'codex' : 'agy';
   const notice = (level: 'info' | 'error', code: string, message: string) =>
     cb.onEvent({ kind: 'system', payload: { level, code, message }, createdAt: Date.now() });
   return {
@@ -600,11 +641,11 @@ export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, a
     onTurnStart: () => { if (live()) cb.onStatus('running'); },
     onTurnEnd: (end) => {
       if (end.kind === 'aborted') {
-        notice('info', 'codex_turn_aborted', end.reason === 'interrupted'
-          ? 'Codex 这一轮已停下，可以接着发消息。'
-          : `Codex 这一轮没有做完（${end.reason}），可以接着发消息。`);
+        notice('info', `${prefix}_turn_aborted`, end.reason === 'interrupted'
+          ? `${name} 这一轮已停下，可以接着发消息。`
+          : `${name} 这一轮没有做完（${end.reason}），可以接着发消息。`);
       } else if (end.kind === 'error') {
-        notice('error', 'codex_turn_error', `Codex 这一轮出错了：${end.message}`);
+        notice('error', `${prefix}_turn_error`, `${name} 这一轮出错了：${end.message}`);
       }
       if (live()) cb.onStatus('idle');
     },

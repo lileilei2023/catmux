@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   normalizePermissionModeForAgent,
   BUILTIN_PIPELINES,
+  canPlan,
   pipelineIdForTemplate,
   type AgentCli,
   type PermissionMode,
@@ -232,7 +233,7 @@ export function WorkbenchPage() {
   const agentNow = (pendingSwitch ?? sessionConfig ?? quickPicker).agentCli;
   const atProjectRoot = !!target && (!activeSession || (activeSession.project_id === target.id && activeSession.cwd === target.cwd));
   /** The chat itself can split requirements and board them, no extra session. */
-  const inChat = agentNow === 'claude' && atProjectRoot;
+  const inChat = canPlan(agentNow) && atProjectRoot;
   const [pipelines, setPipelines] = useState(BUILTIN_PIPELINES);
   const pipelineId = target ? target.pipeline_id ?? pipelineIdForTemplate(target.workflow_template) : null;
   useEffect(() => {

@@ -1,7 +1,8 @@
 // How Claude's hooks reach Relay. The hook runs on the executor and must never
 // slow Claude down; Relay may be restarting or the connection may be gone.
 //
-//   ~/.relay/hooks/<key>/{hook.sh,header,url,last-<claude session>}
+//   ~/.relay/hooks/<key>/{hook.sh,header,url,host,last-<claude session>}
+//   ~/.relay/bin/relay-items, which finds its way to Relay through the same files
 //
 // `header` holds the token (0600), so it never shows on a command line. `url`
 // changes with every new tunnel. `last-*` is an event that could not be
@@ -12,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { RemoteHost } from '@relay/shared';
 import { DEFAULT_RELAY_DB_PATH } from '../db/database.js';
+import { ITEMS_SH } from './intake-command.js';
 import { RELAY_CLAUDE_HOOK_EVENTS } from './native/hooks-bridge.js';
 import { openReversePort, shellQuote, shellQuoteRemotePath, type ExecRemoteCommandOptions } from './remote/ssh-control.js';
 import { shellExec, type ShellExec } from './tmux.js';
@@ -86,14 +88,14 @@ export class HookRoute {
   private async run(host: RemoteHost | null): Promise<boolean> {
     const exec = shellExec(host, this.o.ssh, this.o.env);
     const local = `http://127.0.0.1:${this.o.port}/api/hooks/claude`;
-    if (!host) return this.check(exec, local);
-    if (await this.check(exec)) return true;
+    if (!host) return this.check(exec, '', local);
+    if (await this.check(exec, host.id)) return true;
     const port = await openReversePort(host, this.o.port, this.o.ssh);
-    return port !== null && this.check(exec, `http://127.0.0.1:${port}/api/hooks/claude`);
+    return port !== null && this.check(exec, host.id, `http://127.0.0.1:${port}/api/hooks/claude`);
   }
 
   /** Writes the files, optionally with a new address, then tries it and sends what was left over. */
-  private async check(exec: ShellExec, url?: string): Promise<boolean> {
+  private async check(exec: ShellExec, hostId: string, url?: string): Promise<boolean> {
     const res = await exec(`umask 077
 D=${shellQuoteRemotePath(this.dir)}
 mkdir -p "$D" || exit 1
@@ -101,6 +103,10 @@ cat > "$D/header.$$" && mv "$D/header.$$" "$D/header"
 cat > "$D/hook.sh.$$" <<'RELAY_HOOK'
 ${HOOK_SH}RELAY_HOOK
 mv "$D/hook.sh.$$" "$D/hook.sh"
+printf %s ${shellQuote(hostId)} > "$D/host"
+X=${shellQuoteRemotePath(`${this.o.stateDir}/bin`)}
+mkdir -p "$X" && cat > "$X/relay-items.$$" <<'RELAY_ITEMS' && chmod 700 "$X/relay-items.$$" && mv "$X/relay-items.$$" "$X/relay-items"
+${ITEMS_SH}RELAY_ITEMS
 ${url ? `echo ${shellQuote(url)} > "$D/url.$$"; mv "$D/url.$$" "$D/url"` : ''}
 U=$(cat "$D/url" 2>/dev/null)
 [ -n "$U" ] || exit 3

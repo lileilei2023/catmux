@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { PRIORITIES, PRIORITY_HINT, SOURCE_LABEL, isTrustedItem, type Item, type ItemSource, type Priority, type PoolState, type Task } from '@relay/shared';
+import { PRIORITIES, PRIORITY_HINT, SOURCE_LABEL, canPlan, isTrustedItem, type Item, type ItemSource, type Priority, type PoolState, type Task } from '@relay/shared';
 import { createItem, getPool, startItems, syncIssues, updateItem } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -43,7 +43,7 @@ export function Pool({ todo, projectName }: { todo: HomeGroups['todo']; projectN
   const ids = shown.filter(e => e.item.project_id === project.id && picked.has(e.item.id)).map(e => e.item.id);
   // Requirements from one chat go on in it.
   const home = new Set(todo.filter(e => ids.includes(e.item.id)).map(e => e.item.session_id));
-  const canUseChat = !(home.size === 1 && !home.has(null)) && activeSession && activeSession.project_id === project.id && !activeSession.archived && (activeSession.agent_cli ?? 'claude') === 'claude';
+  const canUseChat = !(home.size === 1 && !home.has(null)) && activeSession && activeSession.project_id === project.id && !activeSession.archived && canPlan(activeSession.agent_cli);
   const pick = (change: Partial<PoolFilter>) => setFilter(prev => (kept = { ...prev, ...change }));
 
   useEffect(() => {
