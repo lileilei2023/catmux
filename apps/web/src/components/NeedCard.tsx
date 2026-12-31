@@ -56,7 +56,7 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
     item={need} titled={inChat}
     onResolve={(id, decision) => resolveNeedsYou(id, { decision }, decision === 'dismiss' ? 'dismissed' : 'resolved')}
     onOpenSession={session && !inChat ? id => selectSession(id, true) : undefined}
-    onOpenTerminal={session?.runner_mode === 'native' ? () => { if (!inChat) selectSession(session.id, true); setTerminalOpen(true); } : undefined}
+    onOpenTerminal={session?.runner_mode === 'native' ? () => { if (!inChat) selectSession(session.id, true); setTerminalOpen(true, session.id); } : undefined}
   />;
 
   if (need.kind === 'question') {
@@ -151,7 +151,7 @@ function TerminalMenu({ need, inChat }: { need: NeedsYouItem; inChat: boolean })
       }}><span className="menu-no">{option.index}</span><span>{option.label}</span>
       {picked === option.index && <Icon name="LoaderCircle" size={13} className="spin" />}</button>)}</div>
     {session && <div className="row wrap">
-      <button type="button" className="textbtn" onClick={() => { if (!inChat) selectSession(session.id, true); setTerminalOpen(true); }}>到终端里选</button>
+      <button type="button" className="textbtn" onClick={() => { if (!inChat) selectSession(session.id, true); setTerminalOpen(true, session.id); }}>到终端里选</button>
       {!inChat && <button type="button" className="textbtn" onClick={() => selectSession(session.id, true)}>打开对话</button>}
     </div>}
   </div>;
