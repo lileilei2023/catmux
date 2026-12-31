@@ -2,6 +2,7 @@
 
 import { blockLabel, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
+import { itemActions } from './manual.js';
 import { whyWaiting } from './rules.js';
 
 const LANE_STEP: Record<string, string> = {
@@ -91,5 +92,6 @@ export function itemDetail(e: FlowEngine, item: Item): ItemDetail {
     artifacts: task ? e.db.listArtifactsByTask(task.id) : [], usage: e.usage(item.task_id ?? ''),
     stops: task ? e.db.listNeedsYou({ status: 'resolved' }).filter((x) => x.task_id === task.id && x.payload.reason === 'lane_blocked') : [],
     pipeline: task?.block_index != null ? e.pipelineOf(task).name : null,
+    log: e.store.listItemLog(item.id), actions: itemActions(e, item),
   };
 }

@@ -26,6 +26,13 @@ const need = (id: string, payload: Record<string, unknown>, extra: Partial<Needs
 });
 const ids = (list: HomeEntry[]) => list.map(e => e.item.id);
 
+it('shows what was done by hand between everything else', () => {
+  const it8 = item(8, { created_at: 1 });
+  const rows = buildTimeline({ item: it8, runs: [], pull_requests: [], train: null, entry: entry(it8, 'active'),
+    log: [{ id: 1, item_id: 'i8', at: 5, action: 'pool', note: '先不做', detail: '分支都留着' }] });
+  expect(rows.map(r => r.kind)).toEqual(['state', 'action']);
+});
+
 it('names the requirements that stop when their chat is deleted', () => {
   expect(deletionText('登录', [])).not.toContain('需求');
   expect(deletionText('登录', null)).toContain('没能读到');

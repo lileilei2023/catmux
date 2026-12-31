@@ -7,6 +7,7 @@ import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest } from '../scheduler/finish.js';
+import { backToPool, completeItem, handOver } from '../scheduler/manual.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
@@ -114,6 +115,33 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
       } else void engine.kickLane(lane.id);
     }
     return next;
+  });
+
+  /** By hand, whatever the lane is doing. */
+  app.post<{ Params: { id: string }; Body: { note?: unknown; commit?: unknown; anyway?: unknown } }>('/api/items/:id/complete', async (req, reply) => {
+    if (!store.getItem(req.params.id)) return missing(reply, '事项');
+    const { note, commit, anyway } = req.body ?? {};
+    try {
+      return await completeItem(engine, req.params.id, { note: typeof note === 'string' ? note : '', commit: typeof commit === 'string' ? commit : '', anyway: anyway === true });
+    } catch (err) { return failed(reply, err); }
+  });
+
+  app.post<{ Params: { id: string }; Body: { note?: unknown } }>('/api/items/:id/release', async (req, reply) => {
+    if (!store.getItem(req.params.id)) return missing(reply, '事项');
+    try {
+      const item = backToPool(engine, req.params.id, typeof req.body?.note === 'string' ? req.body.note : '');
+      ctx.automation?.wake();
+      return item;
+    } catch (err) { return failed(reply, err); }
+  });
+
+  /** Without a session_id the lane gets a chat of its own. */
+  app.post<{ Params: { id: string }; Body: { session_id?: unknown; note?: unknown } }>('/api/items/:id/handover', async (req, reply) => {
+    if (!store.getItem(req.params.id)) return missing(reply, '事项');
+    const { session_id, note } = req.body ?? {};
+    if (session_id != null && typeof session_id !== 'string') return reply.code(400).send({ error: '对话不对，请重新选择' });
+    try { return await handOver(ctx, req.params.id, { sessionId: session_id || null, note: typeof note === 'string' ? note : '' }); }
+    catch (err) { return failed(reply, err); }
   });
 
   // ---- The pool ----

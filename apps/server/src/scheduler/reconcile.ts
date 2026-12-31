@@ -147,6 +147,17 @@ export async function noticeMerged(e: FlowEngine, seen: Map<string, string>): Pr
   await Promise.all(e.db.listProjects().map((x) => e.serial(`${x.id}:reconcile`, () => reconcile(e, x.id, seen)).catch(() => {})));
 }
 
+/** Whether a commit is in the main branch, and still counts there. */
+export async function onMain(e: FlowEngine, project: Project, sha: string): Promise<{ main: string; there: boolean; revertedBy: Commit | null }> {
+  const o = e.git(project); const { cwd } = project;
+  const main = project.pr_target_branch === 'main' ? await mainBranch(e, project) : project.pr_target_branch;
+  const listed = await execGitOrThrow(cwd, ['for-each-ref', '--format=%(objectname)', `refs/heads/${main}`, `refs/remotes/origin/${main}`], o);
+  const tips: string[] = [];
+  for (const tip of new Set(listed.split('\n').filter(Boolean))) if (await isAncestor(cwd, sha, tip, o)) tips.push(tip);
+  const history = tips.length ? await History.read(cwd, [...tips, `^${sha}`], o) : null;
+  return { main, there: tips.length > 0, revertedBy: history?.undone.get(sha) ?? null };
+}
+
 interface Look { project: Project; main: string; refs: Map<string, string>; tips: string[]; history: History; o: ReturnType<FlowEngine['git']> }
 
 async function reconcile(e: FlowEngine, projectId: string, seen: Map<string, string>): Promise<void> {

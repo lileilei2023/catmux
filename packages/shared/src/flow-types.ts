@@ -174,6 +174,20 @@ export interface ItemUsage {
   before_first_edit: number | null;
 }
 
+/** What a person can do to a requirement by hand, whatever its lane is doing. */
+export type ItemAction = 'complete' | 'pool' | 'handover';
+
+export interface ItemLog {
+  id: number;
+  item_id: string;
+  at: number;
+  action: ItemAction;
+  /** In the user's words. */
+  note: string;
+  /** What Relay did about it. */
+  detail: string;
+}
+
 export interface ItemDetail {
   item: Item;
   entry: HomeEntry;
@@ -189,6 +203,10 @@ export interface ItemDetail {
   stops: NeedsYouItem[];
   /** Name of the pipeline its lane started with; null while nothing was started. */
   pipeline: string | null;
+  /** What was done to it by hand, oldest first. */
+  log: ItemLog[];
+  /** Empty once it is over. `refused` says why one is not possible right now. */
+  actions: Array<{ action: ItemAction; refused: string | null }>;
 }
 
 /** Who uses a pipeline, and how it went lately. */

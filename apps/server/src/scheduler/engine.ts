@@ -127,6 +127,8 @@ export class FlowEngine {
   public readonly manual = new Set<string>();
   public readonly noRepair = new Set<string>();
   public readonly baseOverride = new Map<string, string>();
+  /** Lanes that are being given to another chat right now. */
+  public readonly handing = new Set<string>();
   /** Lanes from an unattended run that must not open pull requests by themselves. */
   public readonly keepLocal = new Set<string>();
 
@@ -460,7 +462,7 @@ export class FlowEngine {
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
-      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) ? { detail: detailOf(task) } : {}),
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) || task.context?.handover ? { detail: [detailOf(task), task.context?.handover].filter(Boolean).join('\n\n') } : {}),
       items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
     };
   }

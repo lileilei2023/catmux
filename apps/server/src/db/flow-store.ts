@@ -10,6 +10,7 @@ import {
   type DepartureRun,
   type DepartureTime,
   type Item,
+  type ItemLog,
   type Pipeline,
   type PipelineDraft,
   type Project,
@@ -177,6 +178,30 @@ export class FlowStore {
     return this.getItem(id);
   }
 
+  addItemLog(item: Item, entry: Pick<ItemLog, 'action' | 'note' | 'detail'>): void {
+    this.db.prepare('INSERT INTO item_log (item_id, project_id, at, action, note, detail) VALUES (?, ?, ?, ?, ?, ?)').run(item.id, item.project_id, Date.now(), entry.action, entry.note, entry.detail);
+  }
+
+  listItemLog(itemId: string): ItemLog[] {
+    return this.rows<ItemLog>('SELECT id, item_id, at, action, note, detail FROM item_log WHERE item_id = ? ORDER BY id', [itemId]);
+  }
+
+  /** Everything written down about a lane, to go back to when a step that takes a while fails. */
+  snapshotLane(taskId: string): () => void {
+    const parts = ([['tasks', 'id = ?'], ['items', 'task_id = ?'], ['needs_you', 'task_id = ?'], ['runs', 'task_id = ?'],
+      ['item_log', 'item_id IN (SELECT id FROM items WHERE task_id = ?)']] as const)
+      .map(([table, where]) => ({ table, where, rows: this.rows<Record<string, SQLInputValue>>(`SELECT * FROM ${table} WHERE ${where}`, [taskId]) }));
+    return () => this.atomic(() => {
+      for (const { table, where, rows } of parts) {
+        const known = new Set(rows.map((x) => x.id));
+        if (table !== 'tasks' && table !== 'items') {
+          for (const { id } of this.rows<{ id: SQLInputValue }>(`SELECT id FROM ${table} WHERE ${where}`, [taskId])) if (!known.has(id)) this.db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+        }
+        for (const { id, ...row } of rows) this.db.prepare(`UPDATE ${table} SET ${Object.keys(row).map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...Object.values(row), id);
+      }
+    });
+  }
+
   // ---- Pull requests ----
 
   listPullRequests(filter: { projectId?: string; taskId?: string; trainId?: string } = {}): PullRequest[] {
@@ -319,7 +344,7 @@ export class FlowStore {
   }
 
   deleteProject(projectId: string): void {
-    for (const table of ['items', 'pull_requests', 'runs', 'pipelines', 'project_state', 'departures', 'departure_runs']) {
+    for (const table of ['items', 'item_log', 'pull_requests', 'runs', 'pipelines', 'project_state', 'departures', 'departure_runs']) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
     }
   }
