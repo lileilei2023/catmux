@@ -1,10 +1,17 @@
 // What the executor really has: command-line tools, versions, sign-in. Read-only.
 
-import type { RemoteHost, ToolStatus } from '@relay/shared';
-import { shellQuoteRemotePath, type ExecRemoteCommandOptions } from './remote/ssh-control.js';
+import {
+  AGENT_MODEL_CATALOG, EFFORT_ORDER, deviceModel, fitEffort,
+  type AgentCli, type AgentModelOption, type AgentModels, type DeviceModels, type EffortLevel, type RemoteHost, type ToolStatus,
+} from '@relay/shared';
+import { shellQuote, shellQuoteRemotePath, type ExecRemoteCommandOptions } from './remote/ssh-control.js';
 import { shellExec, type ShellExec } from './tmux.js';
 
 const CACHE_MS = 5 * 60_000;
+/** A failure may be over soon. */
+const FAILED_CACHE_MS = 30_000;
+/** Too young to be worth a second look when a model is missing. */
+const JUST_READ_MS = 10_000;
 const EXPIRES_SOON_MS = 7 * 24 * 3600_000;
 const NAMES: ToolStatus['name'][] = ['claude', 'codex', 'git', 'gh', 'tmux', 'node'];
 
@@ -68,7 +75,81 @@ export function parseTools(stdout: string): ToolStatus[] | null {
   });
 }
 
+// ---- Models ----
+//
+// Codex lists its models itself, with long instructions for each; its settings also
+// hold addresses and keys. Only the fields needed here leave the device.
+
+const PICK_NODE = `let s="";process.stdin.setEncoding("utf8").on("data",d=>s+=d).on("end",()=>{try{for(const m of JSON.parse(s).models)console.log("@@model "+JSON.stringify([m.slug,m.display_name,m.visibility,m.priority,(m.supported_reasoning_levels||[]).map(l=>l.effort)]))}catch{}})`;
+const PICK_PYTHON = `import json,sys
+try:
+  for m in json.load(sys.stdin)["models"]: print("@@model "+json.dumps([m.get("slug"),m.get("display_name"),m.get("visibility"),m.get("priority"),[l.get("effort") for l in m.get("supported_reasoning_levels") or []]]))
+except Exception: pass`;
+/** The two settings above the first table, without looking into texts of several lines. */
+const PICK_CONFIG = String.raw`BEGIN { q = sprintf("%c", 39); texts[1] = "\"\"\""; texts[2] = q q q }
+inside { if (index($0, inside)) inside = ""; next }
+/^[ \t]*\[\[?[^],]*\]\]?[ \t]*(#.*)?$/ { exit }
+/^[ \t]*(model|model_reasoning_effort)[ \t]*=/ {
+  key = $0; sub(/^[ \t]*/, "", key); sub(/[ \t]*=.*/, "", key)
+  v = $0; sub(/^[^=]*=[ \t]*/, "", v); c = substr(v, 1, 1); v = substr(v, 2)
+  if ((c == "\"" || c == q) && index(v, c) > 1) print "@@" (key == "model" ? "current" : "effort") " " substr(v, 1, index(v, c) - 1)
+  next
+}
+{ for (i = 1; i <= 2; i++) { at = index($0, texts[i]); if (at && !index(substr($0, at + 3), texts[i])) { inside = texts[i]; break } } }`;
+
+function modelScript(bin: string): string {
+  return `cd "$HOME" 2>/dev/null
+C="\${CODEX_HOME:-$HOME/.codex}/config.toml"; [ -f "$C" ] && awk ${shellQuote(PICK_CONFIG)} "$C" 2>/dev/null
+B=${shellQuoteRemotePath(bin)}
+pick() { if command -v node >/dev/null 2>&1; then node -e ${shellQuote(PICK_NODE)}; elif command -v python3 >/dev/null 2>&1; then python3 -c ${shellQuote(PICK_PYTHON)}; else cat >/dev/null; echo @@noreader; fi; }
+if command -v "$B" >/dev/null 2>&1; then "$B" debug models </dev/null 2>/dev/null | pick; else echo @@missing; fi
+echo @@end`;
+}
+
+const MODEL_ID = /^[\w.:/@+[\]-]{1,120}$/;
+const modelId = (v: unknown) => (typeof v === 'string' && MODEL_ID.test(v) && !v.includes('://') ? v : null);
+const effortOf = (v: unknown) => EFFORT_ORDER.find((x) => x === v) ?? null;
+
+const builtIn = (agent: AgentCli, note: string): AgentModels => ({
+  agent, detected: false, models: AGENT_MODEL_CATALOG.filter((m) => m.agent === agent), current: null, current_effort: null, note,
+});
+
+export function parseCodexModels(stdout: string): AgentModels {
+  const lines = stdout.split(/\r?\n/);
+  const after = (mark: string) => lines.filter((x) => x.startsWith(`${mark} `)).map((x) => x.slice(mark.length + 1));
+  const current = modelId(after('@@current')[0]);
+  const current_effort = effortOf(after('@@effort')[0]);
+  const found: Array<{ option: AgentModelOption; priority: number }> = [];
+  for (const line of after('@@model')) {
+    let row: unknown;
+    try { row = JSON.parse(line); } catch { continue; }
+    const [slug, name, visibility, priority, efforts] = Array.isArray(row) ? row as unknown[] : [];
+    const id = modelId(slug);
+    if (!id || found.some((x) => x.option.id === id)) continue;
+    const known = AGENT_MODEL_CATALOG.find((m) => m.agent === 'codex' && m.id === id);
+    const label = typeof name === 'string' && name.trim() && !name.includes('://') ? name.trim().slice(0, 80) : id;
+    found.push({
+      priority: typeof priority === 'number' ? priority : Infinity,
+      option: {
+        id, agent: 'codex', label: known?.label ?? label, ...(known?.description ? { description: known.description } : {}),
+        ...(visibility === undefined || visibility === null || visibility === 'list' ? {} : { more: true }),
+        efforts: Array.isArray(efforts) ? EFFORT_ORDER.filter((x) => efforts.includes(x)) : [],
+      },
+    });
+  }
+  if (!found.length) {
+    const why = !lines.includes('@@end') ? '连不上这台设备' : lines.includes('@@missing') ? '这台设备上找不到 Codex'
+      : lines.includes('@@noreader') ? '这台设备上没有 node 或 python3，读不出列表' : '这台设备的 Codex 没有列出模型，可能是版本太旧';
+    return { ...builtIn('codex', `没有检测到模型：${why}，这是内置列表`), current, current_effort };
+  }
+  // Those without a place among the others stay in the device's own order.
+  const models = found.sort((a, b) => (a.priority === b.priority ? 0 : a.priority - b.priority)).map((x) => x.option);
+  return { agent: 'codex', detected: true, models, current, current_effort, note: null };
+}
+
 export class ToolChecker {
+  private readonly models = new Map<string, DeviceModels>();
+  private readonly readingModels = new Map<string, Promise<DeviceModels>>();
   private readonly reports = new Map<string, ToolsReport>();
   private readonly running = new Map<string, Promise<ToolsReport>>();
   private readonly paths = new Map<string, number>();
@@ -80,7 +161,8 @@ export class ToolChecker {
   }
 
   private key(host: RemoteHost | null): string {
-    return host ? `${host.id}:${host.updated_at}` : '';
+    // Not updated_at: that also changes when the device was merely looked at.
+    return host ? JSON.stringify([host.id, host.host, host.port, host.username, host.identity_file, host.proxy_jump, host.claude_bin, host.codex_bin]) : '';
   }
 
   /** The last report, while it is still good. */
@@ -110,6 +192,55 @@ export class ToolChecker {
     const tools = parseTools(res.stdout);
     if (!tools) throw new Error(`检查执行机失败：${res.stderr.trim().slice(0, 300) || `退出码 ${res.exitCode}`}`);
     return { tools, checked_at: Date.now() };
+  }
+
+  /** The models of each agent there. Never throws: what cannot be asked comes from the built-in list. */
+  async listModels(host: RemoteHost | null, refresh = false): Promise<DeviceModels> {
+    const key = this.key(host);
+    const known = this.models.get(key);
+    const good = known?.agents.some((x) => x.detected) ? CACHE_MS : FAILED_CACHE_MS;
+    if (!refresh && known && Date.now() - known.checked_at < good) return known;
+    let work = this.readingModels.get(key);
+    if (!work) {
+      work = this.exec(host)(modelScript(host?.codex_bin?.trim() || 'codex'), { timeoutMs: 20_000 })
+        .then((res) => res.stdout, () => '')
+        .then((stdout) => {
+          const report: DeviceModels = {
+            agents: [
+              builtIn('claude', 'Claude Code 不能列出这台设备可用的模型，这是内置列表'),
+              parseCodexModels(stdout),
+              builtIn('agy', '没有按设备检测 Antigravity 的模型，这是内置列表'),
+            ],
+            checked_at: Date.now(),
+          };
+          this.models.set(key, report);
+          return report;
+        }).finally(() => this.readingModels.delete(key));
+      this.readingModels.set(key, work);
+    }
+    return work;
+  }
+
+  /**
+   * What to ask of Codex on this device. `missing`: it does not have that model.
+   * null when the device could not be asked, so nothing is known.
+   */
+  async fitCodex(host: RemoteHost | null, model: string | null, effort: EffortLevel): Promise<{ model: string | null; effort: EffortLevel; effortKnown: boolean; missing: boolean } | null> {
+    const codex = async (refresh: boolean) => {
+      const { agents, checked_at } = await this.listModels(host, refresh);
+      return { list: agents.find((x) => x.agent === 'codex' && x.detected), checked_at };
+    };
+    // An older list will do, unless the model is not in it.
+    const old = this.models.get(this.key(host));
+    let list = old?.agents.find((x) => x.agent === 'codex' && x.detected);
+    let checkedAt = old?.checked_at ?? 0;
+    if (!list) ({ list, checked_at: checkedAt } = await codex(false));
+    if (list && model && !deviceModel(list, model) && Date.now() - checkedAt > JUST_READ_MS) ({ list } = await codex(true));
+    if (!list) return null;
+    const id = model ? deviceModel(list, model) : null;
+    const used = id ?? list.current;
+    const efforts = list.models.find((m) => m.id === used)?.efforts;
+    return { model: id, effort: fitEffort(effort, efforts), effortKnown: Boolean(efforts?.length), missing: Boolean(model) && !id };
   }
 
   /** True only when the executor answered that the command is not there. */
