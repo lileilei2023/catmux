@@ -53,6 +53,7 @@ export {
 export { createTrainBranch, type CreateTrainBranchResult } from './train.js';
 
 export {
+  closePullRequest,
   deleteRemoteBranch,
   githubAccess,
   importGitHubIssues,
@@ -83,6 +84,7 @@ export {
   laneCommits,
   moveBranch,
   revParse,
+  transplant,
   treeOf,
   trialMerge,
 } from './local-pr.js';

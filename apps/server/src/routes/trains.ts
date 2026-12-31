@@ -1,7 +1,7 @@
 import { projectRunner, baseFor } from '../git/remote.js';
 import type { CommandRunner } from '../git/exec.js';
 import fs from 'node:fs';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type {
   BoardTrainResult,
   CreateTrainRequest,
@@ -15,6 +15,7 @@ import { recordTrainPullRequest, syncPullRequest } from '../scheduler/blocks/pub
 import { refreshPullRequest } from '../scheduler/finish.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
+import { ManualError, cancelTrain, ejectLane, resumeManual, revertTrain, trainManual } from '../scheduler/train-manual.js';
 import type { RouteContext } from './context.js';
 
 function formatTrainDate(ts: number): string {
@@ -144,6 +145,36 @@ export function registerTrainRoutes(app: FastifyInstance, ctx: RouteContext): vo
       }
     },
   );
+
+  // ---- Changing what a train carries ----
+
+  // The engine is there by now; what a restart cut short is finished first of all.
+  app.addHook('onReady', async () => resumeManual(ctx.engine));
+  const refused = (reply: FastifyReply, err: unknown) =>
+    reply.code(409).send({ error: err instanceof Error ? err.message : String(err), ...(err instanceof ManualError && err.files.length ? { files: err.files } : {}) });
+
+  /** What would be affected, and why it cannot be done. */
+  app.get<{ Params: { id: string } }>('/api/trains/:id/manual', async (req, reply) => {
+    const train = ctx.db.getTrain(req.params.id);
+    if (!train) return reply.code(404).send({ error: '班车不存在' });
+    try { return await trainManual(ctx.engine, train); } catch (err) { return refused(reply, err); }
+  });
+
+  /** Makes a lane that takes a merged train, or one lane of it, back. */
+  app.post<{ Params: { id: string }; Body?: { task_id?: string } }>('/api/trains/:id/revert', async (req, reply) => {
+    if (!ctx.db.getTrain(req.params.id)) return reply.code(404).send({ error: '班车不存在' });
+    try { return await revertTrain(ctx.engine, req.params.id, req.body?.task_id); } catch (err) { return refused(reply, err); }
+  });
+
+  app.post<{ Params: { id: string; taskId: string } }>('/api/trains/:id/eject/:taskId', async (req, reply) => {
+    if (!ctx.db.getTrain(req.params.id) || !ctx.db.getTask(req.params.taskId)) return reply.code(404).send({ error: '班车或 lane 不存在' });
+    try { return await ejectLane(ctx.engine, req.params.id, req.params.taskId); } catch (err) { return refused(reply, err); }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/trains/:id/cancel', async (req, reply) => {
+    if (!ctx.db.getTrain(req.params.id)) return reply.code(404).send({ error: '班车不存在' });
+    try { return await cancelTrain(ctx.engine, req.params.id); } catch (err) { return refused(reply, err); }
+  });
 
   app.post<{ Params: { id: string } }>(
     '/api/trains/:id/publish-pr',

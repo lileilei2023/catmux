@@ -189,6 +189,11 @@ export async function mergePullRequest(cwd: string, pr: RemotePullRequest, sha: 
   }
 }
 
+/** Close it without merging. The branch stays. */
+export async function closePullRequest(cwd: string, number: number, opts: GitHubOpts = {}): Promise<void> {
+  await execGhOrThrow(cwd, ['pr', 'close', String(number)], opts);
+}
+
 export async function listLabelled(cwd: string, labels: string[], opts: GitHubOpts = {}): Promise<Array<{ number: number; title: string; url: string }>> {
   const seen = new Map<number, { number: number; title: string; url: string }>();
   // One query per label: gh joins several --label with AND.

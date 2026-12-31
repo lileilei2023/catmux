@@ -7,7 +7,8 @@ import { configuredChecks, enabled, type FlowEngine } from '../engine.js';
 /** Why this P00 train has to ask. Empty: it may merge and release by itself. */
 export function expressProblems(e: FlowEngine, project: Project, train: Train): string[] {
   const lanes = e.aboard(train);
-  const items = lanes.flatMap((x) => e.laneItems(x));
+  // Also what the user has marked as finished: its code is on the train all the same.
+  const items = lanes.flatMap((x) => e.store.listItems({ taskId: x.id })).filter((x) => x.status !== 'cancelled');
   const out: string[] = [];
   if (!e.trainMerges(train)) out.push('合并由项目自己的脚本做，可能带上别的 PR');
   if (!lanes.length || lanes.some((x) => !x.context?.express) || items.some((x) => x.priority !== 'P00')) out.push('车上有不是 P00 的改动');

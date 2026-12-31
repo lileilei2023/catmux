@@ -20,7 +20,7 @@ function origin(ctx: RouteContext, chosen: Item[]) {
     /** The empty shells do not stay behind. */
     absorb() {
       for (const x of old) {
-        if (engine.laneItems(x).length) continue;
+        if (engine.store.listItems({ taskId: x.id }).some((i) => i.status !== 'cancelled')) continue;
         db.deleteTask(x.id);
         ctx.sse.broadcast({ type: 'task_deleted', data: { id: x.id } });
       }

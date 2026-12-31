@@ -32,6 +32,7 @@ import {
   type InsightsToday,
   type MissedPolicy,
   type MessageOutbox,
+  type Item,
   type NeedsYouItem,
   type NeedsYouKind,
   type NeedsYouResolution,
@@ -746,7 +747,7 @@ export class RelayDatabase {
     const sessions = this.listSessions({ projectId: id });
     const deletedSessionIds = sessions.map((s) => s.id);
     for (const sid of deletedSessionIds) {
-      this.deleteSessionCascade(sid);
+      this.deleteSessionCascade(sid, { strand: false });
     }
     this.db.prepare('DELETE FROM tasks WHERE project_id = ?').run(id);
     this.db.prepare('DELETE FROM trains WHERE project_id = ?').run(id);
@@ -1163,7 +1164,56 @@ export class RelayDatabase {
     return (this.db.prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.origin_session_id = ? ORDER BY sessions.created_at`).all(id) as RawRow[]).map(mapSession);
   }
 
-  public deleteSessionCascade(id: string): boolean {
+  public deleteSessionCascade(id: string, options: { strand?: boolean } = {}): boolean {
+    return this.flow.atomic(() => {
+      const session = this.getSession(id);
+      const { tasks, items } = options.strand === false ? { tasks: [], items: [] } : this.unfinishedOf(id);
+      const deleted = this.deleteSessionRows(id);
+      this.strand(tasks, items, `来源对话${session ? `「${session.title}」` : ''}已删除，还没做完；工作树和分支都还在`);
+      return deleted;
+    });
+  }
+
+  /** What stops when this chat goes away. A lane that is just being handed in finishes without it. */
+  public unfinishedOf(sessionId: string): { tasks: Task[]; items: Item[] } {
+    const tasks = (this.db.prepare(`SELECT * FROM tasks WHERE session_id = ?
+      AND status IN ('ready','running','verifying','repairing','interrupted','frozen') ORDER BY created_at, lane_key`).all(sessionId) as RawRow[]).map(mapTask)
+      .filter((x) => {
+        const blocks = x.status === 'verifying' ? this.flow.pinnedPipeline('tasks', x.id)?.lane.filter((b) => b.on) : undefined;
+        return !blocks || !['open_pr', 'merge', undefined].includes(blocks[x.block_index ?? 0]?.kind);
+      });
+    const ids = new Set(tasks.map((x) => x.id));
+    return { tasks, items: [...tasks.flatMap((x) => this.flow.listItems({ taskId: x.id })), ...this.flow.listItems({ sessionId }).filter((x) => !x.task_id && x.status === 'doing')]
+      .filter((x) => (x.task_id === null || ids.has(x.task_id)) && ['todo', 'doing', 'blocked'].includes(x.status)) };
+  }
+
+  /**
+   * Nobody goes on with these by themselves: the lanes stop where they are, and their requirements ask for the user.
+   * Only records change; worktrees and branches stay.
+   */
+  public strand(tasks: Task[], items: Item[], reason: string): NeedsYouItem[] {
+    return this.flow.atomic(() => {
+      const cards: NeedsYouItem[] = [];
+      const pending = this.listNeedsYou({ status: 'pending' });
+      for (const task of tasks) {
+        const mine = items.filter((x) => x.task_id === task.id);
+        if (task.status !== 'frozen' && task.status !== 'interrupted') this.updateTask(task.id, { status: 'interrupted' });
+        for (const run of this.flow.listRuns({ taskId: task.id })) {
+          if (run.kind !== 'agent' && (run.status === 'running' || run.status === 'waiting')) this.flow.updateRun(run.id, { status: 'interrupted', ended_at: Date.now() });
+        }
+        if (!mine.length || pending.some((x) => x.kind === 'blocked' && (x.task_id === task.id || (Array.isArray(x.payload.taskIds) && x.payload.taskIds.includes(task.id))))) continue;
+        const before = mine.find((x) => x.status === 'blocked')?.note;
+        cards.push(this.createNeedsYou({
+          session_id: `task:${task.id}`, task_id: task.id, kind: 'blocked', title: `需要你处理：${task.title}`,
+          payload: { reason: 'lane_blocked', taskId: task.id, detail: before ? `${reason}。之前停下是因为：${before}` : reason, worktreePath: task.worktree_path, branchName: task.branch_name },
+        }));
+      }
+      for (const x of items) if (x.status !== 'blocked') this.flow.updateItem(x.id, { status: 'blocked', note: reason });
+      return cards;
+    });
+  }
+
+  private deleteSessionRows(id: string): boolean {
     // Its lane chats stay where it was: under its own origin, or on top.
     this.db.prepare('UPDATE sessions SET origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
@@ -1463,6 +1513,11 @@ export class RelayDatabase {
   public updateNeedsYouPayload(id: string, payload: Record<string, unknown>): NeedsYouItem | null {
     this.db.prepare('UPDATE needs_you SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), id);
     return this.getNeedsYou(id);
+  }
+
+  /** The same question, now about another lane. */
+  public moveNeedsYou(id: string, taskId: string, payload: Record<string, unknown>): void {
+    this.db.prepare('UPDATE needs_you SET task_id = ?, payload_json = ? WHERE id = ?').run(taskId, JSON.stringify(payload), id);
   }
 
   public resolveNeedsYou(

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { BLOCK_INFO, splitAttachments, type Artifact, type GateReport, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
-import { fixPullRequest, getItem, getPullRequest, markItemSeen, syncPullRequest, updateItem } from '../api/flowApi';
-import { errorText } from '../api/request';
+import { BLOCK_INFO, splitAttachments, type Artifact, type GateReport, type ItemAction, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
+import { completeItem, fixPullRequest, getItem, getPullRequest, handOverItem, markItemSeen, releaseItem, syncPullRequest, updateItem } from '../api/flowApi';
+import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { basename, copyToClipboard, formatAgo, formatDuration, formatTokens, formatWhen } from '../utils/format';
 import { parseDiff } from '../utils/diff';
@@ -10,6 +10,7 @@ import { ContextMenu, useContextMenu } from './ContextMenu';
 import { DiffBlock } from './DiffBlock';
 import { GateCheckCard } from './GateReport';
 import { Icon } from './Icon';
+import type { IconName } from './icons';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { IssueText } from './Pool';
 import { NeedCard, StuckLane } from './NeedCard';
@@ -143,6 +144,83 @@ const FIX_REASON: Record<string, string> = {
 
 const STATE_TEXT = { created: '登记了这条需求', opened: '开了这趟班车', released: '已发布', done: '已完成', cancelled: '已取消' };
 
+const ACTION: Record<ItemAction, { label: string; icon: IconName; did: string }> = {
+  complete: { label: '标记完成', icon: 'CircleCheck', did: '标记为完成' },
+  pool: { label: '放回需求池', icon: 'Undo2', did: '放回了需求池' },
+  handover: { label: '换对话接手', icon: 'GitFork', did: '换了对话接手' },
+};
+
+/** Always there while a requirement is open, whether or not something asks for the user. */
+function ItemActions({ detail, onDone }: { detail: Detail; onDone: () => void }) {
+  const [open, setOpen] = useState<ItemAction | null>(null);
+  if (!detail.actions.length) return null;
+  const refused = detail.actions.filter(x => x.refused);
+  const reasons = [...new Set(refused.map(x => x.refused))];
+  return <div className="stack item-actions">
+    <div className="row wrap">{detail.actions.map(({ action, refused: why }) =>
+      <button key={action} type="button" className="btn tiny" disabled={why !== null} title={why ?? undefined} onClick={() => setOpen(action)}>
+        <Icon name={ACTION[action].icon} size={13} />{ACTION[action].label}</button>)}</div>
+    {reasons.map(why => <p key={why} className="small">{refused.filter(x => x.refused === why).map(x => `「${ACTION[x.action].label}」`).join('')}现在不能用：{why}</p>)}
+    {open && <ActionDialog key={open} action={open} detail={detail} onClose={() => setOpen(null)} onDone={onDone} />}
+  </div>;
+}
+
+function ActionDialog({ action, detail, onClose, onDone }: { action: ItemAction; detail: Detail; onClose: () => void; onDone: () => void }) {
+  const { sessions, projects, showToast, selectSession } = useRelay();
+  const { item, task } = detail;
+  const [note, setNote] = useState('');
+  const [commit, setCommit] = useState('');
+  const [chat, setChat] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<{ text: string; ask: boolean } | null>(null);
+  const project = projects.find(p => p.id === item.project_id);
+  const chats = sessions.filter(s => s.project_id === item.project_id && !s.archived && s.id !== task?.session_id
+    && s.cwd === project?.cwd && (s.remote_host_id ?? null) === (project?.remote_host_id ?? null));
+  const together = detail.lane_items.filter(x => x.status !== 'done' && x.status !== 'cancelled');
+  const branch = task?.branch_name;
+
+  async function run() {
+    setBusy(true);
+    try {
+      if (action === 'complete') {
+        await completeItem(item.id, { note, commit: commit.trim() || undefined, anyway: error?.ask });
+        showToast('已标记完成');
+      } else if (action === 'pool') {
+        await releaseItem(item.id, note);
+        showToast('已放回需求池');
+      } else {
+        const res = await handOverItem(item.id, chat || null, note);
+        showToast('已交给另一个对话');
+        selectSession(res.session_id, true);
+      }
+      onClose();
+      onDone();
+    } catch (err) {
+      setError({ text: errorText(err), ask: err instanceof ApiError && err.code === 'COMMIT_NOT_ON_MAIN' });
+      onDone();
+    } finally { setBusy(false); }
+  }
+  return <Overlay title={`${ACTION[action].label}：#${item.number}`} onClose={() => { if (!busy) onClose(); }}>
+    <form onSubmit={e => { e.preventDefault(); void run(); }}>
+      <p className="small">{action === 'complete' ? '不再等 lane 和班车，直接算完成。代码不会因此被合并。'
+        : action === 'pool' ? `会离开现在的 lane 和班车，之后可以重新开始。${branch ? `分支 ${branch} 和工作树都会留着。` : ''}`
+        : `${branch ? `沿用分支 ${branch}、原来的工作树和已有的提交。` : ''}${together.length ? `同一条 lane 的 ${together.map(x => `#${x.number}`).join('、')} 会一起交过去。` : ''}`}</p>
+      {action === 'handover' && <label className="field">交给<select value={chat} onChange={e => setChat(e.target.value)}>
+        <option value="">新开一个对话</option>
+        {chats.map(s => <option key={s.id} value={s.id}>{s.title}</option>)}
+      </select></label>}
+      <label className="field">{action === 'complete' ? '说明' : '说明（可以不填）'}
+        <textarea rows={3} value={note} maxLength={1000} required={action === 'complete'} placeholder={action === 'complete' ? '为什么算完成' : action === 'handover' ? '想让接手的对话知道的事' : ''}
+          onChange={e => setNote(e.target.value)} /></label>
+      {action === 'complete' && <label className="field">提交号（可以不填，填了会核对在不在主干）
+        <input type="text" className="mono" value={commit} onChange={e => { setCommit(e.target.value); setError(null); }} /></label>}
+      {error && <div className="notice err" role="alert">{error.text}{error.ask && '。确定要照样标记完成吗？'}</div>}
+      <div className="actions"><button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>
+        <button type="submit" className="btn primary" disabled={busy || (action === 'complete' && !note.trim())}>{busy ? '处理中…' : error?.ask ? '仍然标记完成' : ACTION[action].label}</button></div>
+    </form>
+  </Overlay>;
+}
+
 const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 export function Row({ row }: { row: TimelineRow }) {
@@ -175,6 +253,8 @@ export function Row({ row }: { row: TimelineRow }) {
       : row.kind === 'stop'
       ? ['CirclePause', 'orange', row.need.resolved_at ? `停下来等你，${formatDuration(row.need.resolved_at - row.need.created_at)}后继续` : '停下来等过你',
         text(row.need.payload.detail) ?? row.need.title] as const
+      : row.kind === 'action'
+      ? ['Hand', 'blue', `你${ACTION[row.log.action].did}`, row.log.note ? `${row.log.note}（${row.log.detail}）` : row.log.detail] as const
       : row.kind === 'lane'
       ? ['ListPlus', 'green', `lane ${row.lane.key} 上车了`, row.lane.title] as const
       : [row.state === 'created' || row.state === 'opened' ? 'Pencil' : row.state === 'cancelled' ? 'Ban' : 'CircleCheck',
@@ -259,7 +339,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
         }}><Icon name="MoreHorizontal" size={17} /></button>
       </div>
       <div className="row wrap">
-        <span className="row state"><ItemStatusIcon status={item.status} needsYou={needs.length > 0 || item.status === 'blocked'} />{closed ? ITEM_STATUS[item.status] : entry.step || ITEM_STATUS[item.status]}</span>
+        <span className="row state"><ItemStatusIcon status={item.status} needsYou={needs.length > 0 || item.status === 'blocked'} />{item.status === 'done' ? ITEM_STATUS[item.status] : entry.step || ITEM_STATUS[item.status]}</span>
         <span className="small">{formatAgo(item.updated_at)}{Date.now() - item.updated_at < 60_000 ? '' : '前'}</span>
         {session && <button type="button" className="textbtn" onClick={() => openChatAt({ sessionId: session.id, at: item.created_at })}>
           <Icon name="ArrowUpRight" size={13} />来源对话</button>}
@@ -280,6 +360,8 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
       {needScope(need) === 'chat' && <b className="need-title">{need.title}</b>}
       <NeedCard need={need} /></div>)}
     {stuck && <div className="need-block is-own"><StuckLane taskId={item.task_id} sessionId={item.session_id} note={item.note} /></div>}
+
+    <ItemActions detail={detail} onDone={() => { void load(); void reloadHome(); }} />
 
     {item.issue_number !== null && <IssueText item={item} task={detail.task} onChanged={() => { void load(); void reloadHome(); }} />}
     {(item.accept.length > 0 || item.verify) && <section className="home-section"><h3>验收</h3>

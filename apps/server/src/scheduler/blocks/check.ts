@@ -1,6 +1,7 @@
 import { buildFixPrompt, type GateReport, type Project, type Task, type Train } from '@relay/shared';
 import { addDetachedWorktree, execGitOrThrow, removeDetachedWorktree, resolveBaseRef, revParse } from '../../git/index.js';
 import type { FlowEngine } from '../engine.js';
+import { backToWork } from '../train-manual.js';
 import { freshenTrain, installDependencies, laneBase } from './prepare.js';
 import type { LaneBlock, Outcome, TrainBlock } from './types.js';
 
@@ -18,7 +19,8 @@ export function compactFailure(report: GateReport): string {
 export async function checkLane(e: FlowEngine, project: Project, task: Task, command?: string): Promise<{ report: GateReport; summary: string }> {
   const dir = task.worktree_path ?? project.cwd;
   const base = task.worktree_path ? await laneBase(e, project, task) : undefined;
-  const report = await e.gate(project, dir, base, command);
+  // Taking code back also removes its tests. That is what was asked for; what is added on top is looked at as usual.
+  const report = await e.gate(project, dir, task.context?.revert?.head ?? base, command);
   const summary = e.describeChecks(project, report, command);
   if (e.stopped) return { report, summary };
   const head = task.worktree_path ? await revParse(dir, 'HEAD', e.git(project)) : null;
@@ -27,7 +29,8 @@ export async function checkLane(e: FlowEngine, project: Project, task: Task, com
   return { report, summary };
 }
 
-export const check: LaneBlock = async (e, { project, task, block }) => {
+export const check: LaneBlock = async (e, { project, task: found, block }) => {
+  const task = await backToWork(e, project, found);
   const { report, summary } = await checkLane(e, project, task, block.command);
   // "skipped" keeps the timeline from showing a green check where nothing was run.
   if (report.passed) return { do: 'next', summary, skipped: summary.startsWith('未配置检查命令') };
@@ -60,7 +63,8 @@ export async function checkTrainHead(e: FlowEngine, project: Project, train: Tra
   await installDependencies(e, project, dir);
   const main = await resolveBaseRef(project.cwd, train.base_branch, o);
   const base = (await execGitOrThrow(project.cwd, ['merge-base', head, main.sha], o)).trim();
-  const report = await e.gate(project, dir, base, command);
+  // Every lane was looked at by itself; with a revert among them only the commands can judge the whole.
+  const report = await e.gate(project, dir, e.aboard(train).some((x) => x.context?.revert) ? head : base, command);
   const summary = e.describeChecks(project, report, command);
   if (e.stopped) return { do: 'wait' };
   e.saveReport(`train:${train.id}`, null, head, summary, report);
