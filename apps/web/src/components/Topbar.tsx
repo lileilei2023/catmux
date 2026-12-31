@@ -5,8 +5,10 @@ import { AgentBadge } from './ModelEffortPicker';
 import { useFork, useRollback } from './useChatActions';
 import { PermissionBadge } from './PermissionPicker';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
+import { getUnfinished } from '../api/flowApi';
 import { useRelay, type PageKey } from '../store/RelayContext';
 import { copyToClipboard, formatShortId } from '../utils/format';
+import { deletionText } from '../utils/home';
 import { resumeCommand } from '../utils/resume';
 
 const PAGE_TITLES: Record<PageKey, string> = {
@@ -109,12 +111,13 @@ export function Topbar() {
         label: '删除对话',
         icon: 'Trash2',
         danger: true,
-        onSelect: () => {
+        onSelect: async () => {
+          const items = await getUnfinished(s.id).catch(() => null);
           openPromptDialog({
             mode: 'confirm',
             danger: true,
             title: '删除对话',
-            description: `确定要永久删除对话「${s.title}」吗？此操作不可撤销。`,
+            description: deletionText(s.title, items),
             confirmLabel: '确认删除',
             onConfirm: async () => {
               await deleteSession(s.id);

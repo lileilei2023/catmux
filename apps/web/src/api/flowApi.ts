@@ -44,6 +44,8 @@ export const getItem = (itemId: string) => requestJson<ItemDetail>(`/api/items/$
 export const markItemSeen = (itemId: string) => send<Item>('POST', `/api/items/${id(itemId)}/seen`);
 export const updateItem = (itemId: string, patch: { title?: string; accept?: string[]; status?: 'cancelled' | 'todo'; priority?: Priority; confirmed?: true }) =>
   send<Item>('PATCH', `/api/items/${id(itemId)}`, patch);
+/** Requirements that stop when this chat is deleted. */
+export const getUnfinished = (sessionId: string) => requestJson<{ items: Item[] }>(`/api/sessions/${id(sessionId)}/unfinished`).then(r => r.items);
 export const createItem = (project_id: string, title: string, accept: string[] = [], source: 'manual' | 'chat' = 'manual') =>
   send<Item>('POST', '/api/items', { project_id, title, accept, source });
 export const getPool = (projectId: string) => requestJson<PoolState>(`/api/projects/${id(projectId)}/pool`);

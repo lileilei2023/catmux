@@ -215,3 +215,107 @@ it('looks once when Relay starts', async () => {
   await w.restart();
   await w.wait(() => w.items().every((x) => x.status === 'done'));
 });
+
+// ---- A chat that goes away ----
+
+const entryOf = async (n: number): Promise<HomeEntry> => (await w.get('/api/home')).entries.find((x: HomeEntry) => x.item.number === n);
+const branches = () => w.git('for-each-ref', '--format=%(refname)', 'refs/heads');
+
+it('hands what a deleted chat leaves unfinished to the user, and says so beforehand', async () => {
+  await start();
+  const chat = await w.begin([item('甲'), item('乙'), item('丙', 'B')]);
+  const pool = (await w.post('/api/items', { project_id: w.projectId, title: '还没开始' })).json();
+  w.commit(w.lane('B'), 'c.txt', 'c\n', 3);
+  w.chat.mutter(chat, report(done(3), 'B'));
+  await w.wait(() => w.lane('B').status === 'boarded');
+  const [lane, before] = [w.lane('A'), branches()];
+  const asked = await w.get(`/api/sessions/${chat}/unfinished`);
+  expect(asked.items.map((x: { number: number }) => x.number)).toEqual([1, 2]);
+
+  expect((await drop(chat)).statusCode).toBe(200);
+  for (const n of [1, 2]) {
+    const entry = await entryOf(n);
+    expect(entry).toMatchObject({ group: 'needs_you', item: { status: 'blocked', note: expect.stringMatching(/^来源对话「.+」已删除/) } });
+    expect(entry.needs_you).toHaveLength(1);
+  }
+  expect(w.cards('lane_blocked')).toHaveLength(1);
+  expect(numbered(3).status).toBe('ready');
+  expect(w.flow.getItem(pool.id)!.status).toBe('todo');
+  expect(w.lane('A')).toMatchObject({ status: 'interrupted', session_id: null, worktree_path: lane.worktree_path, branch_name: lane.branch_name });
+  expect(w.flow.listRuns({ taskId: lane.id }).some((x) => x.status === 'running' || x.status === 'waiting')).toBe(false);
+  expect(existsSync(lane.worktree_path!)).toBe(true);
+  expect(branches()).toBe(before);
+  // The train does not wait for it any more.
+  await w.confirmed();
+
+  // Trying again opens a new chat in the same worktree.
+  expect((await w.post(`/api/tasks/${lane.id}/retry`)).statusCode).toBe(200);
+  const now = w.lane('A');
+  expect(now).toMatchObject({ worktree_path: lane.worktree_path, status: 'running' });
+  expect(now.session_id).toBeTruthy();
+  expect(w.chat.to(now.session_id!)[0]).toContain(lane.worktree_path);
+  expect(w.cards('lane_blocked')).toHaveLength(0);
+  expect((await w.get(`/api/sessions/none/unfinished`)).error).toBeTruthy();
+});
+
+it('stops a lane whose check is running when its chat is deleted', async () => {
+  await start({ config: { testCmd: 'sleep 1' } });
+  const chat = await w.begin([item('甲')]);
+  w.commit(w.lane('A'), 'a.txt', 'a\n', 1);
+  w.chat.say(chat, report(done(1)));
+  await w.wait(() => w.lane('A').status === 'verifying');
+  await drop(chat);
+  expect((await entryOf(1)).group).toBe('needs_you');
+  await new Promise((r) => setTimeout(r, 1600));
+  expect(w.lane('A').status).toBe('interrupted');
+  expect((await w.post(`/api/tasks/${w.lane('A').id}/retry`)).statusCode).toBe(200);
+  await w.wait(() => w.lane('A').status === 'boarded');
+});
+
+it('changes nothing when deleting a chat fails halfway', async () => {
+  await start();
+  const chat = await w.begin([item('甲'), item('乙')]);
+  const state = () => JSON.stringify([w.lanes(), w.items(), w.db.getSession(chat), w.db.listEvents(chat).length, w.db.listNeedsYou({}), w.flow.listRuns({})]);
+  const before = state();
+  w.db.db.exec("CREATE TRIGGER fails BEFORE UPDATE ON items WHEN NEW.number = 2 BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  expect((await drop(chat)).statusCode).toBe(500);
+  expect(state()).toBe(before);
+  w.db.db.exec('DROP TRIGGER fails');
+  expect((await drop(chat)).statusCode).toBe(200);
+  expect(w.items().map((x) => x.status)).toEqual(['blocked', 'blocked']);
+});
+
+it('finds what earlier versions left behind when Relay starts, after asking git', async () => {
+  await start();
+  const chat = await w.begin([item('甲'), item('乙'), item('丙', 'B')]);
+  for (const [key, n] of [['A', 1], ['A', 2], ['B', 3]] as const) w.commit(w.lane(key), `f${n}.txt`, `${n}\n`, n);
+  const lanes = [w.lane('A'), w.lane('B')];
+  // As it was written before: the chat and its cards are gone, the requirements still say "doing".
+  w.db.db.prepare('DELETE FROM sessions WHERE id = ?').run(chat);
+  w.db.db.prepare('DELETE FROM needs_you').run();
+  w.db.db.prepare("UPDATE tasks SET session_id = NULL, status = 'interrupted'").run();
+  w.git('merge', '-q', '--ff-only', `${lanes[0].branch_name}~1`);
+  await w.restart();
+  await w.wait(() => w.items().every((x) => x.status !== 'doing'));
+  expect(w.items().map((x) => x.status)).toEqual(['done', 'blocked', 'blocked']);
+  expect(w.cards('lane_blocked').map((x) => x.task_id).sort()).toEqual(lanes.map((x) => x.id).sort());
+  expect(w.db.listNeedsYou({}).length).toBe(2);
+  expect((await entryOf(2))).toMatchObject({ group: 'needs_you', item: { note: expect.stringContaining('来源对话已删除') } });
+  for (const lane of lanes) expect(existsSync(lane.worktree_path!)).toBe(true);
+  // Once is enough.
+  await w.restart();
+  await engine().recovering;
+  expect(w.db.listNeedsYou({}).length).toBe(2);
+});
+
+it('does not touch the lanes of a living chat when Relay starts', async () => {
+  await start();
+  await w.begin([item('甲')]);
+  await w.restart();
+  await engine().recovering;
+  expect(w.items()[0].status).toBe('doing');
+  engine().setTask(w.lane('A').id, { status: 'interrupted' });
+  await w.restart();
+  await engine().recovering;
+  expect(w.items()[0]).toMatchObject({ status: 'blocked', note: expect.stringContaining('lane 中断了') });
+});
