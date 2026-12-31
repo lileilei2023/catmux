@@ -4,7 +4,7 @@ export type LogBlock =
   | { kind: 'text'; text: string }
   | { kind: 'note'; text: string }
   /** What the subagent was told: first its task, then whatever was added later. */
-  | { kind: 'task'; text: string; more: boolean }
+  | { kind: 'task'; text: string; more: boolean; stray?: boolean }
   | { kind: 'tool'; name: string; text: string; result: string | null }
   | { kind: 'output'; text: string };
 
@@ -26,7 +26,7 @@ export function foldLog(entries: RunLogEntry[]): LogBlock[] {
     } else if (entry.kind === 'text') {
       if (text.trim()) out.push({ kind: 'text', text });
     } else if (entry.kind === 'task') {
-      out.push({ kind: 'task', text, more: out.some(b => b.kind === 'task') });
+      out.push({ kind: 'task', text, more: out.some(b => b.kind === 'task'), stray: entry.stray });
     } else if (entry.kind === 'note') {
       out.push({ kind: 'note', text });
     } else {

@@ -15,6 +15,7 @@ import type {
 import { FileTypeBadge, Icon } from './Icon';
 import { AGENT_META, AgentIcon } from './ModelEffortPicker';
 import { NeedCard } from './NeedCard';
+import { StrayNote, useStrays } from './StrayNote';
 import { SubagentList, type SubagentCall } from './SubagentList';
 import { useFork, useRollback } from './useChatActions';
 import { departs } from '../utils/home';
@@ -182,6 +183,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     () => new Map(Object.values(runs).filter(run => run.session_id === session.id && run.tool_use_id).map(run => [run.tool_use_id!, run])),
     [runs, session.id],
   );
+  const strays = useStrays(session, events);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const [away, setAway] = useState(false);
   useEffect(() => { setAway(false); }, [session.id]);
@@ -391,6 +393,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             : <MessageText text={text} />}
           {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
         </div>
+        {strays.has(ev.id) && <StrayNote part={strays.get(ev.id)!} />}
         <MessageActions at={ev.created_at} busy={running}
           onCopy={() => void copyMessage(text)}
           onFork={() => void handleForkFromEvent(ev.id)}
