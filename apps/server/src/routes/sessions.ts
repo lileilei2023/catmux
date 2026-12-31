@@ -718,6 +718,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const started = await runner.start(
         {
           sessionId: session.id,
+          relayOut: await ctx.outputFiles.root(session, true),
           cwd: session.cwd,
           remoteHost,
           agentCli,
@@ -951,6 +952,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       if (updated.archived && !existing.archived) {
         ctx.cancelPendingNeedsYouForSession(updated.id, 'Session archived');
         await ctx.endCliSoon(updated);
+        await ctx.outputFiles.scan(updated);
         if (updated.status === 'running' || updated.status === 'needs_you') {
           updated = ctx.db.updateSession(updated.id, { status: 'idle', active_subagents: 0 }) ?? updated;
         }
@@ -980,6 +982,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     const children = ctx.db.listSessionChildren(session.id);
     const left = ctx.db.unfinishedOf(session.id);
     ctx.db.deleteSessionCascade(session.id);
+    ctx.outputFiles.forget(session.id);
     ctx.engine.stranded(left.tasks, left.items);
     ctx.cancelPendingNeedsYouForSession(session.id, 'Session deleted');
     await ctx.endCliSoon(session);
@@ -1180,6 +1183,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         const started = await runner.start(
           {
             sessionId: child.id,
+            relayOut: await ctx.outputFiles.root(child, true),
             cwd: child.cwd,
             remoteHost,
             agentCli,
@@ -1449,6 +1453,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         reply.code(404).send({ error: 'Session not found' });
         return;
       }
+      await ctx.waitForTurnFiles(session.id);
+      await ctx.outputFiles.scan(session, true);
       return {
         sessionId: session.id,
         // Reports from before they carried it say what they are about, too.
@@ -1729,7 +1735,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     if (!session || !bound || !exec) return null;
     const file = requested ?? bound.file;
     if (file !== bound.file && (!/\.html?$/i.test(bound.file) || !ARTIFACT_ASSET_RE.test(file))) return null;
-    const located = await locateFile(exec, bound.root, file);
+    const located = await locateFile(exec, bound.root, file, true);
     if (!located || located.root !== bound.root) throw new Error(`File not found: "${file}"`);
     return { cwd: bound.root, remote_host_id: session.remote_host_id, file };
   };

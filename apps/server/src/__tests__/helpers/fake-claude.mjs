@@ -33,7 +33,11 @@ const file = path.join(dir, `${id}.jsonl`);
 const journal = path.join(process.env.HOME, 'fake.log');
 const log = (entry) => fs.appendFileSync(journal, `${JSON.stringify({ id, ...entry })}\n`);
 if (flag('--resume') && !fs.existsSync(file)) { console.log(`No conversation found with session ID: ${id}`); process.exit(1); }
-log({ start: args, tmux: process.env.TMUX ?? null });
+log({ start: args, tmux: process.env.TMUX ?? null, relayOut: process.env.RELAY_OUT });
+
+// Keep the wire text in the transcript; fixture commands and canned answers
+// operate on the user message, just as they did before Relay's fixed note.
+const userText = text => text.replace(/\s*<relay-flow>[\s\S]*?<\/relay-flow>\s*$/, '');
 
 const row = (type, extra) => {
   fs.mkdirSync(dir, { recursive: true });
@@ -80,11 +84,12 @@ const ask = (text, options) => new Promise((resolve) => {
 });
 const review = (command) => ask([' Bash command', '╌'.repeat(40), ` ${command}`, '╌'.repeat(40), ' Do you want to proceed?'], ['Yes', 'Yes, and always', 'No']);
 
-async function turn(text) {
+async function turn(wireText) {
+  const text = userText(wireText);
   working = true;
   draw();
-  if (text === 'crash') { row('user', { message: { role: 'user', content: text } }); process.exit(3); }
-  row('user', { message: { role: 'user', content: text } });
+  row('user', { message: { role: 'user', content: wireText } });
+  if (text === 'crash') process.exit(3);
   const wait = Number(/^slow (\d+)/.exec(text)?.[1] ?? 0);
   if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
   turns += 1;
@@ -161,7 +166,7 @@ process.stdin.on('data', (chunk) => {
     else if (c === '\x15') input = input.slice(0, Math.max(0, input.lastIndexOf('\n')));
     else if (c === '\r' && !pasting && !burst) {
       if (input && agent.viewing) { log({ toAgent: input }); input = ''; }
-      else if (input) { sent.push(input); queue.push(input); log({ got: input }); input = ''; void run(); }
+      else if (input) { sent.push(input); queue.push(input); log({ got: userText(input), wireText: input }); input = ''; void run(); }
     } else if (c !== '\x1b') { agent.cursor = null; input += c === '\r' ? '\n' : c; }
   }
   draw();

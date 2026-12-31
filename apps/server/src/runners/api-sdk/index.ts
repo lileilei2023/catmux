@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { withOutputNote } from '@relay/shared';
 import type {
   CanUseTool,
   ModelUsage,
@@ -174,6 +175,7 @@ interface UsageAccumulator {
 }
 
 interface ManagedApiSdkSession {
+  relayOut?: string;
   sessionId: string;
   claudeSessionId: string;
   /** True once a real session exists on disk/API and subsequent turns should use `resume`. */
@@ -456,6 +458,7 @@ export class ApiSdkRunner implements RunnerAdapter {
           : [...DEFAULT_ALLOWED_BASH_PREFIXES];
 
     const managed: ManagedApiSdkSession = {
+      relayOut: input.relayOut,
       sessionId: input.sessionId,
       claudeSessionId,
       hasEstablishedSession: isExplicitResume,
@@ -607,6 +610,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     abortController: AbortController,
   ): SdkQueryOptions {
     const sdkEnv = buildCompliantSdkEnv(this.resolveEnv());
+    if (managed.relayOut) sdkEnv.RELAY_OUT = managed.relayOut;
 
     const canUseTool: CanUseTool = async (
       toolName,
@@ -800,6 +804,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     const sdkOptions: SdkQueryOptions = {
       cwd: managed.cwd,
       env: sdkEnv,
+      ...(managed.relayOut ? { additionalDirectories: [managed.relayOut] } : {}),
       abortController,
       maxBudgetUsd: managed.budgetUsd,
       maxTurns: managed.maxTurns,
@@ -857,7 +862,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     };
 
     try {
-      const stream = this.queryFn({ prompt, options: sdkOptions });
+      const stream = this.queryFn({ prompt: managed.relayOut ? withOutputNote(prompt) : prompt, options: sdkOptions });
       managed.activeQuery = stream;
 
       for await (const msg of stream) {

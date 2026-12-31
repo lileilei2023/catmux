@@ -35,10 +35,17 @@ const notes = (rules: string): Record<FlowMode, string> => ({
 });
 const NOTES = notes(planRules(HAND_OVER));
 const CODEX_NOTES = notes(planRules(HAND_OVER_CODEX));
+export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Relay 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
 
 /** Constant per agent, so that it does not disturb the prompt cache. */
 export function flowNote(mode: FlowMode, agent: AgentCli = 'claude'): string {
-  return (agent === 'codex' ? CODEX_NOTES : NOTES)[mode];
+  return (agent === 'codex' ? CODEX_NOTES : NOTES)[mode] + (agent === 'claude' || agent === 'codex' ? '\n' + RELAY_OUT_NOTE : '');
+}
+
+export function withOutputNote(text: string): string {
+  if (!text.trim() || text.trimStart().startsWith('/') || text.includes(RELAY_OUT_NOTE)) return text;
+  if (/<\/relay-flow>\s*$/.test(text)) return text.replace(/<\/relay-flow>\s*$/, RELAY_OUT_NOTE + '\n</relay-flow>');
+  return `${text}\n\n<relay-flow>\n${RELAY_OUT_NOTE}\n</relay-flow>`;
 }
 
 /** Agents whose replies Relay reads, so that what they split can be recorded. */

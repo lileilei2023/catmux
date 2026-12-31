@@ -470,6 +470,7 @@ describe('BE-MultiAgent — 2: Remote Multi-CLI Probe & RemoteNativeCliRunner (c
         `#!/bin/sh
 case " $* " in *" -T "*) exit 0 ;; esac
 printf '%s\\n' "$@" > ${shellQuote(logPath)}
+printf '\\033[?2004h'
 echo "REMOTE_MULTI_READY"
 while IFS= read -r line; do
   # Messages come as a paste; like a real terminal app, take the text between the marks.
@@ -494,7 +495,6 @@ done
       sshBinary: makeFakeSsh(codexLog),
       localSpawnCwd: workDir,
       controlDir,
-      initialPromptDelayMs: 30,
     });
 
     await codexRunner.start(
@@ -531,7 +531,6 @@ done
       sshBinary: makeFakeSsh(agyLog),
       localSpawnCwd: workDir,
       controlDir,
-      initialPromptDelayMs: 30,
     });
 
     await agyRunner.start(
@@ -594,6 +593,7 @@ describe('BE-MultiAgent — 3: REST Routes (/api/remote-hosts & /api/sessions) P
       runners: { native: makeStubRunner(localStarts) },
       remoteRunner: makeStubRunner(remoteStarts),
       seedDefaultProject: false,
+      remoteSshOpts: { execFileFn: async () => ({ stdout: '', stderr: 'fixture has no executor', exitCode: 255 }) },
     });
     handles.push(handle);
 

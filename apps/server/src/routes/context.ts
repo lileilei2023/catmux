@@ -26,7 +26,8 @@ import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
 import { SuggestionWatcher } from '../runners/suggestions.js';
 import { ToolChecker } from '../runners/tools.js';
-import { shellExec, type TmuxOptions } from '../runners/tmux.js';
+import { relayStateDir, shellExec, type TmuxOptions } from '../runners/tmux.js';
+import { plainExec } from '../runners/transcript-files.js';
 import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
@@ -43,6 +44,7 @@ import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
 import { changedDeliverables, snapshot, type Snapshot } from './turn-artifacts.js';
 import { registerReplyFiles } from './artifact-files.js';
+import { OutputFiles } from './output-files.js';
 
 /** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
 const FRESH_REQUEST_MS = 3000;
@@ -96,6 +98,7 @@ export class RouteContext {
   public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
   public readonly settings: SettingsStore;
   public readonly tabs: ChatTabs;
+  public readonly outputFiles: OutputFiles;
   /** What a chat was doing when a question came up; it goes back to that. */
   private readonly beforeAsk = new Map<string, SessionStatus>();
   /** Chats whose settings changed while their CLI ran with the old ones. */
@@ -130,6 +133,7 @@ export class RouteContext {
     gitRunner?: CommandRunner;
     claudeProjectsRoot?: string;
     tmux?: TmuxOptions;
+    stateDir?: string;
   }) {
     this.db = params.db;
     this.settings = new SettingsStore(params.db.db);
@@ -151,6 +155,7 @@ export class RouteContext {
     this.limits = new LimitsTracker(this);
     this.git = new GitStates(this);
     this.tabs = new ChatTabs(this, params.tmux);
+    this.outputFiles = new OutputFiles(this, params.stateDir ?? relayStateDir());
   }
 
   public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler, engine: FlowEngine): void {
@@ -212,7 +217,7 @@ export class RouteContext {
   private captureFiles(session: Session, cwd: string, before?: Snapshot) {
     const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
     if (session.remote_host_id && !host) return Promise.resolve(null);
-    return snapshot(shellExec(host, this.remoteSshOpts), cwd, before).catch(() => null);
+    return snapshot(plainExec(host, { ...this.remoteSshOpts, connectTimeoutSec: this.remoteSshOpts?.connectTimeoutSec ?? 2 }), cwd, before).catch(() => null);
   }
 
   public async beginTurnFiles(session: Session): Promise<void> {
@@ -234,15 +239,23 @@ export class RouteContext {
     const work = (async () => {
       const before = await turn.before;
       if (!before || this.isClosed) return;
-      const after = await this.captureFiles(session, turn.cwd, before);
-      const current = this.isClosed ? null : this.db.getSession(session.id);
-      if (!after || !current) return;
-      for (const file of changedDeliverables(before, after)) {
-        const artifact = this.db.recordFileArtifact(current, file, before.files.has(file) || after.committed.includes(file) ? 'file_edit' : 'file_create');
-        this.sse.broadcast({ type: 'artifact', data: artifact });
-      }
+      await this.recordTurnFiles(session, turn.cwd, before);
     })().catch(() => {}).finally(() => this.finishingFiles.delete(session.id));
     this.finishingFiles.set(session.id, work);
+  }
+
+  public async recordTurnFiles(session: Session, cwd: string, before: Snapshot): Promise<void> {
+    const after = await this.captureFiles(session, cwd, before);
+    const current = this.isClosed ? null : this.db.getSession(session.id);
+    if (!after || !current) return;
+    for (const file of changedDeliverables(before, after)) {
+      const artifact = this.db.recordFileArtifact(current, file, before.files.has(file) || after.committed.includes(file) ? 'file_edit' : 'file_create');
+      this.sse.broadcast({ type: 'artifact', data: artifact });
+    }
+  }
+
+  public waitForTurnFiles(id: string): Promise<void> | undefined {
+    return this.finishingFiles.get(id);
   }
 
   private startInput(session: Session, remoteHost: RemoteHost | null): StartSessionInput {
@@ -277,7 +290,8 @@ export class RouteContext {
     const { runner, remoteHost } = resolved;
     const start = async () => {
       this.clearTerminalBuffer(session.id);
-      const { claudeSessionId } = await runner.start(this.startInput(session, remoteHost), this.createRunnerCallbacks(session));
+      const relayOut = await this.outputFiles.root(session, true);
+      const { claudeSessionId } = await runner.start({ ...this.startInput(session, remoteHost), relayOut }, this.createRunnerCallbacks(session));
       this.markSessionActive(session.id);
       if (claudeSessionId && claudeSessionId !== session.claude_session_id) {
         const updated = this.db.updateSession(session.id, { claude_session_id: claudeSessionId });
@@ -353,7 +367,8 @@ export class RouteContext {
       onStatus(status, detail);
     };
     try {
-      if (await runner.reattach(this.startInput(session, remoteHost), callbacks) === 'gone') this.markSessionInactive(session.id);
+      const relayOut = await this.outputFiles.root(session);
+      if (await runner.reattach({ ...this.startInput(session, remoteHost), relayOut }, callbacks) === 'gone') this.markSessionInactive(session.id);
     } catch {
       this.markSessionInactive(session.id);
       // Unknown is not gone: retry attachment without changing the task.
@@ -757,7 +772,10 @@ export class RouteContext {
         // transcript says for certain which turn ended.
         if (detail === 'claude_stop' && !this.turnIsOver(sessionId)) return;
         if (status === 'running') void this.beginTurnFiles(session);
-        else if (status !== 'needs_you') this.finishTurnFiles(session);
+        else if (status !== 'needs_you') {
+          this.finishTurnFiles(session);
+          if (this.outputFiles.known(session.id)) void this.outputFiles.scan(session);
+        }
         if (status === 'done' || status === 'error' || status === 'interrupted') {
           this.markSessionInactive(sessionId);
         }

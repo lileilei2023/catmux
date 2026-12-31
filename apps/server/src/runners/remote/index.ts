@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import { withOutputNote } from '@relay/shared';
 import {
   normalizePermissionModeForAgent,
   type AgentCli,
@@ -83,6 +84,7 @@ export interface RemoteNativeCliRunnerOptions {
 }
 
 interface ManagedRemoteSession {
+  relayOut?: string;
   sessionId: string;
   agentCli: AgentCli;
   claudeSessionId: string;
@@ -223,6 +225,7 @@ export function buildRemoteAgentCliCommand(
     if (input.fastMode === true) {
       args.push('-c', shellQuote('service_tier="fast"'));
     }
+    if (input.relayOut) args.push('--add-dir', shellQuote(input.relayOut));
     args.push(...resolveRemotePermissionArgs('codex', input.permissionMode));
     const argSuffix = args.length > 0 ? ` ${args.join(' ')}` : '';
     return `cd ${shellQuoteRemotePath(cwd)} && exec ${shellQuoteRemotePath(codexBin)}${argSuffix}`;
@@ -275,6 +278,7 @@ export function buildRemoteAgentCliCommand(
   if (effort) {
     claudeArgs.push('--effort', shellQuote(effort));
   }
+  if (input.relayOut) claudeArgs.push('--add-dir', shellQuote(input.relayOut));
   claudeArgs.push(...resolveRemotePermissionArgs('claude', input.permissionMode));
 
   return `cd ${shellQuoteRemotePath(cwd)} && exec ${shellQuoteRemotePath(claudeBin)} ${claudeArgs.join(' ')}`;
@@ -353,7 +357,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     managed.link.start({
       cwd: managed.cwd, command: this.cliCommand(input, managed), fresh,
       prepare: managed.agentCli === 'claude' && this.options.statusLine ? STATUS_LINE_INSTALL : undefined,
-    }, input.prompt);
+    }, input.relayOut && input.prompt && (managed.agentCli === 'claude' || managed.agentCli === 'codex') ? withOutputNote(input.prompt) : input.prompt);
     managed.observer?.start();
     managed.codex?.start();
     cb.onStatus(input.prompt ? 'running' : 'idle');
@@ -386,13 +390,14 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     const line = (resume: boolean) => buildRemoteAgentCliCommand(
       host, { ...input, cwd, agentCli, ...(resume ? {} : { claudeSessionId: undefined }) }, claudeSessionId,
     ) + settings;
-    if (agentCli !== 'claude' || !input.claudeSessionId || input.forkFromClaudeSessionId) return line(true);
-    if (this.options.tmux) return claudeResumeCommand(claudeSessionId, line(true), line(false), this.options.remoteClaudeProjectsRoot);
+    const env = input.relayOut ? `export RELAY_OUT=${shellQuote(input.relayOut)}; ` : '';
+    if (agentCli !== 'claude' || !input.claudeSessionId || input.forkFromClaudeSessionId) return env + line(true);
+    if (this.options.tmux) return env + claudeResumeCommand(claudeSessionId, line(true), line(false), this.options.remoteClaudeProjectsRoot);
     // Relay reserves a UUID before the PTY starts. A failed launch may never
     // create the transcript that Claude requires for --resume.
-    if (!input.retryFailedStart) return line(true);
+    if (!input.retryFailedStart) return env + line(true);
     const transcript = resolveRemoteClaudeTranscriptPath(cwd, claudeSessionId, this.options.remoteClaudeProjectsRoot);
-    return `if [ -f ${shellQuoteRemotePath(transcript)} ]; then ${line(true)}; else ${line(false)}; fi`;
+    return `${env}if [ -f ${shellQuoteRemotePath(transcript)} ]; then ${line(true)}; else ${line(false)}; fi`;
   }
 
   /** Without tmux everything has to fit into the one command of this connection. */
@@ -493,6 +498,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       : null;
 
     const managed: ManagedRemoteSession = {
+      relayOut: input.relayOut,
       sessionId: input.sessionId,
       agentCli,
       claudeSessionId,
@@ -595,7 +601,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
         `RemoteNativeCliRunner: session "${sessionId}" belongs to stale lease_generation ${managed.leaseGeneration} (current: ${currentGen})`,
       );
     }
-    managed.link.send(text);
+    managed.link.send(managed.relayOut && (managed.agentCli === 'claude' || managed.agentCli === 'codex') ? withOutputNote(text) : text);
     managed.sent.push(text);
     managed.callbacks.onStatus('running');
   }

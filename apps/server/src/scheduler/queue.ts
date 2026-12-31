@@ -397,6 +397,7 @@ export class TaskOrchestrator {
       await engine.ctx.beginTurnFiles(session);
       const { claudeSessionId } = await runner.start({
         sessionId: session.id,
+        relayOut: await engine.ctx.outputFiles.root(session, true),
         cwd,
         remoteHost,
         agentCli: session.agent_cli,
@@ -525,6 +526,7 @@ export class TaskOrchestrator {
     } finally { engine.manual.delete(taskId); engine.noRepair.delete(taskId); }
 
     const now = this.db.getTask(taskId)!;
+    if (now.status === 'repairing' && now.session_id) await engine.flush(now.session_id);
     const needsYou = engine.cards({ taskId }).at(-1);
     return {
       outcome: now.status === 'boarded' || now.status === 'done' ? 'boarded' : now.status === 'pr_ready' ? 'pr_ready'
@@ -692,6 +694,7 @@ export class TaskOrchestrator {
     const { claudeSessionId } = await runner.start(
       {
         sessionId: session.id,
+        relayOut: await this.engine.ctx.outputFiles.root(session, true),
         cwd: fixCwd,
         prompt,
         allowedWriteRoot: fixCwd,

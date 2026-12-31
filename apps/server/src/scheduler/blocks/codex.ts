@@ -2,12 +2,16 @@
 // run, so after a restart Relay goes on reading the same job instead of
 // starting another.
 
-import { parseFlowBlock, type Project, type Run, type Task, type Train } from '@relay/shared';
+import { parseFlowBlock, withOutputNote, type Project, type Run, type Task, type Train } from '@relay/shared';
 import { requestCostUsd } from '../../usage/pricing.js';
 import type { CodexJob } from '../../runners/codex-exec.js';
 import { detachedLogPath } from '../../runners/detached.js';
 import { HostOfflineError, errorText, type FlowEngine } from '../engine.js';
 import type { Outcome } from './types.js';
+import { snapshot, type Snapshot } from '../../routes/turn-artifacts.js';
+import { registerReplyFiles } from '../../routes/artifact-files.js';
+
+const baselines = new WeakMap<FlowEngine, Map<string, Snapshot>>();
 
 export interface CodexTask {
   project: Project;
@@ -48,6 +52,10 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
     kind: 'agent', agent: 'codex', title: job.title, status: 'waiting',
   });
   const id = `codex-${run.id}`;
+  const session = run.session_id ? e.db.getSession(run.session_id) : null;
+  const writing = job.sandbox === 'workspace-write';
+  const abs = baselines.get(e) ?? new Map<string, Snapshot>();
+  baselines.set(e, abs);
   if (run.status === 'waiting') {
     // Said and left at that: nobody else takes the work over.
     const problem = await e.codex.problem?.(exec);
@@ -59,7 +67,14 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
     // Starting the same id twice is harmless: its folder on the executor is the lock.
     const prompt = await job.prompt();
     if (task && !e.ownsExecution([task.id])) return { do: 'wait' };
-    await e.codex.start(exec, { id, cwd: job.cwd, prompt, sandbox: job.sandbox, ...(job.resumeThread ? { resumeThread: job.resumeThread } : {}), ...(job.effort ? { effort: job.effort } : {}) });
+    const relayOut = writing && session ? await e.ctx.outputFiles.root(session, true) : undefined;
+    if (session && writing) {
+      const before = await snapshot(exec, job.cwd).catch(() => null);
+      if (before) abs.set(id, before);
+    }
+    if (task && !e.ownsExecution([task.id])) { abs.delete(id); return { do: 'wait' }; }
+    await e.codex.start(exec, { id, cwd: job.cwd, prompt: relayOut ? withOutputNote(prompt) : prompt, relayOut, sandbox: job.sandbox,
+      ...(job.resumeThread ? { resumeThread: job.resumeThread } : {}), ...(job.effort ? { effort: job.effort } : {}) });
     if (task && (!e.ownsExecution([task.id]) || e.store.getRun(run.id)?.status === 'interrupted')) return { do: 'wait' };
     run = e.setRun(run.id, { status: 'running', log_ref: detachedLogPath(id) });
   }
@@ -81,6 +96,13 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
   const over = state.state !== 'running';
   const interrupted = state.state === 'unknown' || (over && [129, 130, 137, 143].includes(state.exitCode ?? 0));
   const failed = over && (state.state === 'unknown' || state.exitCode !== 0 || !state.message);
+  if (over && session) {
+    const before = abs.get(id);
+    abs.delete(id);
+    if (before) await e.ctx.recordTurnFiles(session, job.cwd, before).catch(() => {});
+    if (state.message) await registerReplyFiles(e.ctx, session, state.message).catch(() => {});
+    if (writing) await e.ctx.outputFiles.scan(session);
+  }
   const why = failed ? (state.error ?? (state.state === 'unknown' ? '任务不见了' : `退出码 ${state.exitCode}`)).slice(0, 600) : null;
   run = e.setRun(run.id, {
     log_ref: state.logRef, model: state.model, external_id: state.threadId, input_tokens: usage.input, cache_read_tokens: usage.cacheRead,

@@ -231,6 +231,7 @@ export async function createRelayApp(
     gitRunner: options.gitRunner,
     claudeProjectsRoot: options.claudeProjectsRoot,
     tmux: tmuxOptionsFromEnv(env),
+    stateDir: relayStateDir(env),
   });
 
   const engine = new FlowEngine(ctx, options.engine);

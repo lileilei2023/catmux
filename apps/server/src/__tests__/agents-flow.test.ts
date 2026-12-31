@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BUILTIN_PIPELINES, canPlan, flowNote, withFlowNote, type AgentCli, type HomeEntry } from '@relay/shared';
+import { BUILTIN_PIPELINES, canPlan, flowNote, RELAY_OUT_NOTE, withFlowNote, type AgentCli, type HomeEntry } from '@relay/shared';
 import { createNativeCliObserverRunner } from '../runners/native/index.js';
 import { CodexTranscriptParser, codexStatusCallbacks } from '../runners/codex-transcript.js';
 import { AgyTranscriptParser } from '../runners/agy-transcript.js';
@@ -174,7 +174,8 @@ it('what stopped or is over may be asked for again; the same title can mean two 
   expect(['claude', 'codex', 'agy', 'custom', undefined].map((x) => canPlan(x as AgentCli))).toEqual([true, true, true, false, true]);
   // To Codex its own name is no order to hand the work over.
   expect(flowNote('train', 'codex')).toContain('不用写 agent');
-  expect(flowNote('train', 'agy')).toBe(flowNote('train'));
+  expect(flowNote('train')).toBe(`${flowNote('train', 'agy')}\n${RELAY_OUT_NOTE}`);
+  expect(flowNote('train', 'codex')).toContain(RELAY_OUT_NOTE);
   const old = (title: string, status: string) => ({ title, status }) as never;
   const p = (title: string, accept: string[] = []) => ({ title, accept });
   const { fresh, known } = splitKnown([p('a'), p('A '), p('b'), p('c'), p('d', ['1']), p('d', ['2'])], [old('a', 'doing'), old('b', 'blocked'), old('c', 'done')]);
