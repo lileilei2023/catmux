@@ -36,6 +36,8 @@ export class Chat implements RunnerAdapter {
   /** Part of a turn that goes on. */
   mutter(id: string, text: string) { this.cb.get(id)!.onEvent({ kind: 'assistant', payload: { text } }); }
   say(id: string, text: string) { this.mutter(id, text); this.cb.get(id)!.onStatus('idle'); }
+  /** What Claude Code writes for itself, such as the output of a slash command. */
+  notice(id: string, payload: Record<string, unknown>) { this.cb.get(id)!.onEvent({ kind: 'system', payload }); }
   to(id: string) { return this.sent.filter((x) => x.id === id).map((x) => x.text); }
 }
 

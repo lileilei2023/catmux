@@ -4,6 +4,9 @@ import type { PtyProcess } from './native/pty-process.js';
 /** Claude's input line, as opposed to "❯ 1. ..." in a startup menu. */
 const CLAUDE_INPUT_RE = /─{3,}[\s\S]{0,100}❯\u00a0/;
 const STALL_NOTICE_MS = 20_000;
+/** Codex turns on bracketed paste once its input box is up. */
+const CODEX_READY = '\x1b[?2004h';
+const CODEX_READY_FALLBACK_MS = 10_000;
 
 /**
  * Types messages into a CLI once its input line is up. Startup menus (folder
@@ -27,7 +30,8 @@ export class PromptQueue {
   ) {
     if (opts.first) this.pending.push(opts.first);
     if (agentCli !== 'claude' || opts.readyAfterMs !== undefined) {
-      this.readyTimer = setTimeout(() => this.markReady(), Math.max(0, opts.readyAfterMs ?? 400));
+      const wait = opts.readyAfterMs ?? (agentCli === 'codex' ? CODEX_READY_FALLBACK_MS : 400);
+      this.readyTimer = setTimeout(() => this.markReady(), Math.max(0, wait));
       this.readyTimer.unref?.();
     } else {
       this.watchForStall();
@@ -39,7 +43,9 @@ export class PromptQueue {
     if (this.ready || this.closed) return;
     // The input line can be split across PTY reads.
     this.tail = (this.tail + chunk).slice(-2048);
-    if (this.agentCli !== 'claude' || CLAUDE_INPUT_RE.test(this.tail)) this.markReady();
+    const ready = this.agentCli === 'claude' ? CLAUDE_INPUT_RE.test(this.tail)
+      : this.agentCli === 'codex' ? this.tail.includes(CODEX_READY) : true;
+    if (ready) this.markReady();
   }
 
   send(text: string): void {
@@ -96,13 +102,15 @@ export class PromptQueue {
   private flush(): void {
     while (this.ready && !this.enterTimer && !this.closed && !this.pty.exited && this.pending.length) {
       const text = this.pending.shift()!;
-      if (this.agentCli !== 'claude') {
+      const codex = this.agentCli === 'codex';
+      if (this.agentCli !== 'claude' && !codex) {
         this.pty.write(/[\r\n]$/.test(text) ? text : text + '\r');
         continue;
       }
-      // Claude treats Enter in the same burst as pasted text as a newline.
+      // Claude and Codex treat Enter in the same burst as pasted text as a newline.
+      // Codex gets every message as a paste: typed, it can lose keys.
       const body = text.replace(/[\r\n]+$/, '');
-      this.pty.write(/[\r\n]/.test(body) ? '\x1b[200~' + body + '\x1b[201~' : body);
+      this.pty.write(codex || /[\r\n]/.test(body) ? '\x1b[200~' + body + '\x1b[201~' : body);
       this.enterTimer = setTimeout(() => {
         this.enterTimer = null;
         if (this.closed || this.pty.exited) return;

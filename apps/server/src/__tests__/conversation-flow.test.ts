@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import {
-  messageKey, parseFlowBlock, parseFlowBlocks, parseReview, planLanes, splitAttachments, stripFlowNote, withFlowNote,
+  flowNote, messageKey, parseFlowBlock, parseFlowBlocks, parseReview, planLanes, splitAttachments, stripFlowNote, withFlowNote,
   type Artifact, type RunnerAdapter, type RunnerCallbacks, type StartSessionInput,
 } from '@relay/shared';
 import { createRelayApp } from '../app.js';
@@ -298,7 +298,9 @@ it('parses blocks strictly and ties pictures to their marks', () => {
   const p = (title: string, lane?: string, files?: string[]) => ({ title, accept: [], lane, files });
   expect(planLanes([p('a'), p('b')], 3).map((x) => x.items.length)).toEqual([2]);
   const lanes = planLanes([p('a', 'A', ['x']), p('b', 'B', ['y']), p('c', 'C', ['z', 'y']), p('d', 'D')], 2);
-  expect(lanes.map((x) => [x.key, x.items.map((i) => i.title)])).toEqual([['A', ['a', 'd']], ['B', ['b', 'c']]]);
+  // Past the limit, c joins the lane it shares a file with; d shares nothing with anyone and gets a lane of its own.
+  expect(lanes.map((x) => [x.key, x.items.map((i) => i.title)])).toEqual([['A', ['a']], ['B', ['b', 'c']], ['D', ['d']]]);
+  expect(flowNote('train')).toContain('互不相关的需求各放一条 lane');
   for (const mode of ['auto', 'train', 'plain'] as const) {
     expect(stripFlowNote(withFlowNote('正文\n第二行', mode))).toBe('正文\n第二行');
     expect(messageKey(withFlowNote('正文 第二行', mode))).toBe(messageKey('正文\n第二行'));

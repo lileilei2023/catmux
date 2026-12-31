@@ -84,6 +84,7 @@ export interface CreateSessionRecordInput {
   archived?: boolean;
   claude_session_id?: string | null;
   parent_session_id?: string | null;
+  origin_session_id?: string | null;
   title: string;
   cwd: string;
   status?: SessionStatus;
@@ -222,6 +223,7 @@ function mapSession(row: RawRow): Session {
     archived: asNumber(row.archived, 0) === 1,
     claude_session_id: asNullableString(row.claude_session_id),
     parent_session_id: asNullableString(row.parent_session_id),
+    origin_session_id: asNullableString(row.origin_session_id),
     title: asString(row.title),
     cwd: asString(row.cwd),
     status: asString(row.status, 'idle') as SessionStatus,
@@ -481,6 +483,7 @@ export class RelayDatabase {
     this.ensureColumnExists('remote_hosts', 'agy_bin', "TEXT NOT NULL DEFAULT 'agy'");
     this.ensureColumnExists('remote_hosts', 'default_agent', "TEXT NOT NULL DEFAULT 'claude'");
     this.ensureColumnExists('sessions', 'context_tokens', 'INTEGER');
+    this.ensureColumnExists('sessions', 'origin_session_id', 'TEXT');
     this.ensureColumnExists('sessions', 'context_window', 'INTEGER');
     this.ensureColumnExists('sessions', 'context_model', 'TEXT');
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
@@ -886,11 +889,11 @@ export class RelayDatabase {
         `INSERT INTO sessions (
           id, project_id, task_id, remote_host_id, runner_mode, agent_cli, model, effort, fast_mode,
           permission_mode, group_name, pinned, archived,
-          claude_session_id, parent_session_id,
+          claude_session_id, parent_session_id, origin_session_id,
           title, cwd, status, active_subagents, context_pct, cache_ttl_sec,
           last_active_at, last_cache_hit_rate, total_input_tokens, total_cache_read,
           total_cache_create, total_output_tokens, total_cost_usd, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
       )
       .run(
         id,
@@ -908,6 +911,7 @@ export class RelayDatabase {
         input.archived ? 1 : 0,
         input.claude_session_id ?? null,
         input.parent_session_id ?? null,
+        input.origin_session_id ?? null,
         input.title,
         input.cwd,
         input.status ?? 'idle',
@@ -1148,7 +1152,20 @@ export class RelayDatabase {
     return Number(res.changes) > 0;
   }
 
+  /** Puts a chat under another one in the side bar, or back on top with null. Checks nothing: see originProblem. */
+  public setSessionOrigin(id: string, origin: string | null): Session | null {
+    this.db.prepare('UPDATE sessions SET origin_session_id = ?, updated_at = ? WHERE id = ?').run(origin, Date.now(), id);
+    return this.getSession(id);
+  }
+
+  /** The chats directly under this one. */
+  public listSessionChildren(id: string): Session[] {
+    return (this.db.prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.origin_session_id = ? ORDER BY sessions.created_at`).all(id) as RawRow[]).map(mapSession);
+  }
+
   public deleteSessionCascade(id: string): boolean {
+    // Its lane chats stay where it was: under its own origin, or on top.
+    this.db.prepare('UPDATE sessions SET origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM artifacts WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM needs_you WHERE session_id = ?').run(id);
@@ -1290,6 +1307,13 @@ export class RelayDatabase {
       remove: (id) => { this.db.prepare('DELETE FROM outbox WHERE id = ?').run(id); },
       clear: () => { this.db.prepare('DELETE FROM outbox WHERE session_id = ?').run(sessionId); },
     };
+  }
+
+  /** When the newest system event with one of these codes was written. */
+  public lastEventAt(sessionId: string, codes: string[]): number | null {
+    const row = this.db.prepare(`SELECT MAX(created_at) AS at FROM events WHERE session_id = ? AND kind = 'system'
+      AND json_extract(payload_json, '$.code') IN (${codes.map(() => '?').join(', ')})`).get(sessionId, ...codes) as RawRow | undefined;
+    return row?.at == null ? null : Number(row.at);
   }
 
   public hasEventCode(sessionId: string, code: string): boolean {

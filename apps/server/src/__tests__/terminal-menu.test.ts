@@ -19,6 +19,9 @@ describe('menus on recorded screens', () => {
     ['login', 'Select login method:', 0, ['Claude account with subscription · Individual, Team, or Enterprise', 'Anthropic Console account · API usage billing',
       '3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI']],
     ['codex-command', 'Would you like to run the following command?', 0, ['Yes, proceed (y)', "Yes, and don't ask again for commands that start with `touch` (p)", 'No, and tell Codex what to do differently (esc)']],
+    // Recorded from a real Codex that asked for more rights, with its reason.
+    ['codex-reason', 'Would you like to run the following command?', 0, ['Yes, proceed (y)', "Yes, and don't ask again for commands that start with `date > /work/cx-out.txt` (p)", 'No, and tell Codex what to do differently (esc)']],
+    ['codex-reason-wrapped', 'Would you like to run the following command?', 0, ['Yes, proceed (y)', "Yes, and don't ask again for commands that start with `date > /work/cx- out2.txt` (p)", 'No, and tell Codex what to do differently (esc)']],
   ])('%s', (name, title, selected, labels) => {
     const menu = parseMenu(screen(name));
     expect(menu).not.toBeNull();

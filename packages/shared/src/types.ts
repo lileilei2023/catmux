@@ -399,6 +399,8 @@ export interface Session {
   archived?: boolean;
   claude_session_id: string | null;
   parent_session_id: string | null;
+  /** The chat this one was sent out from as a lane; the side bar shows it under that one. */
+  origin_session_id?: string | null;
   title: string;
   cwd: string;
   status: SessionStatus;

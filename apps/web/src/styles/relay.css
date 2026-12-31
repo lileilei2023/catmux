@@ -3089,6 +3089,24 @@ label.field > * {
   opacity: 0.8;
 }
 
+/* Lane chats under the chat they were sent out from */
+.tree-chat { --indent: 24px; --step: 15px; }
+.tree-folder + ul .tree-chat { --indent: 38px; }
+.tree-chat .tree-main { padding-left: calc(var(--indent) + var(--depth, 0) * var(--step)); }
+.tree-folder + ul .tree-chat .tree-main { padding-left: calc(var(--indent) + var(--depth, 0) * var(--step)); }
+.tree-chat.is-lane::before { content: ''; position: absolute; top: 0; bottom: 0; left: calc(var(--indent) - 9px + (var(--depth) - 1) * var(--step)); border-left: 1px solid #dedbce; }
+.tree-fold { position: absolute; z-index: 1; left: calc(var(--indent) - 20px + var(--depth, 0) * var(--step)); top: 50%; width: 16px; height: 20px; margin: -10px 0 0; }
+.tree-chat.has-sel { box-shadow: inset 2px 0 0 var(--accent); }
+.tree-lanes { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.tree-lanes > span { display: inline-flex; align-items: center; gap: 2px; padding: 0 4px; height: 15px; border-radius: 8px; background: #e7e4d9; }
+.tree-lanes .is-running { color: #3b6fb6; background: #e3ebf6; }
+.tree-lanes .is-waiting { color: #b4562f; background: #f8e3d8; font-weight: 600; }
+@media (hover: none) {
+  .tree-chat { --step: 13px; }
+  .tree-fold { width: 22px; height: 26px; margin-top: -13px; left: calc(var(--indent) - 23px + var(--depth, 0) * var(--step)); }
+}
+@media (max-width: 760px) { .tree-chat { --step: 12px; } }
+
 /* A subagent's process, opened in place in the chat; and a message that went to a subagent. */
 .agent-log { margin: 0 6px 8px 30px; padding: 2px 0 4px 12px; border-left: 2px solid var(--line); }
 .agent-log .runlog { margin-top: 4px; }

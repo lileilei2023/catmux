@@ -140,6 +140,8 @@ export interface CreateSessionRequest {
   /** Let the agent split requirements in `prompt` and board them. */
   flow?: FlowMode;
   parent_session_id?: string;
+  /** Sent out from this chat: listed under it in the side bar. */
+  origin_session_id?: string;
   /** Must be true to override cold-cache Fork warning. */
   confirmColdFork?: boolean;
   cols?: number;
@@ -164,6 +166,8 @@ export interface UpdateSessionRequest {
   model?: string | null;
   effort?: EffortLevel;
   fast_mode?: boolean;
+  /** Put under this chat in the side bar; null takes it back to the top. */
+  origin_session_id?: string | null;
 }
 
 export interface ForkSessionRequest {
@@ -453,6 +457,8 @@ export interface LimitsResponse { limits: AgentLimits[] }
 export interface RelaySettings {
   /** Let Claude Code suggest the next message after each turn. */
   prompt_suggestions: boolean;
+  /** Compact a large chat by itself once a batch is finished, or before its cache expires. */
+  auto_compact: boolean;
 }
 /** By session id. */
 export interface SuggestionsResponse { suggestions: Record<string, string> }
