@@ -97,6 +97,19 @@ tail -c +${Math.max(0, Math.floor(after)) + 1} "$D/out.log" | head -c 1000000 | 
   };
 }
 
+const TAIL = 3_000;
+
+/** The state and the last part of the output, however long it is. */
+export async function readDetachedTail(exec: HostExec, id: string): Promise<DetachedState & { tail: string }> {
+  let state = await readDetached(exec, id);
+  let tail = state.output.slice(-TAIL);
+  while (state.output && state.state !== 'running') {
+    state = await readDetached(exec, id, state.next);
+    tail = (tail + state.output).slice(-TAIL);
+  }
+  return { ...state, tail };
+}
+
 /** Ends the command and everything it started. */
 export async function stopDetached(exec: HostExec, id: string): Promise<void> {
   await exec(`${checked(id)} P=$(cat "$D/pid" 2>/dev/null)

@@ -2,8 +2,8 @@
 // asks git or GitHub, so a page can be read again on every change.
 
 import {
-  pipelineCautions,
-  type Caution, type GateReport, type HistoryEntry, type HistoryResponse, type Item, type NeedsYouItem, type PipelineBlock,
+  blockLabel, isRunOf, pipelineCautions,
+  type Caution, type GateReport, type HistoryEntry, type HistoryResponse, type Item, type NeedsYouItem, type Pipeline, type PipelineBlock, type PipelineUsage,
   type Run, type Stage, type Task, type Train, type TrainDetail, type TrainLane, type TrainPhase, type TrainView,
 } from '@relay/shared';
 import { releaseCommand } from './blocks/release.js';
@@ -17,14 +17,17 @@ const MOVING: Partial<Record<PipelineBlock['kind'], string>> = {
 
 const settled = (run: Run) => run.status === 'passed' || run.status === 'skipped';
 
-/** Where each block stands. Runs name their kind only, so of two checks the later run belongs to the later block. */
+/**
+ * Where each block stands. A custom step finds its runs by id. The others name their kind only, so of two checks
+ * the later run belongs to the later block.
+ */
 export function stagesOf(blocks: PipelineBlock[], runs: Run[], index: number | null): Stage[] {
   const own = runs.filter((x) => x.kind === 'block');
   return blocks.map((block, i): Stage => {
-    const mine = own.filter((x) => x.block === block.kind);
-    const same = blocks.flatMap((x, at) => (x.kind === block.kind ? [at] : []));
+    const mine = own.filter((x) => isRunOf(x, block));
+    const same = blocks.flatMap((x, at) => (x.kind === block.kind && x.id === block.id ? [at] : []));
     const failures = same[0] === i ? mine.filter((x) => x.status === 'failed').length : 0;
-    const todo: Stage = { kind: block.kind, state: 'todo', summary: null, failures, started_at: null, ended_at: null, run_id: null };
+    const todo: Stage = { kind: block.kind, label: blockLabel(block), state: 'todo', summary: null, failures, started_at: null, ended_at: null, run_id: null };
     if (index === null || i > index) return todo;
     const behind = same.filter((at) => at < index);
     const last = mine.at(-1);
@@ -81,7 +84,7 @@ function phaseOf(e: FlowEngine, train: Train, lanes: TrainLane[], over: boolean,
   if (building && !leaving) return { phase: 'boarding', step: `还有 ${building} 条 lane 没做完` };
   if (!lanes.some((x) => x.state === 'aboard')) return { phase: lanes.length ? 'stuck' : 'boarding', step: lanes.length ? 'lane 都停下了' : '还没有东西上车' };
   const block = train.block_index != null ? e.trainBlocks(train)[train.block_index] : undefined;
-  return { phase: 'moving', step: (block && MOVING[block.kind]) ?? '准备发车' };
+  return { phase: 'moving', step: (block && (block.kind === 'custom' ? `正在跑「${blockLabel(block)}」` : MOVING[block.kind])) ?? '准备发车' };
 }
 
 export function trainView(e: FlowEngine, train: Train): TrainView {
@@ -109,6 +112,25 @@ export function trainView(e: FlowEngine, train: Train): TrainView {
     cautions.push(...pipelineCautions(pipeline, { hasChecks: configuredChecks(project), releaseCmd: project.config.releaseCmd, branch: train.base_branch }));
   }
   return { train, ...phaseOf(e, train, lanes, over, card), pipeline: pipeline.name, stages, lanes, cautions, waiting_since: card?.created_at ?? null };
+}
+
+/** Which projects a pipeline is chosen for, and how the last lanes and trains that started with it went. */
+export function pipelineUsage(e: FlowEngine, id: string): PipelineUsage {
+  const now = e.store.getPipeline(id);
+  const same = (p: Pick<Pipeline, 'lane' | 'train'> | null) => !p || !now || JSON.stringify([p.lane, p.train]) === JSON.stringify([now.lane, now.train]);
+  return {
+    projects: e.db.listProjects().filter((x) => e.store.pipelineFor(x).id === id).map((x) => ({ id: x.id, name: x.name })),
+    recent: e.store.startedWith(id, 8).flatMap((x): PipelineUsage['recent'] => {
+      if (x.kind === 'train') {
+        const train = e.db.getTrain(x.id)!;
+        return [{ kind: 'train', id: x.id, title: train.name, project_id: train.project_id, at: x.at, stages: trainView(e, train).stages,
+          outdated: !same(e.store.pinnedPipeline('trains', x.id)), item_id: null }];
+      }
+      const task = e.db.getTask(x.id)!;
+      return [{ kind: 'lane', id: x.id, title: task.title, project_id: task.project_id, at: x.at, outdated: !same(e.store.pinnedPipeline('tasks', x.id)),
+        stages: stagesOf(e.blocksOf(task), e.store.listRuns({ taskId: x.id }), task.block_index ?? null), item_id: e.store.listItems({ taskId: x.id })[0]?.id ?? null }];
+    }),
+  };
 }
 
 /** Trains under way. One that never got a lane is nothing to look at. */

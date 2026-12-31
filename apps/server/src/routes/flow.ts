@@ -1,13 +1,14 @@
 // The home page, requirements, pipelines, pull requests and departures.
 
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PlannedItem } from '@relay/shared';
+import { BLOCK_INFO, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PlannedItem } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest } from '../scheduler/finish.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
-import { history, openTrains, trainDetail } from '../scheduler/record.js';
+import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
 
@@ -18,10 +19,18 @@ const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) =
 function draftOf(body: unknown): PipelineDraft | null {
   const b = body as Partial<PipelineDraft> | null;
   const ok = (list: unknown): list is PipelineBlock[] => Array.isArray(list) && list.length <= 30 &&
-    list.every((x) => x && typeof x === 'object' && typeof x.kind === 'string' && typeof x.on === 'boolean');
+    list.every((x) => x && typeof x === 'object' && typeof x.kind === 'string' && x.kind in BLOCK_INFO && typeof x.on === 'boolean');
   if (!b || typeof b.name !== 'string' || !ok(b.lane) || !ok(b.train)) return null;
+  // A custom step keeps its id for life: that is how its runs are found again.
+  const ids = new Set<string>();
+  const idOf = (x: PipelineBlock) => {
+    const id = typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id) && !ids.has(x.id) ? x.id : randomUUID().slice(0, 8);
+    ids.add(id);
+    return id;
+  };
   const pick = (x: PipelineBlock): PipelineBlock => ({
     kind: x.kind, on: x.on,
+    ...(x.kind === 'custom' ? { id: idOf(x), name: typeof x.name === 'string' ? x.name.trim().slice(0, 40) : '' } : {}),
     ...(typeof x.command === 'string' && x.command.trim() ? { command: x.command.trim() } : {}),
     ...(['same', 'claude', 'codex'].includes(x.agent ?? '') ? { agent: x.agent } : {}),
     ...(x.onFail === 'stop' || x.onFail === 'fix_once' ? { onFail: x.onFail } : {}),
@@ -159,6 +168,9 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   const announce = (projectId: string | null) => ctx.sse.broadcast({ type: 'pipelines', data: { projectId } });
 
   app.get<{ Querystring: { projectId?: string } }>('/api/pipelines', async (req) => ({ pipelines: store.listPipelines(req.query.projectId) }));
+
+  app.get<{ Params: { id: string } }>('/api/pipelines/:id/usage', async (req, reply) =>
+    (store.getPipeline(req.params.id) ? pipelineUsage(engine, req.params.id) : missing(reply, '流水线')));
 
   app.post<{ Body: { project_id?: string | null } }>('/api/pipelines', async (req, reply) => {
     const draft = draftOf(req.body); const projectId = req.body?.project_id ?? null;

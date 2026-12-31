@@ -1,5 +1,6 @@
 import type { BlockKind } from '@relay/shared';
 import { check, trainCheck } from './check.js';
+import { custom, trainCustom } from './custom.js';
 import { develop } from './develop.js';
 import { boardTrain, mergeTrain } from './merge.js';
 import { prepare } from './prepare.js';
@@ -21,5 +22,5 @@ const confirm: TrainBlock = async (e, { project, train }) => {
   return { do: 'wait' };
 };
 
-export const LANE_BLOCKS: Partial<Record<BlockKind, LaneBlock>> = { prepare, develop, check, review, open_pr: openPullRequest, merge: boardTrain };
-export const TRAIN_BLOCKS: Partial<Record<BlockKind, TrainBlock>> = { check: trainCheck, review: trainReview, confirm, merge: mergeTrain, release };
+export const LANE_BLOCKS: Partial<Record<BlockKind, LaneBlock>> = { prepare, develop, check, review, open_pr: openPullRequest, merge: boardTrain, custom };
+export const TRAIN_BLOCKS: Partial<Record<BlockKind, TrainBlock>> = { check: trainCheck, review: trainReview, confirm, merge: mergeTrain, release, custom: trainCustom };

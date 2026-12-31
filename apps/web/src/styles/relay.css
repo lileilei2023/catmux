@@ -2961,3 +2961,11 @@ label.field > * {
   .train-card .train-head .push { flex: 1 0 100%; max-width: 100%; margin-left: 25px; }
   .train-card .train-head > svg:last-child { display: none; }
 }
+
+/* Pipelines: who uses one, and how it went */
+.pipe-usage { margin-top: 26px; }
+.pipe-run { display: grid; gap: 3px; padding: 8px 0; }
+.pipe-run + .pipe-run { border-top: 1px solid var(--line); }
+.pipe-run .linkrow { display: flex; justify-content: flex-start; align-items: center; gap: 8px; max-width: 100%; min-width: 0; text-align: left; }
+.pipe-run .linkrow:hover .cut { text-decoration: underline; }
+.pipe-run .linkrow .tag { flex: none; padding: 0 6px; font-size: 11px; }

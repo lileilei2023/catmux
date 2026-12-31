@@ -10,6 +10,7 @@ import type {
   NeedsYouItem,
   Pipeline,
   PipelineDraft,
+  PipelineUsage,
   PullRequest,
   Run,
   RunLogResponse,
@@ -79,6 +80,7 @@ export const listSessionRuns = (sessionId: string) =>
 
 export const listPipelines = (projectId: string) =>
   requestJson<{ pipelines: Pipeline[] }>(`/api/pipelines?projectId=${id(projectId)}`).then(r => r.pipelines);
+export const getPipelineUsage = (pipelineId: string) => requestJson<PipelineUsage>(`/api/pipelines/${id(pipelineId)}/usage`);
 export const createPipeline = (project_id: string, draft: PipelineDraft) =>
   send<Pipeline>('POST', '/api/pipelines', { project_id, ...draft });
 export const savePipeline = (pipelineId: string, draft: PipelineDraft) =>

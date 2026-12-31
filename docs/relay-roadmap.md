@@ -134,11 +134,13 @@ lane 是执行时的分组，只在事项详情里出现，不是单独要管理
 | 合并 | 试合，再跑检查，通过才推进 | 仅冲突时 | 修一次 |
 | 确认 | 停下等人点 | 否 | — |
 | 发布 | 在干净的工作树里跑项目命令 | 否 | 停下，不自动重试 |
+| 自定义步骤 | 跑一条自己写的命令，看退出码；可以有多个 | 否（修一次时花） | 停下，或修一次 |
 
 ```ts
 type Block = {
-  kind: 'prepare'|'develop'|'check'|'review'|'open_pr'|'merge'|'confirm'|'release';
+  kind: 'prepare'|'develop'|'check'|'review'|'open_pr'|'merge'|'confirm'|'release'|'custom';
   on: boolean;
+  id?: string; name?: string;  // custom：运行记录靠 id 找回自己的步骤
   command?: string;            // check / release / prepare
   agent?: 'same'|'claude'|'codex';  // develop / review
   onFail?: 'fix_once'|'stop';
@@ -147,7 +149,7 @@ type Block = {
 type Pipeline = { id: string; name: string; lane: Block[]; train: Block[] };
 ```
 
-保存时校验：开发之前必须有准备；合并之前必须有检查；发布必须在合并之后，或者明确由项目脚本负责合并。
+保存时校验：开发之前必须有准备；合并之前必须有检查；发布必须在合并之后，或者明确由项目脚本负责合并；自定义步骤必须在开发之后、发布之前，合并之后的不能设成修一次。
 
 **自带模板**（复制后可改）
 
@@ -317,6 +319,12 @@ type Pipeline = { id: string; name: string; lane: Block[]; train: Block[] };
 - [x] **5.3 历史**：主页分「进展」和「历史」。历史按天列出发布、合并、取消了什么，可以按标题、#编号、PR 号、提交号搜。
 - [x] **5.4 认出自己合并的 lane**：提交进了主干就收尾，时间按合并提交算；工作树留着，不自动删。隔着 SSH 时认不出 squash 合并。
 - [x] **5.5 停过的记录留下**：事项和班车的经过里都写停下的原因、等了多久。
+
+### 阶段 6：自己的步骤、Codex 接 lane、需求池
+
+2026-12-30 补。规则判断、分组、同步、定时发车都用代码做，不调模型。
+
+- [x] **6.1 自定义步骤**（#18）：在执行机上脱离连接运行，编号固定，重启后接着读；流水线页看得到谁在用、最近几次走得怎样。
 
 ---
 

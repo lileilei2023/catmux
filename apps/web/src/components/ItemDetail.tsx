@@ -265,6 +265,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
           <button type="button" className="textbtn" onClick={() => selectSession(detail.task!.session_id!, true)}>开发对话</button>}
         {detail.train && <button type="button" className="textbtn" onClick={() => openTrain(detail.train!.id)}>
           <Icon name="GitMerge" size={13} />{detail.train.name}</button>}
+        {detail.pipeline && <span className="small">流水线「{detail.pipeline}」</span>}
       </div>
       {line && <p className="small" title={usage.before_first_edit !== null ? `第一次改文件之前花了 ${Math.round(usage.before_first_edit * 100)}%` : undefined}>
         {line}</p>}

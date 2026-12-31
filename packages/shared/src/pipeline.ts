@@ -6,12 +6,16 @@
 import type { WorkflowTemplate } from './types.js';
 
 export type BlockKind =
-  | 'prepare' | 'develop' | 'check' | 'review' | 'open_pr' | 'merge' | 'confirm' | 'release';
+  | 'prepare' | 'develop' | 'check' | 'review' | 'open_pr' | 'merge' | 'confirm' | 'release' | 'custom';
 
 export interface PipelineBlock {
   kind: BlockKind;
   on: boolean;
-  /** prepare: install command. check: extra command. release: publish command. */
+  /** custom: tells it apart from the others and ties its runs to it, also after it was moved or renamed. */
+  id?: string;
+  /** custom: what the user calls it. */
+  name?: string;
+  /** prepare: install command. check: extra command. release: publish command. custom: the command itself. */
   command?: string;
   /** develop / review: who does it. "same" is the chat's own agent. */
   agent?: 'same' | 'claude' | 'codex';
@@ -44,7 +48,15 @@ export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens
   merge: { label: '合并', hint: '先试合并重新检查，通过才推进', tokens: 'conflict' },
   confirm: { label: '确认', hint: '停下来等你点一次', tokens: 'no' },
   release: { label: '发布', hint: '在干净的工作树里跑项目的发布命令', tokens: 'no' },
+  custom: { label: '自定义步骤', hint: '跑一条你写的命令，退出码为 0 才算通过', tokens: 'no' },
 };
+
+/** What a block is called: a custom one by the name its owner gave it. */
+export const blockLabel = (b: Pick<PipelineBlock, 'kind' | 'name'>): string => (b.kind === 'custom' && b.name?.trim()) || BLOCK_INFO[b.kind].label;
+
+/** Whether a run belongs to this block. Custom steps share a kind, so they are told apart by id. */
+export const isRunOf = (run: { block: BlockKind | null; block_id?: string | null }, b: Pick<PipelineBlock, 'kind' | 'id'>): boolean =>
+  run.block === b.kind && (b.kind !== 'custom' || (run.block_id ?? null) === (b.id ?? null));
 
 const b = (kind: BlockKind, extra: Partial<PipelineBlock> = {}): PipelineBlock => ({
   kind, on: true,
@@ -78,8 +90,8 @@ export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;
 }
 
-const LANE_KINDS = new Set<BlockKind>(['prepare', 'develop', 'check', 'review', 'open_pr', 'merge']);
-const TRAIN_KINDS = new Set<BlockKind>(['check', 'review', 'confirm', 'merge', 'release']);
+const LANE_KINDS = new Set<BlockKind>(['prepare', 'develop', 'check', 'review', 'open_pr', 'merge', 'custom']);
+const TRAIN_KINDS = new Set<BlockKind>(['check', 'review', 'confirm', 'merge', 'release', 'custom']);
 
 /** Reasons a pipeline cannot be saved, in plain words. Empty when it is fine. */
 export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): string[] {
@@ -109,16 +121,37 @@ export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): 
   if (train.includes('merge') && laneMerge < 0) problems.push('整趟班车要「合并」，每条 lane 就得先「合并」上车');
   if (laneMerge >= 0 && !train.includes('merge')) problems.push('每条 lane 合并上车后，整趟班车也要有「合并」才能进主干');
   const release = train.indexOf('release');
-  if (release >= 0 && release !== train.length - 1) problems.push('「发布」要放在最后');
+  if (release >= 0 && release !== train.length - 1) problems.push(train.slice(release).includes('custom') ? '「发布」要放在最后，发布之后要跑的写进发布命令里' : '「发布」要放在最后');
   const confirm = train.indexOf('confirm');
   if (confirm >= 0 && train.some((k, i) => i < confirm && (k === 'merge' || k === 'release'))) {
     problems.push('「确认」要放在「合并」和「发布」前面');
   }
+  problems.push(...customProblems(p.lane.filter((x) => x.on), p.train.filter((x) => x.on)));
   // Without a merge of its own, the project's script lands the pull requests.
   if (release >= 0 && !train.includes('merge') && !lane.includes('open_pr')) {
     problems.push('由项目脚本合并时，每条 lane 要先「开 PR」');
   }
   return [...new Set(problems)];
+}
+
+function customProblems(lane: PipelineBlock[], train: PipelineBlock[]): string[] {
+  const problems: string[] = [];
+  const custom = [...lane, ...train].filter((x) => x.kind === 'custom');
+  if (custom.some((x) => !x.name?.trim())) problems.push('给自定义步骤起个名字');
+  for (const x of custom) if (!x.command?.trim()) problems.push(`「${blockLabel(x)}」还没有写命令`);
+  const names = custom.map((x) => x.name?.trim()).filter(Boolean);
+  for (const name of new Set(names.filter((x, i) => names.indexOf(x) !== i))) problems.push(`有两个步骤都叫「${name}」，换个名字才分得清`);
+  const develop = lane.findIndex((x) => x.kind === 'develop');
+  for (const [i, x] of lane.entries()) {
+    if (x.kind === 'custom' && i < develop) problems.push(`「${blockLabel(x)}」要放在「开发」后面：这时还没有改动，安装之类的准备写进「准备」`);
+  }
+  const merge = train.findIndex((x) => x.kind === 'merge');
+  for (const [i, x] of train.entries()) {
+    if (x.kind !== 'custom' || x.onFail !== 'fix_once') continue;
+    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成修一次：整趟班车不由 Relay 合并，修好的改动上不了车`);
+    else if (i > merge) problems.push(`「${blockLabel(x)}」不能设成修一次：它在「合并」后面，改动已经进了主干，只能停下来`);
+  }
+  return problems;
 }
 
 /** Something worth knowing before, or after, it happens. warn: may surprise you. */
@@ -144,9 +177,13 @@ export function pipelineCautions(
     out.push({ level: 'warn', text: '没有配置检查命令，改动会标成「未检查」' });
   }
   if (!has(train, 'confirm') && (has(train, 'merge') || command)) {
-    const what = [has(train, 'merge') && `合进 ${project.branch}`, command && '运行发布命令'].filter(Boolean).join(' 并');
+    const custom = train.filter((x) => x.kind === 'custom').map((x) => `跑「${blockLabel(x)}」`);
+    const what = [...custom, has(train, 'merge') && `合进 ${project.branch}`, command && '运行发布命令'].filter(Boolean).join(' 并');
     out.push({ level: 'warn', text: `没有「确认」，全部上车后会自动${what}，不会先问你` });
   }
+  const confirm = train.findIndex((x) => x.kind === 'confirm');
+  const early = train.slice(0, Math.max(0, confirm)).filter((x) => x.kind === 'custom');
+  if (early.length) out.push({ level: 'info', text: `${early.map((x) => `「${blockLabel(x)}」`).join('、')}在「确认」前面，全部上车后就会自动跑` });
   if (release && !command) out.push({ level: 'info', text: `没有配置发布命令，走到「发布」会跳过，只合进 ${project.branch}` });
   if (!train.length) {
     out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Relay 会认出来并收尾` });

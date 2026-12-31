@@ -473,6 +473,7 @@ export class RelayDatabase {
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumnExists('runs', 'before_edit_cost_usd', 'REAL');
     this.ensureColumnExists('runs', 'first_edit_at', 'INTEGER');
+    this.ensureColumnExists('runs', 'block_id', 'TEXT');
     this.ensureColumnExists('runs', 'log_bytes', 'INTEGER NOT NULL DEFAULT 0');
     this.repriceOldUsage();
     this.fillContextWindows();

@@ -67,6 +67,8 @@ export interface Run {
   train_id: string | null;
   kind: 'block' | 'subagent' | 'agent';
   block: BlockKind | null;
+  /** Which custom step of the pipeline; null for every other block. */
+  block_id?: string | null;
   agent: AgentCli | null;
   model: string | null;
   title: string;
@@ -144,11 +146,31 @@ export interface ItemDetail {
   usage: ItemUsage;
   /** Times its lane stopped for a person and was sent on again. */
   stops: NeedsYouItem[];
+  /** Name of the pipeline its lane started with; null while nothing was started. */
+  pipeline: string | null;
+}
+
+/** Who uses a pipeline, and how it went lately. */
+export interface PipelineUsage {
+  projects: Array<{ id: string; name: string }>;
+  recent: Array<{
+    kind: 'lane' | 'train';
+    id: string;
+    title: string;
+    project_id: string;
+    at: number;
+    stages: Stage[];
+    /** Set when the pipeline was changed after this one had started. */
+    outdated: boolean;
+    /** A requirement of the lane, to open it by. */
+    item_id: string | null;
+  }>;
 }
 
 /** One block of a pipeline as it went for a lane or a train. */
 export interface Stage {
   kind: BlockKind;
+  label: string;
   /** todo: not reached yet, or to be done again after a repair. */
   state: RunStatus | 'todo';
   summary: string | null;

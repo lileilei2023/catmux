@@ -5,9 +5,11 @@
 import { randomUUID } from 'node:crypto';
 import {
   BLOCK_INFO,
+  blockLabel,
   MAX_STRIKE_RETRIES,
   buildLaneContinuePrompt,
   buildLanesPrompt,
+  isRunOf,
   pipelineIdForTemplate,
   planLanes,
   type FlowItem,
@@ -389,23 +391,23 @@ export class FlowEngine {
   }
 
   /** Failures of a block since a person last stepped in. */
-  failures(on: { task?: Task; train?: Train }, kind: string): number {
+  failures(on: { task?: Task; train?: Train }, block: Pick<PipelineBlock, 'kind' | 'id'>): number {
     const id = on.task?.id ?? on.train!.id;
     const reset = Math.max(0, ...this.db.listNeedsYou({ status: 'resolved' })
       .filter((x) => (on.task ? x.task_id === id : x.payload.trainId === id && !x.task_id)).map((x) => x.resolved_at ?? 0));
     return this.store.listRuns(on.task ? { taskId: id } : { trainId: id })
-      .filter((x) => x.kind === 'block' && x.block === kind && x.status === 'failed' && (x.ended_at ?? 0) > reset).length;
+      .filter((x) => x.kind === 'block' && isRunOf(x, block) && x.status === 'failed' && (x.ended_at ?? 0) > reset).length;
   }
 
   private openRun(on: { task?: Task; train?: Train }, block: PipelineBlock): Run {
     const kind = block.kind;
     const filter = on.task ? { taskId: on.task.id } : { trainId: on.train!.id };
-    const open = this.store.listRuns(filter).filter((x) => x.kind === 'block' && x.block === kind && (x.status === 'running' || x.status === 'waiting')).at(-1);
+    const open = this.store.listRuns(filter).filter((x) => x.kind === 'block' && isRunOf(x, block) && (x.status === 'running' || x.status === 'waiting')).at(-1);
     if (open) return open;
     return this.createRun({
-      project_id: (on.task ?? on.train!).project_id, kind: 'block', block: kind, title: BLOCK_INFO[kind].label,
+      project_id: (on.task ?? on.train!).project_id, kind: 'block', block: kind, block_id: block.id ?? null, title: blockLabel(block),
       session_id: on.task?.session_id ?? null, task_id: on.task?.id ?? null, train_id: on.task ? on.task.train_id : on.train!.id,
-      status: kind === 'develop' || kind === 'confirm' ? 'waiting' : 'running',
+      status: kind === 'develop' || kind === 'confirm' || kind === 'custom' ? 'waiting' : 'running',
     });
   }
 
@@ -470,13 +472,14 @@ export class FlowEngine {
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
       if (out.do === 'fix' && block.onFail !== 'stop' && !this.noRepair.has(taskId) &&
-          this.failures({ task: now }, block.kind) <= MAX_STRIKE_RETRIES &&
+          this.failures({ task: now }, block) <= MAX_STRIKE_RETRIES &&
           (this.chatOf(now) || this.builtByCodex(now))) {
         this.sendBack(now, out.text);
         continue;
       }
-      const detail = out.do === 'fix' && out.detail ? `${out.summary}：\n${out.detail}` : out.summary;
-      this.stopLane(now, detail, { ...(out.do === 'stop' ? out : {}), payload: { ...(out.do === 'stop' ? out.payload : {}), block: block.kind } });
+      const what = block.kind === 'custom' ? `「${blockLabel(block)}」没有通过：${out.summary}` : out.summary;
+      const detail = out.do === 'fix' && out.detail ? `${what}：\n${out.detail}` : what;
+      this.stopLane(now, detail, { ...(out.do === 'stop' ? out : {}), payload: { ...(out.do === 'stop' ? out.payload : {}), block: block.kind, ...(block.kind === 'custom' && this.store.getRun(run.id)?.log_ref ? { runId: run.id } : {}) } });
       return;
     }
   }
@@ -499,10 +502,11 @@ export class FlowEngine {
       const at = train.block_index!;
       const block = this.trainBlocks(train)[at];
       if (at === 0 && !leaving && this.trainMerges(train)) await syncTrainPullRequest(this, project, train);
-      if (block.kind === 'merge' || block.kind === 'release') {
+      const confirmAt = this.trainBlocks(train).findIndex((x) => x.kind === 'confirm');
+      if (block.kind === 'merge' || block.kind === 'release' || (block.kind === 'custom' && confirmAt >= 0 && at > confirmAt)) {
         // Nothing gets here unasked, whatever happened to the cards in between.
         if (!this.confirmed(train)) {
-          this.setTrain(trainId, { block_index: this.trainBlocks(train).findIndex((x) => x.kind === 'confirm') });
+          this.setTrain(trainId, { block_index: confirmAt });
           continue;
         }
         if (train.status !== 'verifying' && train.status !== 'merged') train = this.setTrain(trainId, { status: 'verifying' });
@@ -525,11 +529,11 @@ export class FlowEngine {
         continue;
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
-      if (out.do === 'fix' && block.onFail !== 'stop' && this.failures({ train: now }, block.kind) <= MAX_STRIKE_RETRIES &&
+      if (out.do === 'fix' && block.onFail !== 'stop' && this.failures({ train: now }, block) <= MAX_STRIKE_RETRIES &&
           this.fixTrain(now, `修复「${now.name}」：${out.summary}`.slice(0, 200), out.text)) return;
       const stop = out.do === 'stop' ? out : undefined;
       this.ask(stop?.reason ?? 'confirm_departure', stop?.title ?? `「${now.name}」停下了：${out.summary}`.slice(0, 200), { train: now },
-        { stopped: true, detail: out.summary, ...stop?.payload });
+        { stopped: true, detail: out.do === 'fix' && out.detail ? `${out.summary}\n${out.detail}` : out.summary, ...stop?.payload });
       // Not out yet: a lane that repairs it may still board, and leaving is asked for again.
       if (!stop?.reason && now.status === 'verifying' && !now.merged_sha) {
         this.withdrawConfirm(now);

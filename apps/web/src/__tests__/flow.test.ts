@@ -180,13 +180,15 @@ describe('pipeline editing', () => {
         const next = { ...p, [column]: addBlock(column, p[column], kind) };
         // Merging into the train is only right together with a merge of the train.
         if (p.id === 'builtin:project_train' && kind === 'merge') continue;
+        // A step of one's own still has to be filled in; its place is right already.
+        for (const b of next[column]) if (b.kind === 'custom') Object.assign(b, { name: '测', command: 'x' });
         expect([p.id, column, kind, validatePipeline(next)]).toEqual([p.id, column, kind, []]);
       }
     }
   });
-  it('allows one of each except checks and reviews', () => {
+  it('allows one of each except checks, reviews and steps of one\'s own', () => {
     const { lane } = BUILTIN_PIPELINES[0];
-    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['check', 'review']);
+    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['check', 'review', 'custom']);
     expect(canAdd('lane', [], 'release')).toBe(false);
   });
   it('moves without changing the list it was given', () => {

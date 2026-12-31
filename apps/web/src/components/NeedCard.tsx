@@ -90,7 +90,8 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
     {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看日志</button>}
   </>;
   else if (reason === 'local_changes' && trainId && needScope(need) === 'train') actions = button('重试', () => depart(trainId), true);
-  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) actions = <>{button('重试', async () => { for (const id of needTasks(need)) await retryLane(id); }, true, '正在重试')}{payload.block === 'review' && button('不处理，继续', () => skipReview(taskId))}{chat}</>;
+  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) actions = <>{button('重试', async () => { for (const id of needTasks(need)) await retryLane(id); }, true, '正在重试')}{payload.block === 'review' && button('不处理，继续', () => skipReview(taskId))}
+    {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看输出</button>}{chat}</>;
   else if (need.kind === 'review') actions = <>{button('确认', () => resolveNeedsYou(need.id, { decision: 'accept' }), true)}{chat}{ignore}</>;
   else actions = <>
     {prUrl && <a className="btn primary" href={prUrl} target="_blank" rel="noreferrer">打开 PR</a>}

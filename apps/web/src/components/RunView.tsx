@@ -22,7 +22,7 @@ export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone
 
 /** The same block can run for a lane and again for the whole train. */
 export const runTitle = (run: Run) =>
-  (run.block ? (run.train_id && !run.task_id ? '班车' : '') + BLOCK_INFO[run.block].label : run.title || '子任务');
+  (run.block ? (run.train_id && !run.task_id ? '班车' : '') + (run.block === 'custom' ? run.title : BLOCK_INFO[run.block].label) : run.title || '子任务');
 
 export function RunMeta({ run }: { run: Run }) {
   const tokens = runTokens(run);

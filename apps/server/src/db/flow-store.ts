@@ -28,7 +28,7 @@ const ITEM_COLUMNS = ['title', 'accept', 'session_id', 'task_id', 'train_id', 's
   'commit_sha', 'seen_at', 'closed_at'] as const;
 const PR_COLUMNS = ['title', 'body', 'head_branch', 'base_branch', 'state', 'head_sha', 'merge_sha', 'pushed_sha',
   'remote_url', 'remote_number', 'sync_error', 'merged_at', 'task_id', 'train_id'] as const;
-const RUN_COLUMNS = ['session_id', 'task_id', 'train_id', 'agent', 'model', 'title', 'status', 'summary', 'log_ref',
+const RUN_COLUMNS = ['block_id', 'session_id', 'task_id', 'train_id', 'agent', 'model', 'title', 'status', 'summary', 'log_ref',
   'tool_use_id', 'external_id', 'input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens',
   'requests', 'cost_usd', 'before_edit_cost_usd', 'first_edit_at', 'log_bytes', 'started_at', 'ended_at'] as const;
 
@@ -101,6 +101,13 @@ export class FlowStore {
 
   setProjectPipeline(projectId: string, pipelineId: string | null): void {
     this.db.prepare('UPDATE projects SET pipeline_id = ? WHERE id = ?').run(pipelineId, projectId);
+  }
+
+  /** Lanes and trains that started with this pipeline, newest first. */
+  startedWith(pipelineId: string, limit: number): Array<{ kind: 'lane' | 'train'; id: string; at: number }> {
+    return this.rows(`SELECT 'lane' AS kind, id, updated_at AS at FROM tasks WHERE json_extract(pipeline_json, '$.id') = ?1
+      UNION ALL SELECT 'train', id, updated_at FROM trains WHERE block_index IS NOT NULL AND json_extract(pipeline_json, '$.id') = ?1
+      ORDER BY at DESC LIMIT ?2`, [pipelineId, limit]);
   }
 
   // ---- Lanes and trains: position in the pipeline ----

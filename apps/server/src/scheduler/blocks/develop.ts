@@ -36,7 +36,7 @@ async function settleLane(e: FlowEngine, { project, task }: LaneStep, manual = f
   const o = e.git(project); const dir = task.worktree_path;
   const base = await laneBase(e, project, task);
   const claimed = now.filter((x) => x.status !== 'blocked' && x.verify);
-  const first = !manual && e.failures({ task }, 'develop') === 0;
+  const first = !manual && e.failures({ task }, { kind: 'develop' }) === 0;
   const ask = (list: Array<{ item: Item; note: string }>): Outcome => ({
     do: 'fix', summary: `${now.length - list.length}/${now.length} 项完成，其余的再问一次`,
     text: buildLaneContinuePrompt({ ...e.brief(task), items: list.map((x) => ({ number: x.item.number, title: x.item.title, accept: [], note: x.note })) }),
