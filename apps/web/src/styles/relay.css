@@ -2976,6 +2976,7 @@ label.field > * {
 /* ---- Reports of the checks ---- */
 .art-row.is-fail .art { border-color: #efc4c7; background: #fff6f6; box-shadow: inset 3px 0 0 var(--red); }
 .art time { margin-left: auto; flex: none; }
+.insbody > .backlink { align-self: flex-start; }
 .report-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 0; font-size: 14px; }
 
 /* ---- Progress beside the chat: pages opened there use its width ---- */
