@@ -7,6 +7,7 @@ import {
   upsertPullRequest, type RemotePullRequest,
 } from '../../git/index.js';
 import { errorText, type FlowEngine } from '../engine.js';
+import { landReverts } from '../train-manual.js';
 import { laneBase, mainBranch } from './prepare.js';
 import type { LaneBlock } from './types.js';
 
@@ -31,10 +32,10 @@ export async function recordLanePullRequest(e: FlowEngine, project: Project, tas
     items: e.laneItems(task).filter((x) => x.status !== 'blocked'), roots, issues: issuesOf(task), report: task.gate_report,
     changes: [...subjects, ...await changedFiles(e, project, from, head)],
   });
-  const patch = { title: publicText(task.title, roots).slice(0, 200), body, head_branch: task.branch_name!, base_branch: base, head_sha: head };
+  const patch = { title: publicText(task.title, roots).slice(0, 200), body, head_branch: task.branch_name!, base_branch: base, head_sha: head, train_id: task.train_id };
   const known = e.lanePullRequest(task);
   if (known) return e.setPullRequest(known.id, patch);
-  const pr = e.store.createPullRequest({ project_id: project.id, kind: 'lane', task_id: task.id, train_id: task.train_id, ...patch });
+  const pr = e.store.createPullRequest({ project_id: project.id, kind: 'lane', task_id: task.id, ...patch });
   e.ctx.sse.broadcast({ type: 'pull_request', data: pr });
   return pr;
 }
@@ -177,6 +178,8 @@ export async function landLane(e: FlowEngine, project: Project, task: Task, sha:
 
 /** What the train carries is in the main branch, whoever merged it. */
 export async function landTrain(e: FlowEngine, project: Project, train: Train, sha: string): Promise<Train> {
+  // First, because a train that has its commit is not landed again after a restart.
+  landReverts(e, train);
   const now = e.setTrain(train.id, { merged_sha: sha, status: 'merged' });
   const pr = e.trainPullRequest(now) ?? await recordTrainPullRequest(e, project, now);
   e.setPullRequest(pr.id, { state: 'merged', merge_sha: sha, merged_at: Date.now(), sync_error: null });

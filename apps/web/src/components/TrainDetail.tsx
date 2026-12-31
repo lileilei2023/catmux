@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { TrainDetail as Detail, TrainLane } from '@relay/shared';
+import type { TrainDetail as Detail, TrainLane, TrainManual } from '@relay/shared';
+import { apiClient } from '../api/client';
 import { depart, getTrain } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -8,7 +9,7 @@ import { buildTrainTimeline } from '../utils/timeline';
 import { CHECK } from './DepartureCard';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
-import { PullRequestRow, Row } from './ItemDetail';
+import { Overlay, PullRequestRow, Row } from './ItemDetail';
 import { ItemStatusIcon } from './ItemRow';
 import { agentText } from './RunView';
 import { NeedCard } from './NeedCard';
@@ -33,10 +34,69 @@ export const costText = (x: { cost_usd: number | null; tokens: number }) =>
 
 export const shortSha = (sha: string) => sha.slice(0, 7);
 
-function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onChanged: () => void }) {
+type Manual = { kind: 'eject' | 'cancel' | 'revert'; taskId?: string };
+
+const MANUAL: Record<Manual['kind'], { title: string; confirm: string; done: string; text: (branch: string) => string }> = {
+  eject: { title: '移出这条 lane？', confirm: '移出', done: '已移出，班车会重新检查',
+    text: () => '班车分支上会去掉它的改动，其他 lane 不受影响。移出后班车要重新检查，并重新等你确认发车。它的代码会留着，之后可以再上车。' },
+  cancel: { title: '取消整趟班车？', confirm: '取消班车', done: '班车已取消',
+    text: branch => `不会合进 ${branch}，没合并的班车 PR 会关闭，分支留着。车上的需求可以之后再上别的班车。` },
+  revert: { title: '撤回这些改动？', confirm: '生成撤回', done: '已生成撤回',
+    text: branch => `会生成一条反向改动，和其他需求一样检查、上车，等你确认后才合进 ${branch}。不改写主干历史，也不会自动发布。撤回代码后仍需重新发布，才会影响线上。` },
+};
+
+/** Says what will be affected before anything is done, and why not when it cannot be. */
+function ManualDialog({ trainId, branch, on, onClose, onDone }: { trainId: string; branch: string; on: Manual; onClose: () => void; onDone: () => void }) {
+  const { openItem, showToast } = useRelay();
+  const [plan, setPlan] = useState<TrainManual | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const info = MANUAL[on.kind];
+  useEffect(() => { apiClient.getTrainManual(trainId).then(setPlan, err => setError(errorText(err))); }, [trainId]);
+
+  const reverts = on.kind === 'revert';
+  const chosen = plan?.lanes.filter(x => !on.taskId || x.task_id === on.taskId) ?? [];
+  const lanes = chosen.filter(x => !reverts || !x.reverted);
+  const before = reverts ? chosen.find(x => x.reverted)?.reverted : null;
+  const problem = plan && ((reverts ? plan.kept : plan.fixed) ?? (before && !lanes.length ? `已经在撤回了，见需求 #${before.number}` : null) ?? (on.taskId && !lanes.length ? '这条 lane 已经不在车上了' : null));
+  async function go() {
+    setBusy(true); setError(null);
+    try {
+      if (reverts) {
+        const made = await apiClient.revertTrain(trainId, on.taskId);
+        showToast(made.existing ? `已经在撤回了：#${made.item.number}` : `${info.done}：#${made.item.number}`);
+      } else {
+        await (on.kind === 'eject' ? apiClient.ejectLane(trainId, on.taskId!) : apiClient.cancelTrain(trainId));
+        showToast(info.done);
+      }
+      onDone();
+    } catch (err) { setError(errorText(err)); setBusy(false); }
+  }
+  return <Overlay title={info.title} onClose={() => { if (!busy) onClose(); }}><div className="stack">
+    {!plan && !error && <p className="small">正在读取…</p>}
+    {problem && <p className="notice">{problem}</p>}
+    {problem && before && <button type="button" className="textbtn" onClick={() => openItem(before.id)}>看撤回需求 #{before.number}</button>}
+    {plan && !problem && <>
+      <p>{info.text(branch)}</p>
+      <div><b>受影响的需求</b>
+        <ul className="plainlist">{lanes.flatMap(lane => lane.items).map(item => <li key={item.id}>#{item.number} {item.title}</li>)}</ul>
+        {!lanes.some(x => x.items.length) && <p className="small">没有需求</p>}</div>
+      {reverts && <div><b>将撤回的提交</b>
+        <ul className="plainlist">{lanes.flatMap(lane => lane.commits).map(x => <li key={x.sha}><code title={x.sha}>{shortSha(x.sha)}</code> {x.subject}</li>)}</ul></div>}
+      {before && <p className="small">其余的已经在撤回了，见需求 #{before.number}。</p>}
+    </>}
+    {error && <p className="notice err" role="alert">{error}</p>}
+    <div className="actions">
+      <button type="button" className="btn" disabled={busy} onClick={onClose}>返回</button>
+      {plan && !problem && <button type="button" className="btn danger-solid" disabled={busy} onClick={() => void go()}>{busy ? '处理中…' : info.confirm}</button>}
+    </div>
+  </div></Overlay>;
+}
+
+function Lane({ lane, only, cancelled, onChanged, onEject, onRevert }: { lane: TrainLane; only: boolean; cancelled: boolean; onChanged: () => void; onEject?: () => void; onRevert?: () => void }) {
   const { openItem, openRun, selectSession, sessions } = useRelay();
   const { builder } = lane;
-  const state = LANE_STATE[lane.state];
+  const state = cancelled ? { label: '随班车取消', cls: '' } : LANE_STATE[lane.state];
   return <li className="train-lane">
     <div className="row wrap">
       <b>{only ? '改动' : `lane ${lane.key}`}</b>
@@ -44,6 +104,8 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
       <Stages stages={lane.stages} small />
       {lane.session_id && sessions.some(s => s.id === lane.session_id) &&
         <button type="button" className="textbtn push" onClick={() => selectSession(lane.session_id!, true)}>打开对话</button>}
+      {lane.state === 'aboard' && onEject && <button type="button" className="textbtn red" onClick={onEject}>移出</button>}
+      {lane.state === 'aboard' && onRevert && <button type="button" className="textbtn red" onClick={onRevert}>撤回</button>}
     </div>
     {builder && <p className="small row wrap">{[agentText(builder.agent, builder.model), costText(builder)].filter(Boolean).join(' · ')}
       {builder.run_id && <button type="button" className="textbtn" onClick={() => openRun(builder.run_id!)}>看过程</button>}</p>}
@@ -58,9 +120,10 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
 
 /** One train from its first lane to its release: where it is, what is on it, and everything that happened. */
 export function TrainDetail({ trainId, back }: { trainId: string; back: string }) {
-  const { closeDetail, flowVersion, mergeRuns, openPromptDialog, projects, needsYou, showToast } = useRelay();
+  const { closeDetail, flowVersion, mergeRuns, openPromptDialog, projects, needsYou, reloadHome, showToast } = useRelay();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [manual, setManual] = useState<Manual | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -88,6 +151,8 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
   const project = projects.find(p => p.id === train.project_id);
   const needs = detail.needs.map(n => needsYou.find(x => x.id === n.id) ?? n).filter(n => n.status === 'pending');
   const count = lanes.reduce((n, lane) => n + lane.items.length, 0);
+  const over = detail.phase === 'done' || detail.phase === 'cancelled';
+  const open = !over && !train.merged_sha;
   const facts = [
     project?.name, `流水线「${detail.pipeline}」`, `${formatWhen(train.created_at)} 开始`,
     detail.ended_at && `历时 ${formatDuration(detail.ended_at - train.created_at)}`, costText(usage),
@@ -108,9 +173,15 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
     {needs.map(need => <div key={need.id} className="need-block is-own"><b className="need-title">{need.title}</b><NeedCard need={need} /></div>)}
 
     <section className="home-section"><h3>车上的需求<span>{count}</span></h3>
-      {lanes.length ? <ul className="plainlist">{lanes.map(lane => <Lane key={lane.task_id} lane={lane} only={lanes.length === 1} onChanged={() => void load()} />)}</ul>
+      {lanes.length ? <ul className="plainlist">{lanes.map(lane => <Lane key={lane.task_id} lane={lane} only={lanes.length === 1} cancelled={detail.phase === 'cancelled'} onChanged={() => void load()}
+        {...(open ? { onEject: () => setManual({ kind: 'eject', taskId: lane.task_id }) } : {})}
+        {...(train.merged_sha && lanes.length > 1 ? { onRevert: () => setManual({ kind: 'revert', taskId: lane.task_id }) } : {})} />)}</ul>
         : <p className="small">还没有东西上车。</p>}
+      {open && <button type="button" className="textbtn red" onClick={() => setManual({ kind: 'cancel' })}>取消整趟班车</button>}
+      {train.merged_sha && <button type="button" className="textbtn red" onClick={() => setManual({ kind: 'revert' })}>撤回整趟班车</button>}
+      {train.merged_sha && !over && <p className="small">已经合进 {train.base_branch}，不能再移出或取消，可以撤回。</p>}
     </section>
+    {manual && <ManualDialog trainId={trainId} branch={train.base_branch} on={manual} onClose={() => setManual(null)} onDone={() => { setManual(null); void load(); void reloadHome(); }} />}
 
     <section className="home-section"><h3>结果</h3>
       <dl className="facts">

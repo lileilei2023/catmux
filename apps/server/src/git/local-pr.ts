@@ -22,6 +22,14 @@ export async function trialMerge(cwd: string, ours: string, theirs: string, opts
   throw new Error(`试合并失败：${(res.stderr || res.stdout).trim().slice(-400)}`);
 }
 
+/** Make the step from one state to another on top of a third one. In the object store only. */
+export async function transplant(cwd: string, from: string, to: string, onto: string, opts: Opts = {}): Promise<TrialMerge> {
+  // A common root made for the occasion gives the merge the base we want, also with a git that has no --merge-base.
+  const root = await commitTree(cwd, await treeOf(cwd, from, opts), [], 'from', opts);
+  const [ours, theirs] = [await commitTree(cwd, await treeOf(cwd, onto, opts), [root], 'onto', opts), await commitTree(cwd, await treeOf(cwd, to, opts), [root], 'to', opts)];
+  return trialMerge(cwd, ours, theirs, opts);
+}
+
 export async function commitTree(cwd: string, tree: string, parents: string[], message: string, opts: Opts = {}): Promise<string> {
   const identity = await getFallbackIdentityArgs(cwd, opts);
   return (await execGitOrThrow(cwd, [...identity, 'commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', message], opts)).trim();

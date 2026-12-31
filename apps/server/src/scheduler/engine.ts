@@ -53,6 +53,7 @@ import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
 import { noticeMerged } from './reconcile.js';
 import { aboutLane } from './lane-name.js';
+import { asksAgain } from './train-manual.js';
 
 /** Lanes the engine keeps moving; any other status waits for a person or is over. */
 const LIVE: ReadonlySet<TaskStatus> = new Set(['ready', 'running', 'verifying', 'repairing']);
@@ -416,7 +417,7 @@ export class FlowEngine {
       ?? (lane ? this.pipelineOf(lane) : null)
       ?? this.store.pinnedPipeline('trains', train.id)
       ?? this.store.pipelineFor(this.project(train.project_id));
-    return train.express ? withConfirm(own) : own;
+    return train.express || asksAgain(this, train) ? withConfirm(own) : own;
   }
 
   trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }
@@ -609,9 +610,11 @@ export class FlowEngine {
       const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId), run, { train });
       if (!out || this.stopped) return;
       const now = this.db.getTrain(trainId);
-      if (!now) return;
+      if (!now || now.status === 'aborted') return;
       if (out.do === 'wait') return;
       if (out.do === 'again') continue;
+      // What it carries was changed by hand meanwhile: this result is about something else.
+      if (this.store.getRun(run.id)?.status === 'interrupted') continue;
       if (now.block_index !== at) { this.setRun(run.id, { status: 'interrupted' }); continue; }
       if (out.do === 'next') {
         this.setRun(run.id, { status: out.skipped ? 'skipped' : 'passed', summary: out.summary });

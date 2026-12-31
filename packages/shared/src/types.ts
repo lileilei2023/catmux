@@ -513,6 +513,10 @@ export interface TaskContext {
   handover?: string;
   /** Started by a rule while nobody was there; needs an API key. */
   auto?: boolean;
+  /** Taken off a train: its work waits on `branch_name`, made anew at this commit, until it is sent on again. */
+  returned?: { head: string };
+  /** Takes back what these lanes of a merged train did; `head` is the commit Relay made for it. */
+  revert?: { train_id: string; task_ids: string[]; head: string };
 }
 
 export interface Task {
