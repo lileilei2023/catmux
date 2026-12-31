@@ -81,6 +81,7 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         'departure_runs',
         'departures',
         'events',
+        'item_log',
         'items',
         'needs_you',
         'outbox',

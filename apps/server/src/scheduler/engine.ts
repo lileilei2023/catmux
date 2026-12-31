@@ -3,6 +3,7 @@
 // (block_index, runs, outbox), so a restart goes on from the same block.
 
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   BLOCK_INFO,
   blockLabel,
@@ -30,6 +31,7 @@ import {
   type ReviewResult,
   type Run,
   type Session,
+  type SseEnvelope,
   type Task,
   type TaskContext,
   type TaskStatus,
@@ -37,10 +39,11 @@ import {
 } from '@relay/shared';
 import type { OutboxEntry } from '../db/flow-store.js';
 import { runVerificationGate } from '../gate/index.js';
-import { execCommand, execGit, githubAccess, type CommandRunner, type GitHubAccess } from '../git/index.js';
+import { execCommand, execGit, execGitOrThrow, githubAccess, networkTrouble, revParse, type CommandRunner, type GitHubAccess } from '../git/index.js';
 import { projectRunner, remoteGate } from '../git/remote.js';
 import type { RouteContext } from '../routes/context.js';
 import { hostExec, type HostExec } from '../runners/detached.js';
+import { shellQuoteRemotePath } from '../runners/remote/ssh-control.js';
 import { codexProblem, pollCodex, startCodex } from '../runners/codex-exec.js';
 import { laneUsage } from '../usage/items.js';
 import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
@@ -51,7 +54,8 @@ import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { inPool } from './issues.js';
 import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
-import { noticeMerged } from './reconcile.js';
+import { laneBase } from './blocks/prepare.js';
+import { History, noticeMerged, onMain } from './reconcile.js';
 import { aboutLane } from './lane-name.js';
 import { asksAgain } from './train-manual.js';
 
@@ -63,6 +67,11 @@ const CHECK_TIMEOUT_MS = 10 * 60_000;
 const OFFLINE_RETRY_MS = 30_000;
 /** A connection that is gone for longer than this is worth telling someone. */
 const OFFLINE_TELL_MS = 5 * 60_000;
+/** A step that keeps failing on the network is handed to a person after this long. */
+const NETWORK_GIVE_UP_MS = 30 * 60_000;
+/** A chat that says nothing for this long after its commits has finished them. */
+const QUIET_DONE_MS = 60_000;
+const QUIET_ASK_MS = 10 * 60_000;
 /** A background reviewer may only just have been started when the turn ends. */
 const REVIEW_GRACE_MS = 60_000;
 
@@ -78,10 +87,18 @@ export interface FlowEngineOptions {
   pollJobsMs?: number;
   offlineRetryMs?: number;
   offlineTellMs?: number;
+  /** How often to check whether an existing execution has been removed. */
+  pollExecutionsMs?: number;
 }
 
 /** The executor cannot be reached right now; what runs there goes on. */
 export class HostOfflineError extends Error {}
+
+/** ssh repeats the whole command in its complaint; only the line that says why is of use. */
+function offlineReason(stderr: string): string {
+  const line = stderr.split('\n').map((x) => x.trim()).filter((x) => /^(ssh:|kex_|connection |client_loop|mux_client|host key|permission denied)/i.test(x) && x.length < 200).at(-1);
+  return `连不上执行机${line ? `：${line}` : ''}`;
+}
 
 export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 1200);
 export const enabled = (blocks: PipelineBlock[]): PipelineBlock[] => blocks.filter((x) => x.on);
@@ -121,7 +138,12 @@ export class FlowEngine {
   /** Chats a message was just handed to, before the CLI reports that it is busy. */
   private readonly justSent = new Map<string, number>();
   private readonly atTurnEnd = new Map<string, Set<string>>();
+  /** Lanes whose chat stands still without having reported them, and since when. */
+  private readonly quiet = new Map<string, { since: number; head?: string; told?: boolean }>();
   private readonly reviews = new Map<string, ReviewResult>();
+  private readonly execution = new AsyncLocalStorage<{ taskId: string; runId: string }>();
+  private changes: SseEnvelope[] | null = null;
+  private afterChange: Array<() => void> = [];
   /** Lanes whose turn ended with only part of their requirements reported. */
   public readonly partial = new Set<string>();
   /** Set while a person asked to check a lane by hand. */
@@ -150,7 +172,13 @@ export class FlowEngine {
   start(): void {
     this.migrate();
     for (const task of this.db.listTasks()) {
-      if (task.block_index != null && LIVE.has(task.status)) this.resumeLane(task);
+      if (task.block_index != null && LIVE.has(task.status)) {
+        void this.reconcileExecution(task).then((gone) => {
+          if (gone || this.stopped) return;
+          const current = this.db.getTask(task.id);
+          if (current && LIVE.has(current.status)) this.resumeLane(current);
+        });
+      }
       // Boarded, but Relay went away before it wrote that on the requirements.
       if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
     }
@@ -161,6 +189,9 @@ export class FlowEngine {
       await pollPullRequests(this);
       await noticeMerged(this, branches);
     });
+    void this.reconcileExecutions().catch((err) => console.warn('[relay-server] execution reconciliation:', err));
+    this.every(this.options.pollExecutionsMs ?? 15_000, () => this.reconcileExecutions());
+    this.every(this.options.pollExecutionsMs ?? 15_000, () => this.noticeQuiet());
   }
 
   async stop(): Promise<void> {
@@ -232,10 +263,57 @@ export class FlowEngine {
 
   // ---- Records: every change is broadcast ----
 
+  private emit(event: SseEnvelope): void {
+    if (this.changes) this.changes.push(event);
+    else this.ctx.sse.broadcast(event);
+  }
+
+  private afterCommit(effect: () => void): void {
+    if (this.changes) this.afterChange.push(effect);
+    else effect();
+  }
+
+  private commitChanges<T>(work: () => T): T {
+    if (this.changes) return work();
+    const changes: SseEnvelope[] = [];
+    this.changes = changes;
+    this.afterChange = [];
+    let committed = false;
+    try {
+      const result = this.store.atomic(work);
+      committed = true;
+      return result;
+    } finally {
+      const effects = this.afterChange;
+      this.changes = null;
+      this.afterChange = [];
+      if (committed) {
+        this.execution.exit(() => {
+          for (const event of changes) this.ctx.sse.broadcast(event);
+          for (const effect of effects) effect();
+        });
+      }
+    }
+  }
+
+  ownsExecution(taskIds: string[]): boolean {
+    return taskIds.every((id) => LIVE.has(this.db.getTask(id)?.status ?? 'interrupted'));
+  }
+
+  private assertCurrentExecution(): void {
+    const execution = this.execution.getStore();
+    if (!execution || this.changes) return;
+    if (!this.db.getTask(execution.taskId) || this.store.getRun(execution.runId)?.status === 'interrupted') {
+      throw new Error('任务已退出，这次运行的结果不再适用');
+    }
+  }
+
   setTask(id: string, patch: Partial<Task>): Task {
+    this.assertCurrentExecution();
     if ('block_index' in patch || 'batch_id' in patch || 'lane_key' in patch) this.store.setLane(id, patch);
-    const data = this.db.updateTask(id, patch)!;
-    this.ctx.sse.broadcast({ type: 'task', data });
+    const data = this.db.updateTask(id, patch);
+    if (!data) throw new Error('任务已退出');
+    this.emit({ type: 'task', data });
     return data;
   }
 
@@ -248,11 +326,12 @@ export class FlowEngine {
 
   /** Unchanged values are not written, so the "new" dot means real news. */
   setItem(id: string, patch: Partial<Item>): Item {
+    this.assertCurrentExecution();
     const old = this.store.getItem(id)!;
     const changed = Object.entries(patch).filter(([k, v]) => JSON.stringify(old[k as keyof Item]) !== JSON.stringify(v));
     if (!changed.length) return old;
     const data = this.store.updateItem(id, Object.fromEntries(changed))!;
-    this.ctx.sse.broadcast({ type: 'item', data });
+    this.emit({ type: 'item', data });
     return data;
   }
 
@@ -263,15 +342,19 @@ export class FlowEngine {
   }
 
   createRun(input: Parameters<RouteContext['db']['flow']['createRun']>[0]): Run {
+    this.assertCurrentExecution();
     const data = this.store.createRun(input);
     this.ctx.sse.broadcast({ type: 'run', data });
     return data;
   }
 
   setRun(id: string, patch: Partial<Run>): Run {
+    this.assertCurrentExecution();
+    const current = this.store.getRun(id)!;
+    if (current.status === 'interrupted' && current.ended_at !== null) return current;
     const over = patch.status && !['running', 'waiting'].includes(patch.status);
     const data = this.store.updateRun(id, { ...patch, ...(over ? { ended_at: Date.now() } : {}) })!;
-    this.ctx.sse.broadcast({ type: 'run', data });
+    this.emit({ type: 'run', data });
     return data;
   }
 
@@ -290,7 +373,7 @@ export class FlowEngine {
   settleCards(match: { taskId?: string; trainId?: string }): void {
     for (const card of this.cards(match)) {
       const data = this.db.resolveNeedsYou(card.id, { decision: 'accept' }, 'resolved');
-      if (data) this.ctx.sse.broadcast({ type: 'needs_you', data });
+      if (data) this.emit({ type: 'needs_you', data });
     }
   }
 
@@ -302,7 +385,7 @@ export class FlowEngine {
       task_id: on.task?.id ?? null, kind: 'blocked', title,
       payload: { reason, ...(on.task ? { taskId: on.task.id } : {}), ...(on.train ? { trainId: on.train.id } : {}), ...payload },
     });
-    this.ctx.sse.broadcast({ type: 'needs_you', data });
+    this.emit({ type: 'needs_you', data });
     return data;
   }
 
@@ -320,7 +403,7 @@ export class FlowEngine {
     if (!base?.remote) return { runner: base };
     const runner: CommandRunner = async (cmd, args, options) => {
       const res = await base(cmd, args, options);
-      if (res.exitCode === 255) throw new HostOfflineError(`连不上执行机：${res.stderr.trim().slice(-200)}`);
+      if (res.exitCode === 255) throw new HostOfflineError(offlineReason(res.stderr));
       return res;
     };
     return { runner: Object.assign(runner, { remote: true }) };
@@ -335,7 +418,7 @@ export class FlowEngine {
     if (!host) return run;
     return async (script, opts) => {
       const res = await run(script, opts);
-      if (res.exitCode === 255) throw new HostOfflineError(`连不上执行机：${res.stderr.trim().slice(-200)}`);
+      if (res.exitCode === 255) throw new HostOfflineError(offlineReason(res.stderr));
       return res;
     };
   }
@@ -348,7 +431,7 @@ export class FlowEngine {
 
   async access(project: Project, fresh = false): Promise<GitHubAccess> {
     const known = this.github.get(project.id);
-    if (!fresh && known && Date.now() - known.at < 5 * 60_000) return known.access;
+    if (!fresh && known && Date.now() - known.at < (known.access.offline ? 10_000 : 5 * 60_000)) return known.access;
     const access = await githubAccess(project.cwd, this.gh(project));
     this.github.set(project.id, { at: Date.now(), access });
     return access;
@@ -540,10 +623,11 @@ export class FlowEngine {
       if (task.status !== status) task = this.setTask(taskId, { status });
       if (block.kind === 'prepare') for (const x of this.laneItems(task)) if (x.status === 'todo') this.setItem(x.id, { status: 'doing' });
       const run = this.openRun({ task }, block);
-      const out = await this.attempt(() => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run }), () => this.kickLane(taskId), run, { task });
+      const out = await this.attempt(() => this.execution.run({ taskId, runId: run.id },
+        () => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run })), () => this.kickLane(taskId), run, { task });
       if (!out || this.stopped) return;
       const now = this.db.getTask(taskId);
-      if (!now) return;
+      if (!now || this.store.getRun(run.id)?.status === 'interrupted' || (!LIVE.has(now.status) && !(out.do === 'next' && out.advanced))) return;
       if (out.do === 'wait') return;
       if (out.do === 'again') continue;
       // Somebody took the lane away from this step while it ran; what it found no longer counts.
@@ -649,7 +733,10 @@ export class FlowEngine {
       return out;
     } catch (err) {
       if (this.stopped) return null;
-      if (err instanceof HostOfflineError) {
+      const since = this.offline.get(run.id)?.since ?? Date.now();
+      // Pushing and merging ask git and GitHub what is there already, so they can simply be done again.
+      const network = (run.block === 'merge' || run.block === 'open_pr') && networkTrouble(errorText(err)) && Date.now() - since < NETWORK_GIVE_UP_MS;
+      if (err instanceof HostOfflineError || network) {
         this.waitOffline(run.id, errorText(err), on);
         this.later(this.options.offlineRetryMs ?? OFFLINE_RETRY_MS, again);
         return null;
@@ -692,9 +779,221 @@ export class FlowEngine {
 
   // ---- Stopping, repairing, retrying ----
 
+  /** How long the lane's chat has stood still without a report. */
+  quietFor(taskId: string): number { const x = this.quiet.get(taskId); return x ? Date.now() - x.since : 0; }
+
+  /**
+   * A chat may finish its work, commit it, and say so only in its own words. The commits name the requirements,
+   * so they count as its report; the lane is still checked like any other. Without commits a person is asked.
+   */
+  async noticeQuiet(): Promise<void> {
+    const waiting = this.db.listTasks().filter((x) => {
+      const chat = this.chatOf(x);
+      return chat && x.block_index != null && LIVE.has(x.status) && this.blockOf(x)?.kind === 'develop' && !this.usesCodex(x)
+        && this.idle(chat) && !chat.active_subagents;
+    });
+    const ids = new Set(waiting.map((x) => x.id));
+    for (const id of this.quiet.keys()) if (!ids.has(id)) this.quiet.delete(id);
+    for (const task of waiting) {
+      if (this.stopped) return;
+      if (this.store.outbox(task.id)) { this.quiet.delete(task.id); void this.flush(task.session_id!); continue; }
+      if (this.accounted(task) || this.cards({ taskId: task.id }).length) continue;
+      const state = this.quiet.get(task.id) ?? { since: Date.now() };
+      this.quiet.set(task.id, state);
+      if (this.quietFor(task.id) < QUIET_DONE_MS) continue;
+      await this.settleQuiet(task, state).catch(() => {});
+    }
+  }
+
+  private async settleQuiet(task: Task, state: { since: number; head?: string; told?: boolean }): Promise<void> {
+    const project = this.project(task.project_id); const o = this.git(project); const dir = task.worktree_path;
+    const silent = this.laneItems(task).filter((x) => x.status !== 'blocked' && !x.verify);
+    if (dir) {
+      const head = await revParse(dir, 'HEAD', o);
+      const dirty = Boolean((await execGitOrThrow(dir, ['status', '--porcelain'], o)).trim());
+      const now = `${head} ${dirty}`;
+      if (head && now !== state.head) {
+        const history = await History.read(dir, [`${await laneBase(this, project, task)}..${head}`], o);
+        const found = silent.map((item) => ({ item, commit: history.of(item.number).commit }));
+        state.head = now;
+        if (!dirty && found.length && found.every((x) => x.commit)) {
+          // Already in the main branch: the regular look at it closes them.
+          if ((await onMain(this, project, head)).there) return;
+          const chat = this.chatOf(this.db.getTask(task.id) ?? task);
+          if (this.stopped || !chat || !this.idle(chat) || this.quiet.get(task.id) !== state) return;
+          for (const { item, commit } of found) this.setItem(item.id, { verify: `对话没有按格式回报，按提交 ${commit!.sha.slice(0, 8)} 认定做完`, note: null });
+          this.note(task.session_id, `lane ${task.lane_key ?? 'A'} 的需求都有提交了，对话没有回报，按提交认定做完，接着检查。`);
+          this.quiet.delete(task.id);
+          void this.kickLane(task.id);
+          return;
+        }
+      }
+      if (head && !dirty && this.quietFor(task.id) >= QUIET_ASK_MS && !state.told && (await onMain(this, project, head)).there && head !== task.base_sha) return;
+    }
+    if (state.told || this.quietFor(task.id) < QUIET_ASK_MS || this.quiet.get(task.id) !== state) return;
+    state.told = true;
+    this.ask('lane_blocked', `对话停下了，还没做完：${task.title}`, { task }, {
+      detail: `对话空闲了 ${Math.round(QUIET_ASK_MS / 60_000)} 分钟以上，这些需求没有回报：${silent.map((x) => `#${x.number}`).join('、')}。点「重试」让它接着做，或在需求详情里标记完成、放回需求池。`,
+      worktreePath: task.worktree_path, branchName: task.branch_name,
+    });
+  }
+
+  /** What a train is waiting for the network with, if it is. */
+  retrying(trainId: string): string | null {
+    for (const [id, x] of this.offline) { const run = this.store.getRun(id); if (run?.train_id === trainId && !run.task_id) return x.summary; }
+    return null;
+  }
+
+  /** Only an affirmative answer from the execution host is evidence of loss.
+   * A removed worktree cannot be resumed in place, whatever the CLI did. */
+  private async checkWorktree(task: Task): Promise<boolean> {
+    if (!task.worktree_path || task.status === 'done' || ABOARD.has(task.status) || task.status === 'backlog') return false;
+    if (this.lanePullRequest(task)?.state === 'merged') return false;
+    try {
+      const project = this.project(task.project_id);
+      const exec = this.exec({ ...project, remote_host_id: task.context ? task.context.remoteHostId : project.remote_host_id });
+      const result = await exec(`cd ${shellQuoteRemotePath(task.context?.cwd ?? project.cwd)} || exit 3
+[ -r . ] && [ -x . ] || exit 3
+P=${shellQuoteRemotePath(task.worktree_path)}
+# A dangling symlink is not a worktree, but neither is an unreadable parent proof of loss.
+while [ ! -e "$P" ] && [ ! -L "$P" ]; do
+  Q=$(dirname "$P"); [ "$Q" != "$P" ] || exit 3
+  if [ -e "$Q" ] || [ -L "$Q" ]; then
+    [ -d "$Q" ] && [ -x "$Q" ] && [ -r "$Q" ] || exit 3
+    echo @removed; exit 0
+  fi
+  P=$Q
+done`, { timeoutMs: 5_000 });
+      if (result.exitCode !== 0 || result.stdout.trim() !== '@removed' || this.stopped) return false;
+      const current = this.db.getTask(task.id);
+      return !!current && current.worktree_path === task.worktree_path && this.abandonLostTask(current.id);
+    } catch { return false; }
+  }
+
+  abandonLostTask(taskId: string): boolean {
+    const task = this.db.getTask(taskId);
+    if (!task || task.status === 'done' || ABOARD.has(task.status) || this.lanePullRequest(task)?.state === 'merged') return false;
+    return this.abandonTask(taskId);
+  }
+
+  private async reconcileExecution(task: Task): Promise<boolean> {
+    // A missing local session record is definitive, unlike a network error or
+    // a missing transcript. Independent jobs can finish without their chats.
+    if (task.session_id && !this.db.getSession(task.session_id) && !this.usesCodex(task)
+      && (task.block_index == null || this.blockOf(task)?.kind === 'develop')) {
+      if (this.abandonLostTask(task.id)) return true;
+    }
+    return this.checkWorktree(task);
+  }
+
+  async reconcileExecutions(): Promise<void> {
+    for (const task of this.db.listTasks()) {
+      if (this.stopped) return;
+      await this.reconcileExecution(task);
+    }
+    if (this.stopped) return;
+    const ids = new Set(this.db.listTasks().map((task) => task.id));
+    const missing = new Set(this.store.listItems().flatMap((item) => item.task_id && !ids.has(item.task_id) ? [item.task_id] : []));
+    for (const taskId of missing) {
+      const items = this.store.listItems({ taskId });
+      if (!items.some((item) => ['todo', 'doing', 'blocked'].includes(item.status))) continue;
+      if (items.some((item) => item.status === 'ready' || (item.train_id && this.db.getTrain(item.train_id)?.merged_sha)) ||
+          this.store.listPullRequests({ taskId }).some((pr) => pr.state === 'merged')) continue;
+      this.commitChanges(() => {
+        for (const item of items) {
+          if (!['todo', 'doing', 'blocked'].includes(item.status)) continue;
+          this.setItem(item.id, { task_id: null, train_id: null, status: 'todo', note: null, verify: null, commit_sha: null });
+        }
+        this.finishExecution(taskId, '执行记录已删除', true);
+        for (const data of this.db.unlinkDeletedTask(taskId)) this.emit({ type: 'session', data });
+        this.emit({ type: 'task_deleted', data: { id: taskId } });
+      });
+    }
+  }
+
+  /** Discard the execution, not its requirements or anything on disk. */
+  abandonTask(taskId: string): boolean {
+    return this.commitChanges(() => this.abandonTaskRecord(taskId));
+  }
+
+  private abandonTaskRecord(taskId: string): boolean {
+    const task = this.db.getTask(taskId);
+    if (!task) return false;
+    if (ABOARD.has(task.status) || this.lanePullRequest(task)?.state === 'merged') return false;
+    const protectedLane = task.status === 'done';
+    const issueSources = new Map<number, string>();
+    for (const child of task.context?.issueNumbers ? this.db.listTasks({ projectId: task.project_id }) : []) {
+      if (child.parent_task_id !== task.id) continue;
+      this.setTask(child.id, { parent_task_id: null, status: protectedLane || child.status === 'done' ? 'done' : 'backlog' });
+      if (child.github_issue_num && child.status !== 'done') issueSources.set(child.github_issue_num, child.id);
+    }
+    if (!protectedLane) {
+      for (const item of this.laneItems(task)) {
+        if (item.status === 'done' || item.status === 'ready') continue;
+        this.setItem(item.id, { task_id: issueSources.get(item.issue_number ?? 0) ?? null, train_id: null, status: 'todo', note: null, verify: null, commit_sha: null });
+      }
+    }
+    this.finishExecution(task.id, '执行已放弃', true);
+    if (!this.db.deleteTask(task.id)) throw new Error('任务没有删除');
+    for (const data of this.db.unlinkDeletedTask(task.id)) this.emit({ type: 'session', data });
+    this.emit({ type: 'task_deleted', data: { id: task.id } });
+    if (task.train_id) this.afterCommit(() => { void this.kickTrain(task.train_id!); });
+    return true;
+  }
+
+  /** Clear execution-specific records. A shared outbound message is rebuilt for
+   * other still-active lanes; unrelated chat drafts stay in the transport queue. */
+  private finishExecution(taskId: string, summary: string, gone: boolean): void {
+    const task = this.db.getTask(taskId);
+    this.store.setOutbox(taskId, null);
+    for (const id of this.db.removeTaskMessages(taskId)) {
+      const other = this.db.getTask(id);
+      if (!other?.session_id || !LIVE.has(other.status) || this.store.outbox(id)) continue;
+      this.store.setOutbox(id, { kind: 'brief' });
+      const run = this.store.listRuns({ taskId: id, status: 'running' }).find((x) => x.kind === 'block' && x.block === 'develop');
+      if (run) this.setRun(run.id, { status: 'waiting' });
+      this.afterCommit(() => { void this.flush(other.session_id!); });
+    }
+    const runs = this.store.listRuns({ taskId }).filter((run) => run.status === 'running' || run.status === 'waiting');
+    for (const run of runs) {
+      this.setRun(run.id, { status: 'interrupted', summary });
+      this.afterCommit(() => { this.offline.delete(run.id); });
+    }
+    for (const card of this.db.listNeedsYou({ status: 'pending' })) {
+      const applies = card.task_id === taskId || card.payload.taskId === taskId
+        || (Array.isArray(card.payload.taskIds) && card.payload.taskIds.includes(taskId));
+      if (!applies) continue;
+      const others = Array.isArray(card.payload.taskIds)
+        ? card.payload.taskIds.filter((id): id is string => typeof id === 'string' && id !== taskId && Boolean(this.db.getTask(id)))
+        : [];
+      if (others.length && card.payload.reason === 'lane_blocked') {
+        const owner = this.db.getTask(others[0])!;
+        const data = this.db.moveNeedsYou(card.id, owner.id, { ...card.payload, taskIds: others, taskId: owner.id });
+        if (data) this.emit({ type: 'needs_you', data });
+        continue;
+      }
+      const data = this.db.resolveNeedsYou(card.id, { decision: 'dismiss', note: summary }, 'dismissed');
+      if (data) this.emit({ type: 'needs_you', data });
+      this.afterCommit(() => this.ctx.resolvePendingNeedsYou(card.id, { decision: 'deny', note: summary }));
+    }
+    this.afterCommit(() => {
+      this.partial.delete(taskId);
+      this.reviews.delete(taskId);
+      if (task?.session_id) this.atTurnEnd.get(task.session_id)?.delete(taskId);
+      if (gone) {
+        this.manual.delete(taskId);
+        this.keepLocal.delete(taskId);
+        this.noRepair.delete(taskId);
+        this.baseOverride.delete(taskId);
+      }
+    });
+  }
+
   stopLane(task: Task, detail: string, extra: { reason?: StopReason; payload?: Record<string, unknown> } = {}): void {
+    const current = this.db.getTask(task.id);
+    if (!current || current.status === 'done' || ABOARD.has(current.status) || current.status === 'interrupted') return;
     const data = this.setTask(task.id, { status: 'frozen' });
-    for (const x of this.laneItems(data)) this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
+    for (const x of this.laneItems(data)) if (x.status !== 'done' && x.status !== 'ready') this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
     const blockedTaskIds = this.ctx.orchestrator.propagateDependencyBlock(task.id, task.project_id);
     this.ask('lane_blocked', `需要你处理：${data.title}`, { task: data }, {
       detail, worktreePath: data.worktree_path, branchName: data.branch_name, blockedTaskIds, gateReport: data.gate_report, ...extra.payload,
@@ -741,7 +1040,7 @@ export class FlowEngine {
       throw new Error('这条 lane 没有停下，不用重试');
     }
     this.settleCards({ taskId });
-    const items = this.laneItems(task);
+    const items = this.laneItems(task).filter((x) => x.status !== 'done' && x.status !== 'ready');
     if (block.kind === 'develop') {
       const run = this.store.listRuns({ taskId, status: 'running' }).find((x) => x.block === 'develop');
       if (run) this.setRun(run.id, { status: 'interrupted' });
@@ -914,6 +1213,7 @@ export class FlowEngine {
   /** The message has gone out: from here the lanes wait for the chat's report. */
   markSent(lanes: Task[]): void {
     for (const task of lanes) {
+      if (!this.ownsExecution([task.id])) continue;
       this.store.setOutbox(task.id, null);
       const run = this.store.listRuns({ taskId: task.id }).filter((x) => (x.block === 'develop' || x.block === 'review') && x.status === 'waiting').at(-1);
       if (run) this.setRun(run.id, { status: 'running', session_id: task.session_id, agent: task.context?.agent ?? 'claude', started_at: Date.now() });
@@ -952,7 +1252,7 @@ export class FlowEngine {
       } catch (err) {
         this.justSent.delete(sessionId);
         if (this.stopped) return;
-        for (const x of still()) this.stopLane(this.db.getTask(x.id)!, `消息没能送进对话：${errorText(err)}`);
+        for (const x of still()) if (this.ownsExecution([x.id])) this.stopLane(this.db.getTask(x.id)!, `消息没能送进对话：${errorText(err)}`);
         return;
       }
       if (!this.stopped) this.markSent(still());
@@ -962,12 +1262,14 @@ export class FlowEngine {
   /** The agent's report for one lane, or for items of several. */
   report(sessionId: string, reported: ReportedItem[], laneKey?: string): boolean {
     // What Codex builds, Codex reports.
-    const lanes = this.developing(sessionId, true).filter((x) => !this.store.outbox(x.id) && !this.usesCodex(x));
+    const session = this.db.getSession(sessionId);
+    const lanes = this.developing(sessionId, true).filter((x) => !this.store.outbox(x.id) && !this.usesCodex(x) &&
+      (x.status !== 'interrupted' || session?.status === 'running'));
     const touched = new Set<Task>();
     for (const r of reported) {
       const find = (tasks: Task[]) => tasks.map((task) => ({ task, item: this.matchItem(task, r.id) })).find((x) => x.item);
       const hit = find(lanes.filter((x) => x.lane_key === laneKey)) ?? find(lanes);
-      if (!hit) continue;
+      if (!hit || hit.item!.status === 'done' || hit.item!.status === 'ready') continue;
       touched.add(hit.task);
       this.setItem(hit.item!.id, r.status === 'blocked'
         ? { status: 'blocked', note: r.verify || '没有说明原因', verify: null }
@@ -1041,20 +1343,40 @@ export class FlowEngine {
     this.missingReviews(sessionId);
   }
 
-  sessionStatus(sessionId: string, status: Session['status']): void {
+  sessionStatus(sessionId: string, status: Session['status'], detail?: string): void {
     if (this.stopped || this.ctx.isClosed) return;
     if (status === 'running') this.justSent.delete(sessionId);
     if (status === 'error' || status === 'interrupted' || (status === 'done' && this.db.getSession(sessionId)?.runner_mode === 'native')) {
-      this.chatStopped(sessionId, '对话中断了，这条 lane 还没做完');
+      this.chatStopped(sessionId, status === 'error' ? '对话进程异常退出，可重试'
+        : status === 'done' ? '对话进程已退出，未完成的事项可继续'
+        : '对话进程已中断，未完成的事项可继续', detail);
     }
     if (status === 'running') for (const x of this.developing(sessionId)) if (this.cards({ taskId: x.id }).length) this.settleCards({ taskId: x.id });
   }
 
-  /** One card for all lanes the chat was building; the lanes themselves keep their place. */
-  private chatStopped(sessionId: string, detail: string): void {
-    const lanes = this.developing(sessionId).filter((x) => !this.store.outbox(x.id) && !this.accounted(x) && !this.usesCodex(x));
-    if (!lanes.length || lanes.some((x) => this.cards({ taskId: x.id }).length)) return;
-    this.ask('lane_blocked', `需要你处理：${lanes[0].title}`, { task: lanes[0] }, { detail, taskIds: lanes.map((x) => x.id) });
+  chatStopped(sessionId: string, summary: string, detail?: string, turnOnly = false): void {
+    const now = this.db.getSession(sessionId);
+    if (!now) return;
+    for (const task of this.db.listTasks({ projectId: now.project_id })) {
+      if (task.session_id !== sessionId || !LIVE.has(task.status) || this.usesCodex(task)) continue;
+      const block = this.blockOf(task)?.kind;
+      if (task.block_index != null && block !== 'develop' && block !== 'review') continue;
+      if (block === 'develop' && (this.accounted(task) || (turnOnly && this.store.outbox(task.id)))) continue;
+      this.pauseExecution(task, summary, detail);
+    }
+  }
+
+  pauseExecution(task: Task, summary: string, detail?: string): void {
+    this.commitChanges(() => {
+      if (!this.ownsExecution([task.id])) return;
+      const now = this.setTask(task.id, { status: 'interrupted' });
+      this.finishExecution(task.id, summary, false);
+      for (const item of this.laneItems(now)) {
+        if (item.status !== 'done' && item.status !== 'ready') this.setItem(item.id, { status: 'blocked', note: summary });
+      }
+      this.ask('lane_blocked', `任务已暂停：${now.title}`, { task: now }, { detail: detail ? `${summary}：${detail}` : summary });
+      if (now.train_id) this.afterCommit(() => { void this.kickTrain(now.train_id!); });
+    });
   }
 
   builtByCodex(task: Task): boolean { return this.blocksOf(task).some((x) => x.kind === 'develop' && x.agent === 'codex'); }

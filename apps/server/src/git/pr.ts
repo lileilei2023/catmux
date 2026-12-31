@@ -64,7 +64,13 @@ export interface GitHubAccess {
   /** github: usable. local: no such remote. unavailable: it is on GitHub but gh cannot be used now. */
   state: 'github' | 'local' | 'unavailable';
   reason?: string;
+  /** The network, not the login: worth trying again by itself. */
+  offline?: boolean;
 }
+
+/** Trouble on the way to GitHub or the executor, as opposed to an answer from it. */
+export const networkTrouble = (text: string): boolean =>
+  /kex_exchange|connection (?:was )?(?:closed|reset|refused|timed out)|connection to \S+ closed|(?:operation|request|handshake|command) timed out|timeout|\bEOF\b|could not resolve|error connecting|no such host|network is (?:unreachable|down)|can't assign requested address|HTTP 50[0234]|连不上执行机|连不上 GitHub/i.test(text);
 
 /** Whether this repository can be synced. A remote on some other host counts as local. */
 export async function githubAccess(cwd: string, opts: GitHubOpts = {}): Promise<GitHubAccess> {
@@ -78,7 +84,11 @@ export async function githubAccess(cwd: string, opts: GitHubOpts = {}): Promise<
   if (!host.includes('.') && !/github/i.test(host)) return { state: 'local' };
   if (auth.exitCode === 0) return { state: 'github' };
   if (!/github/i.test(host)) return { state: 'local' };
-  return { state: 'unavailable', reason: auth.exitCode === 127 ? '执行机上没有 gh' : 'gh 没有登录或连不上 GitHub' };
+  if (auth.exitCode === 127) return { state: 'unavailable', reason: '项目所在的机器上没有 gh' };
+  // gh calls a token invalid also when it only failed to ask; a refusal by GitHub names the 401.
+  const said = `${auth.stdout}\n${auth.stderr}`;
+  if (/HTTP 401|bad credentials|not logged in/i.test(said)) return { state: 'unavailable', reason: '项目所在的机器上 gh 没有登录，或登录已失效' };
+  return { state: 'unavailable', offline: true, reason: '项目所在的机器暂时连不上 GitHub' };
 }
 
 /** Fast-forward push only; a remote branch with other commits is left alone and reported. */

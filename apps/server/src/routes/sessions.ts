@@ -1412,6 +1412,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     if (runner && ctx.isSessionActive(session.id)) {
       await runner.abort(session.id);
     }
+    if (session.runner_mode === 'native') ctx.engine.chatStopped(session.id, '当前回合已中断，可继续或重试', undefined, true);
 
     const updated =
       ctx.db.updateSession(session.id, { status: 'idle', active_subagents: 0 }) ?? session;

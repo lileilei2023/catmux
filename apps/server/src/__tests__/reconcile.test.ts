@@ -319,3 +319,36 @@ it('does not touch the lanes of a living chat when Relay starts', async () => {
   await engine().recovering;
   expect(w.items()[0]).toMatchObject({ status: 'blocked', note: expect.stringContaining('lane 中断了') });
 });
+
+/** As if the chat had said nothing for that long. */
+async function quietFor(taskId: string, ms: number): Promise<void> {
+  await engine().noticeQuiet();
+  const state = (engine() as unknown as { quiet: Map<string, { since: number }> }).quiet.get(taskId);
+  if (state) state.since = Date.now() - ms;
+  await engine().noticeQuiet();
+}
+
+it('takes the commits for a report when a chat finished without one', async () => {
+  await start();
+  const chat = await w.begin([item('甲'), item('乙')]);
+  const task = w.lane('A');
+  w.commit(task, 'a.txt', 'a\n', 1);
+  w.chat.say(chat, '第一项好了');
+  await quietFor(task.id, 61_000);
+  expect(w.lane('A').status).toBe('running');
+  expect(w.cards('lane_blocked')).toHaveLength(0);
+  w.commit(task, 'b.txt', 'b\n', 2);
+  await quietFor(task.id, 61_000);
+  await w.wait(() => w.lane('A').status === 'boarded');
+  expect(numbered(2).verify).toContain('按提交');
+});
+
+it('asks the user when a chat stands still with requirements left, once', async () => {
+  await start();
+  const chat = await w.begin([item('甲')]);
+  w.chat.say(chat, '我先停一下');
+  await quietFor(w.lane('A').id, 11 * 60_000);
+  await engine().noticeQuiet();
+  expect(w.cards('lane_blocked')).toHaveLength(1);
+  expect(w.cards('lane_blocked')[0].payload.detail).toContain('#1');
+});

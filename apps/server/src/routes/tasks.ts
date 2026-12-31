@@ -287,21 +287,13 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (['running','repairing','verifying'].includes(existing.status)) {
       return reply.code(409).send({ error: '任务正在运行中，请先中断后再删除' });
     }
-    if (existing.context?.issueNumbers) {
-      for (const child of ctx.db.listTasks({projectId: existing.project_id})) {
-        if (child.parent_task_id !== existing.id) continue;
-        const data = ctx.db.updateTask(child.id, {parent_task_id: null, status: existing.status === 'boarded' ? 'done' : 'backlog'});
-        if (data) ctx.sse.broadcast({type:'task', data});
-        const own = ctx.engine.laneItems(existing).find(x => x.title === child.title && x.status !== 'done' && x.status !== 'ready');
-        if (own) ctx.engine.setItem(own.id, {task_id: child.id, train_id: null, status: 'todo', note: null});
-      }
+    if (['boarded', 'pr_ready'].includes(existing.status) || ctx.engine.lanePullRequest(existing)?.state === 'merged') {
+      return reply.code(409).send({ error: '任务已上车或合并，不能丢弃执行记录' });
     }
-    for (const x of ctx.engine.laneItems(existing)) if (x.status !== 'done') ctx.engine.setItem(x.id, { status: 'cancelled' });
-    const deleted = ctx.db.deleteTask(existing.id);
+    const deleted = ctx.engine.abandonTask(existing.id);
     if (!deleted) {
       return reply.code(404).send({ error: 'Task not found' });
     }
-    ctx.sse.broadcast({ type: 'task_deleted', data: { id: existing.id } });
     return reply.code(200).send({ ok: true, id: existing.id });
   });
 

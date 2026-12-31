@@ -148,7 +148,13 @@ ${loginCommand(l.command)}`;
 
 /** Joins the CLI only if it still runs; never starts one. */
 export function attachScript(o: TmuxOptions, sessionId: string, historyRows = 0): string {
-  return `${prelude(o, sessionId)}if T has-session -t "=$S" 2>/dev/null; then ${historyRows ? `past ${historyRows}; ` : ''}attach; fi
+  return `${prelude(o, sessionId)}command -v tmux >/dev/null 2>&1 || exit 1
+if ERR=$(LC_ALL=C T has-session -t "=$S" 2>&1); then ${historyRows ? `past ${historyRows}; ` : ''}attach; fi
+# A permission, configuration or connection error is not evidence of deletion.
+case "$ERR" in
+  *"can't find session"*|*"no sessions"*|*"no server running"*|*"No such file or directory"*|*"Connection refused"*) ;;
+  *) printf '%s\\n' "$ERR" >&2; exit 1 ;;
+esac
 ${mark('"gone;$(cat "$D/cli/$S.exit" 2>/dev/null)"')}`;
 }
 

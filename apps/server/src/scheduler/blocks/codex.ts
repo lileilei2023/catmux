@@ -51,12 +51,16 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
   if (run.status === 'waiting') {
     // Said and left at that: nobody else takes the work over.
     const problem = await e.codex.problem?.(exec);
+    if (task && !e.ownsExecution([task.id])) return { do: 'wait' };
     if (problem) {
       e.setRun(run.id, { status: 'failed', summary: problem });
       return { do: 'stop', summary: problem };
     }
     // Starting the same id twice is harmless: its folder on the executor is the lock.
-    await e.codex.start(exec, { id, cwd: job.cwd, prompt: await job.prompt(), sandbox: job.sandbox, ...(job.resumeThread ? { resumeThread: job.resumeThread } : {}), ...(job.effort ? { effort: job.effort } : {}) });
+    const prompt = await job.prompt();
+    if (task && !e.ownsExecution([task.id])) return { do: 'wait' };
+    await e.codex.start(exec, { id, cwd: job.cwd, prompt, sandbox: job.sandbox, ...(job.resumeThread ? { resumeThread: job.resumeThread } : {}), ...(job.effort ? { effort: job.effort } : {}) });
+    if (task && (!e.ownsExecution([task.id]) || e.store.getRun(run.id)?.status === 'interrupted')) return { do: 'wait' };
     run = e.setRun(run.id, { status: 'running', log_ref: detachedLogPath(id) });
   }
   let state;
@@ -64,16 +68,30 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
     if (err instanceof HostOfflineError) throw err;
     return { do: 'stop', summary: `读不到 Codex 的状态：${errorText(err)}` };
   }
+  if (task && (!e.ownsExecution([task.id]) || e.store.getRun(run.id)?.status === 'interrupted')) return { do: 'wait' };
+  // An exit can be retried in the same lane. A previously started job whose
+  // directory was explicitly removed is different from an empty/missing log.
+  if (state.state === 'unknown' && task && e.blockOf(task)?.kind === 'develop') {
+    const proof = await exec(`D="$HOME/.relay/jobs/${id}"; B=$(dirname "$D")
+[ -r "$B" ] && [ -x "$B" ] && [ ! -e "$D" ] && [ ! -L "$D" ] && echo @removed || true`);
+    if (!e.ownsExecution([task.id]) || e.store.getRun(run.id)?.status === 'interrupted') return { do: 'wait' };
+    if (proof.exitCode === 0 && proof.stdout.trim() === '@removed' && e.abandonLostTask(task.id)) return { do: 'wait' };
+  }
   const { usage } = state;
   const over = state.state !== 'running';
+  const interrupted = state.state === 'unknown' || (over && [129, 130, 137, 143].includes(state.exitCode ?? 0));
   const failed = over && (state.state === 'unknown' || state.exitCode !== 0 || !state.message);
   const why = failed ? (state.error ?? (state.state === 'unknown' ? '任务不见了' : `退出码 ${state.exitCode}`)).slice(0, 600) : null;
   run = e.setRun(run.id, {
     log_ref: state.logRef, model: state.model, external_id: state.threadId, input_tokens: usage.input, cache_read_tokens: usage.cacheRead,
     cache_write_tokens: usage.cacheWrite, output_tokens: usage.output, requests: usage.requests,
     cost_usd: requestCostUsd(state.model, { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite5m: usage.cacheWrite, cacheWrite1h: 0 }),
-    ...(over && !run.ended_at ? { status: failed ? 'failed' as const : 'passed' as const, summary: (why ?? resultLine(state.message!)).slice(0, 200) || null } : {}),
+    ...(over && !run.ended_at ? { status: interrupted ? 'interrupted' as const : failed ? 'failed' as const : 'passed' as const, summary: (why ?? resultLine(state.message!)).slice(0, 200) || null } : {}),
   });
+  if (interrupted && task) {
+    e.pauseExecution(task, '独立 Codex 任务已停止，可重试', why ?? undefined);
+    return { do: 'wait' };
+  }
   if (!over) {
     e.later(e.pollJobsMs, () => (task ? e.kickLane(task.id) : e.kickTrain(train!.id)));
     return { do: 'wait' };

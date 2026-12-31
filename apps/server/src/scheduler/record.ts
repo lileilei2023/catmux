@@ -79,6 +79,8 @@ function phaseOf(e: FlowEngine, train: Train, lanes: TrainLane[], over: boolean,
     if (card.payload.reason !== 'confirm_departure' || card.payload.stopped) return { phase: 'stuck', step: '停下了，等你处理' };
     return { phase: 'asking', step: train.merged_sha ? '已合进主干，等你确认发布' : '等你确认发车' };
   }
+  const retrying = e.retrying(train.id);
+  if (retrying) return { phase: 'moving', step: retrying };
   const building = lanes.filter((x) => x.state === 'building').length;
   const leaving = train.status === 'verifying' || Boolean(train.merged_sha);
   if (building && !leaving) return { phase: 'boarding', step: `还有 ${building} 条 lane 没做完` };
@@ -116,7 +118,8 @@ export function trainView(e: FlowEngine, train: Train): TrainView {
       timed: e.store.listDepartures(project.id).some((x) => x.enabled) }));
   }
   return { train, ...phaseOf(e, train, lanes, over, card), pipeline: pipeline.name, stages, lanes, cautions, waiting_since: card?.created_at ?? null,
-    timed: !over && !card && aboard.length > 0 && e.waitsForTime(train) };
+    timed: !over && !card && aboard.length > 0 && e.waitsForTime(train),
+    held_by: !over && !card && aboard.length > 0 && train.status !== 'verifying' && !train.merged_sha ? e.pendingLanes(train).map((x) => x.title) : [] };
 }
 
 /** Which projects a pipeline is chosen for, and how the last lanes and trains that started with it went. */

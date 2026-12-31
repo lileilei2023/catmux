@@ -316,7 +316,8 @@ export class RouteContext {
       if (await runner.reattach(this.startInput(session, remoteHost), callbacks) === 'gone') this.markSessionInactive(session.id);
     } catch {
       this.markSessionInactive(session.id);
-      callbacks.onStatus('interrupted');
+      // Unknown is not gone: retry attachment without changing the task.
+      this.engine.later(5_000, () => this.reattach(session).catch(() => {}));
     }
   }
 
@@ -419,6 +420,7 @@ export class RouteContext {
       this.beforeAsk.set(session.id, 'idle');
       this.closeRequests(session.id, this.askedByChat(session.id));
       if (now.status === 'running') this.setStatus(session.id, 'idle');
+      this.engine.chatStopped(session.id, '当前回合已中断，可继续或重试', undefined, true);
     } else if (event.kind === 'tool_result') {
       const open = this.askedByChat(session.id).filter((x) => x.payload.toolName);
       if (!open.length) return;
@@ -499,11 +501,14 @@ export class RouteContext {
   public async deliver(session: Session, text: string, extra: Record<string, unknown> = {}): Promise<void> {
     const resolved = this.resolveRunnerForSession(session);
     await this.ensureStarted(session, resolved);
+    const lanes = Array.isArray(extra.lanes) ? extra.lanes.filter((id): id is string => typeof id === 'string') : [];
+    if (!this.db.getSession(session.id) || (lanes.length && !this.engine.ownsExecution(lanes))) throw new Error('任务已停止，消息未发送');
     const event = this.db.appendEvent({
       session_id: session.id, kind: 'user', payload: { text, relay: true, ...extra },
     });
     this.sse.broadcast({ type: 'event', data: event });
-    await resolved.runner.sendMessage(session.id, text);
+    if (lanes.length) await this.db.sendingForTasks(lanes, () => resolved.runner.sendMessage(session.id, text));
+    else await resolved.runner.sendMessage(session.id, text);
   }
 
   public isSessionActive(sessionId: string): boolean {
@@ -636,6 +641,12 @@ export class RouteContext {
         if (event.kind === 'user') this.echoed.add(saved.id);
         this.sse.broadcast({ type: 'event', data: saved });
         if (session.runner_mode === 'native') this.followClaude(session, saved);
+        if (session.runner_mode === 'native' && event.kind === 'system' &&
+            ['codex_turn_aborted', 'agy_turn_aborted', 'codex_turn_error', 'agy_turn_error'].includes(String(event.payload?.code))) {
+          const failed = String(event.payload.code).endsWith('_error');
+          this.engine.chatStopped(sessionId, failed ? '当前回合异常结束，可重试' : '当前回合已中断，可继续或重试',
+            typeof event.payload.message === 'string' ? event.payload.message : undefined, true);
+        }
         // A slash command such as /compact ends with its output and without a Stop hook.
         if (session.runner_mode === 'native' && this.commandEnded(sessionId, saved)) callbacks.onStatus('idle', 'command_done');
         this.subagents.observe(sessionId, saved);
@@ -663,6 +674,7 @@ export class RouteContext {
       },
 
       onNeedsYou: (req: NewNeedsYouRequest): Promise<NeedsYouResolution> => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return Promise.resolve({ decision: 'dismiss', note: 'Session closed' });
         if (session.runner_mode === 'native') this.menus.touch(sessionId);
         if (req.payload.hookEvent === 'PermissionRequest') {
           const { agentId, agentType } = req.payload;
@@ -696,7 +708,7 @@ export class RouteContext {
       },
 
       onStatus: (status: SessionStatus, detail?: string) => {
-        if (this.isClosed) return;
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         // The hook can arrive when the next message is already on its way. The
         // transcript says for certain which turn ended.
         if (detail === 'claude_stop' && !this.turnIsOver(sessionId)) return;
@@ -709,7 +721,7 @@ export class RouteContext {
         else this.setStatus(sessionId, status);
         if (status === 'idle') this.suggestions.touch(sessionId);
         else this.suggestions.drop(sessionId);
-        this.engine.sessionStatus(sessionId, status);
+        this.engine.sessionStatus(sessionId, status, detail);
         if (detail && status === 'error') {
           const ev = this.db.appendEvent({
             session_id: sessionId,
@@ -724,6 +736,7 @@ export class RouteContext {
       },
 
       onTerminalData: (chunk: string) => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         this.appendTerminalBuffer(sessionId, chunk);
         const sequence = this.terminalScreen(sessionId).write(chunk);
         this.sse.broadcast({
@@ -737,6 +750,7 @@ export class RouteContext {
       },
 
       onArtifact: (notice: NewArtifactNotice) => {
+        if (this.isClosed || !this.db.getSession(sessionId)) return;
         const artifact = this.db.createArtifact({
           session_id: notice.sessionId || sessionId,
           task_id: notice.taskId ?? this.db.getSession(sessionId)?.task_id ?? null,

@@ -163,8 +163,9 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
       {backlink}
       <h2>{train.name}</h2>
       <div className="row wrap"><span className="row state"><Icon name={phase.icon} size={16} className={phase.tone} />{detail.step}</span>
-        {detail.timed && <button type="button" className="btn tiny" onClick={() => openPromptDialog({ mode: 'confirm', title: '现在就发这趟车？', confirmLabel: '发车',
-          description: '不等发车时间，按流水线检查、合并和发布。', onConfirm: async () => { try { await depart(trainId); showToast('已发车'); await load(); } catch (err) { showToast(errorText(err)); } } })}>现在就发</button>}</div>
+        {(detail.timed || Boolean(detail.held_by?.length)) && <button type="button" className="btn tiny" onClick={() => openPromptDialog({ mode: 'confirm', title: '现在就发这趟车？', confirmLabel: '发车',
+          description: detail.held_by?.length ? `只带已经上车的，按流水线检查、合并和发布。这些还没做完，改坐下一班，工作树和进度都保留：${detail.held_by.join('；')}`
+            : '不等发车时间，按流水线检查、合并和发布。', onConfirm: async () => { try { await depart(trainId); showToast('已发车'); await load(); void reloadHome(); } catch (err) { showToast(errorText(err)); } } })}>现在就发</button>}</div>
       <p className="small">{facts}</p>
     </header>
 

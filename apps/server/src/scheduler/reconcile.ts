@@ -118,7 +118,7 @@ export function unattended(e: FlowEngine, item: Item): boolean {
   }
   if (!LIVE.has(task.status) || task.block_index == null) return true;
   if (e.db.listNeedsYou({ status: 'pending' }).some((x) => x.payload.reason === 'lane_blocked' && lanesOfCard(x).includes(task.id))) return true;
-  return e.blockOf(task)?.kind === 'develop' && !e.usesCodex(task) && !e.chatOf(task);
+  return e.blockOf(task)?.kind === 'develop' && !e.usesCodex(task) && (!e.chatOf(task) || e.quietFor(task.id) >= 60_000);
 }
 
 /** Lanes that were left for the user to merge as a whole. GitHub knows about its own pull requests. */

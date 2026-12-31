@@ -586,7 +586,7 @@ export function landReverts(e: FlowEngine, train: Train): void {
     const { revert } = task.context ?? {};
     if (!revert) continue;
     const number = e.laneItems(task)[0]?.number;
-    const gone = revert.task_ids.flatMap((id) => e.laneItems({ id } as Task)).filter((x) => x.status === 'done' || x.status === 'ready');
+    const gone = revert.task_ids.flatMap((id) => e.store.listItems({ taskId: id })).filter((x) => x.status === 'done' || x.status === 'ready');
     for (const x of gone) {
       e.setItem(x.id, { status: 'cancelled', closed_at: x.closed_at ?? Date.now(), note: `已撤回${number ? `（#${number}）` : ''}，恢复后可以重新开始；线上要重新发布才会变` });
     }

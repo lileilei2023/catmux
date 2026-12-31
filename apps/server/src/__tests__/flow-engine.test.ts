@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { Departure, HomeEntry, ItemDetail } from '@relay/shared';
 import { execCommand, type CommandRunner } from '../git/index.js';
+import { attachScript, reportCodexEnd, reportEnd } from '../runners/tmux.js';
+import type { CodexState } from '../runners/codex-exec.js';
+import { hostExec } from '../runners/detached.js';
 import { done, plan, report, world, type World, type WorldOptions } from './flow-world.js';
 
 let w: World;
@@ -11,6 +14,218 @@ afterEach(async () => { await w?.close(); });
 
 const item = (title: string, lane: string, files?: string[]) => ({ title, accept: [`${title}能用`], lane, ...(files ? { files } : {}) });
 const never = new Promise<never>(() => {});
+
+it('returns unfinished requirements in place when an execution is abandoned, not when the conversation is archived', async () => {
+  await open();
+  const chat = await w.begin([item('保留现场', 'A'), item('已完成', 'A')]);
+  const task = w.lane('A');
+  const [unfinished, finished] = w.items();
+  w.flow.updateItem(unfinished.id, { priority: 'P0', priority_by: 'user' });
+  w.flow.updateItem(finished.id, { status: 'done', verify: '已验证' });
+  w.commit(task, 'preserved.txt', '保留提交\n', unfinished.number);
+  writeFileSync(join(task.worktree_path!, 'draft.txt'), '保留改动');
+  const api = w.handle.app;
+  const archived = await api.inject({ method: 'PATCH', url: `/api/sessions/${chat}`, payload: { archived: true } });
+  expect(archived.statusCode).toBe(200);
+  expect(w.flow.getItem(unfinished.id)).toMatchObject({ status: 'doing', task_id: task.id });
+  w.handle.engine.pauseExecution(w.db.getTask(task.id)!, '先停下');
+  const deleted = await api.inject({ method: 'DELETE', url: `/api/tasks/${task.id}` });
+  expect(deleted.statusCode).toBe(200);
+  expect(w.db.getTask(task.id)).toBeNull();
+  expect(w.flow.getItem(unfinished.id)).toMatchObject({
+    number: unfinished.number, title: unfinished.title, accept: unfinished.accept, source: 'chat', session_id: chat,
+    priority: 'P0', priority_by: 'user', status: 'todo', task_id: null, train_id: null,
+  });
+  expect(w.flow.getItem(finished.id)).toMatchObject({ status: 'done', verify: '已验证' });
+  const changed = await api.inject({ method: 'PATCH', url: `/api/items/${unfinished.id}`, payload: { priority: 'P1' } });
+  expect(changed.statusCode).toBe(200);
+  expect(readFileSync(join(task.worktree_path!, 'draft.txt'), 'utf8')).toBe('保留改动');
+  expect(w.git('branch', '--list', task.branch_name!)).toContain(task.branch_name);
+  expect(w.git('show', `${task.branch_name}:preserved.txt`)).toBe('保留提交');
+});
+
+it('does not put boarded requirements back into the pool when their task is closed', async () => {
+  await open();
+  const chat = await w.begin([item('已上车', 'A')]);
+  const task = w.lane('A');
+  w.commit(task, 'boarded.txt', 'boarded\n', 1);
+  w.chat.say(chat, report(done(1)));
+  await w.confirmed();
+  const deleted = await w.handle.app.inject({ method: 'DELETE', url: `/api/tasks/${task.id}` });
+  expect(deleted.statusCode).toBe(409);
+  expect(w.items()[0]).toMatchObject({ number: 1, status: 'ready', train_id: task.train_id });
+  expect(w.db.getTask(task.id)?.status).toBe('boarded');
+});
+
+it('distinguishes an external turn stop, an SSH reconnect, and CLI exits from a completed turn', async () => {
+  await open();
+  const chat = await w.begin([item('进行中的事项', 'A')]);
+  const task = w.lane('A');
+  const ctx = w.handle.engine.ctx;
+  const host = w.db.createRemoteHost({ name: 'SSH test', host: 'relay.invalid', username: 'test' });
+  const local = ctx.createRunnerCallbacks(w.db.getSession(chat)!);
+  const ssh = ctx.createRunnerCallbacks({ ...w.db.getSession(chat)!, remote_host_id: host.id });
+  const home = async () => (await w.get(`/api/home?projectId=${w.projectId}`)).entries[0] as HomeEntry;
+  local.onStatus('idle');
+  expect((await home()).group).toBe('active');
+  ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_lost' } });
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_restored' } });
+  local.onEvent({ kind: 'system', payload: { code: 'codex_turn_aborted', message: 'stopped' } });
+  expect((await home()).step).toContain('当前回合已中断');
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+  expect(w.items()[0].task_id).toBe(task.id);
+  await w.handle.engine.retryLane(task.id);
+  await w.wait(() => !w.flow.outbox(task.id));
+  reportEnd(ssh, 'claude', null);
+  expect((await home()).group).toBe('needs_you');
+  expect((await home()).step).toContain('对话进程已中断');
+  await w.handle.engine.retryLane(task.id);
+  await w.wait(() => !w.flow.outbox(task.id));
+  reportCodexEnd(local, { exitCode: 2 }, true);
+  expect((await home()).step).toContain('异常退出');
+});
+
+it('marks an externally stopped detached Codex job as retryable, preserving its lane', async () => {
+  let state: CodexState['state'] = 'running';
+  await open({ app: { engine: { codex: { start: async () => {}, poll: async () => ({
+    state, exitCode: state === 'running' ? null : 143, threadId: null, message: null, error: null, model: null, logRef: 'fake',
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 },
+  }) } } } });
+  // A detached lane does not send a development prompt back to the source chat.
+  const chat = await w.say('做这些');
+  w.chat.say(chat, plan([{ ...item('独立执行', 'A'), agent: 'codex' }]));
+  const task = await w.wait(() => w.lane('A'));
+  await w.wait(() => w.flow.listRuns({ taskId: task.id }).some((run) => run.agent === 'codex' && run.status === 'running'));
+  state = 'exited';
+  await w.wait(() => w.db.getTask(task.id)?.status === 'interrupted');
+  expect(w.items()[0]).toMatchObject({ status: 'blocked', task_id: task.id });
+  expect(w.flow.listRuns({ taskId: task.id }).find((run) => run.kind === 'agent')).toMatchObject({ status: 'interrupted' });
+  expect(w.cards('lane_blocked')[0]?.payload.detail).toContain('独立 Codex 任务已停止，可重试');
+});
+
+it('reports a tmux session gone only on a confirmed executor answer', async () => {
+  await open();
+  const bin = join(w.home, 'bin', 'tmux');
+  const script = attachScript({ socket: 'isolated-test', stateDir: w.home }, 'test');
+  for (const [reason, gone] of [['no server running on /tmp/fake', true], ['cannot read configuration: Permission denied', false]] as const) {
+    writeFileSync(bin, `#!/bin/sh\necho "${reason}" >&2\nexit 1\n`);
+    const result = await execCommand('/bin/sh', ['-lc', script], { cwd: w.cwd });
+    expect(result.stdout.includes('gone;')).toBe(gone);
+    expect(result.exitCode).toBe(gone ? 0 : 1);
+  }
+});
+
+it('returns an externally removed worktree to the pool and keeps branches and other jobs across restart', async () => {
+  await open();
+  await w.begin([item('删除执行现场', 'A'), item('仍在跑', 'B')]);
+  const missing = w.lane('A');
+  const running = w.lane('B');
+  w.git('worktree', 'remove', missing.worktree_path!);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(missing.id)).toBeNull();
+  expect(w.db.getTask(running.id)?.status).toBe('running');
+  expect(w.items().find(i => i.number === 1)).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.git('branch', '--list', missing.branch_name!)).toContain(missing.branch_name);
+  await w.restart();
+  expect(w.items().find(i => i.number === 1)).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.cards().some(card => card.task_id === missing.id)).toBe(false);
+});
+
+it('does not treat an unreachable executor as deleted, but reconciles a missing task or chat record', async () => {
+  let networkDown = false;
+  await open({ app: { engine: { hostExec: (host) => async (script, opts) =>
+    host && networkDown ? { exitCode: 255, stdout: '', stderr: 'SSH disconnected' } : hostExec(null)(script, opts) } } });
+  const chat = await w.begin([item('SSH 上的事项', 'A')]);
+  const task = w.lane('A');
+  const host = w.db.createRemoteHost({ name: 'SSH test', host: 'relay.invalid', username: 'test' });
+  w.db.updateTask(task.id, { context: { ...task.context!, remoteHostId: host.id } });
+  networkDown = true;
+  w.git('worktree', 'remove', task.worktree_path!);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.items()[0].task_id).toBe(task.id);
+  w.db.deleteSession(chat);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(task.id)).toBeNull();
+  expect(w.items()[0]).toMatchObject({ task_id: null, status: 'todo' });
+
+  await w.begin([item('外部删任务记录', 'B')]);
+  const other = w.lane('B');
+  w.db.deleteTask(other.id);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.items()[1]).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.exists(other.worktree_path!)).toBe(true);
+});
+
+it('rolls back all execution cleanup on a database failure, then broadcasts only the committed retry', async () => {
+  await open();
+  const chat = await w.begin([item('事务测试', 'A')]);
+  const task = w.lane('A');
+  const req = w.items()[0];
+  const engine = w.handle.engine;
+  const run = w.flow.listRuns({ taskId: task.id }).find(x => x.block === 'develop')!;
+  const card = w.db.createNeedsYou({ session_id: chat, task_id: task.id, kind: 'permission', title: 'test', payload: {} });
+  const oldBox = { kind: 'text' as const, text: '不要发送' };
+  w.flow.setOutbox(task.id, oldBox);
+  const unsent = w.db.sendingForTasks([task.id], () => w.db.outbox(chat).add('队列中的任务消息'));
+  const user = w.db.outbox(chat).add('无关的用户消息');
+  const packets: string[] = [];
+  w.handle.sse.listen(ev => {
+    packets.push(ev.type);
+    if (ev.type === 'task_deleted') {
+      expect(w.db.getTask(task.id)).toBeNull();
+      expect(w.flow.getItem(req.id)?.status).toBe('todo');
+      expect(w.flow.getRun(run.id)?.status).toBe('interrupted');
+      expect(w.db.getNeedsYou(card.id)?.status).toBe('dismissed');
+      expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([user]);
+    }
+  });
+  w.db.db.exec(`CREATE TRIGGER inject_delete_failure BEFORE DELETE ON tasks
+    BEGIN SELECT RAISE(ABORT, '故障注入'); END`);
+  expect(() => engine.abandonTask(task.id)).toThrow('故障注入');
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.flow.getItem(req.id)?.task_id).toBe(task.id);
+  expect(w.flow.getRun(run.id)?.status).toBe('running');
+  expect(w.flow.outbox(task.id)).toEqual(oldBox);
+  expect(w.db.getNeedsYou(card.id)?.status).toBe('pending');
+  expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([unsent, user]);
+  expect(packets).toEqual([]);
+  w.db.db.exec('DROP TRIGGER inject_delete_failure');
+  expect(engine.abandonTask(task.id)).toBe(true);
+  expect(packets.filter(x => x === 'task_deleted')).toHaveLength(1);
+  expect(engine.abandonTask(task.id)).toBe(false);
+  expect(engine.report(chat, [{ id: req.number, status: 'done', verify: '迟来的回报' }])).toBe(false);
+  expect(engine.setRun(run.id, { status: 'passed' }).status).toBe('interrupted');
+  expect(w.flow.getItem(req.id)).toMatchObject({ status: 'todo', verify: null });
+});
+
+it('interrupts a task atomically and does not accept a late report from the stopped turn', async () => {
+  await open();
+  const chat = await w.begin([item('暂停的事项', 'A'), item('不能回滚的事项', 'A')]);
+  const engine = w.handle.engine;
+  const task = w.lane('A');
+  const [current, complete] = w.items();
+  w.flow.updateItem(complete.id, { status: 'done', verify: '原结果' });
+  const box = w.db.sendingForTasks([task.id], () => w.db.outbox(chat).add('任务队列'));
+  w.db.db.exec(`CREATE TRIGGER inject_pause_failure BEFORE INSERT ON needs_you
+    BEGIN SELECT RAISE(ABORT, '暂停故障'); END`);
+  expect(() => engine.pauseExecution(task, '暂停')).toThrow('暂停故障');
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.flow.getItem(current.id)?.status).toBe('doing');
+  expect(w.db.outbox(chat).list().map(m => m.id)).toEqual([box]);
+  w.db.db.exec('DROP TRIGGER inject_pause_failure');
+  engine.pauseExecution(task, '暂停');
+  engine.pauseExecution(task, '重复暂停');
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+  expect(w.flow.getItem(current.id)).toMatchObject({ status: 'blocked', note: '暂停' });
+  expect(w.flow.getItem(complete.id)).toMatchObject({ status: 'done', verify: '原结果' });
+  expect(w.cards('lane_blocked')).toHaveLength(1);
+  expect(w.db.outbox(chat).list()).toEqual([]);
+  w.handle.engine.ctx.createRunnerCallbacks(w.db.getSession(chat)!).onStatus('idle');
+  expect(engine.report(chat, [current.number, complete.number].map(id => ({ id, status: 'done' as const, verify: '迟来的回报' })))).toBe(false);
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+});
 
 it('takes three requirements on two lanes from one message to main, without any GitHub', async () => {
   await open({ files: { 'notes.txt': 'x\n' }, config: { releaseCmd: 'cat a1.txt >> "$HOME/released"; pwd >> "$HOME/where"' } });
@@ -422,3 +637,18 @@ it('asks when it cannot tell whether a release went out, and never repeats one b
   await w.wait(() => w.items()[0].status === 'done');
   expect(released()).toBe('run\nrun\n');
 }, 40_000);
+
+it('merges by itself once GitHub can be reached again', async () => {
+  await open({ github: true, app: { engine: { offlineRetryMs: 60 } } });
+  const chat = await w.begin([item('甲', 'A')]);
+  w.commit(w.lane('A'), 'a1.txt', '1\n', 1);
+  w.chat.say(chat, report(done(1)));
+  await w.confirmed();
+  w.gh.refuses = 'Post "https://api.github.com/graphql": EOF';
+  await w.depart();
+  await w.wait(() => w.gh.calls.filter((x) => x[1] === 'merge').length > 2);
+  expect(w.cards()).toHaveLength(0);
+  expect((await w.get(`/api/trains/${w.train().id}`)).step).toContain('自动重试');
+  w.gh.refuses = null;
+  await w.wait(() => w.items()[0].status === 'done');
+}, 30_000);

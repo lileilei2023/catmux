@@ -280,6 +280,8 @@ export interface TrainView {
   waiting_since: number | null;
   /** All aboard, and held until the project's next departure time. */
   timed?: boolean;
+  /** Lanes the ones aboard are waiting for; letting the train go leaves these for the next. */
+  held_by?: string[];
 }
 
 export interface TrainDetail extends TrainView {

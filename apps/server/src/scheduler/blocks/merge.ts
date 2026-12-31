@@ -5,9 +5,9 @@
 
 import { buildFixPrompt, type Project, type Task, type Train } from '@relay/shared';
 import {
-  commitTree, execGit, getFallbackIdentityArgs, isAncestor, mergePullRequest, moveBranch, revParse, treeOf, trialMerge, viewPullRequest,
+  commitTree, execGit, getFallbackIdentityArgs, isAncestor, mergePullRequest, moveBranch, networkTrouble, revParse, treeOf, trialMerge, viewPullRequest,
 } from '../../git/index.js';
-import { errorText, type FlowEngine } from '../engine.js';
+import { HostOfflineError, errorText, type FlowEngine } from '../engine.js';
 import { checkLane, checkTrainHead, checkedSha, compactFailure } from './check.js';
 import { heldTrain, leftBehind } from '../train-manual.js';
 import { freshenTrain, installDependencies, openTrain } from './prepare.js';
@@ -107,6 +107,7 @@ export const mergeTrain: TrainBlock = (e, { project, train, run }) => e.serial(`
   }
   const o = e.git(project); const { cwd } = project;
   const access = await e.access(project, true);
+  if (access.offline) throw new HostOfflineError(access.reason);
   if (access.state === 'unavailable') return { do: 'stop', summary: `现在不能通过 GitHub 合并：${access.reason}` };
 
   for (let round = 0; round < 3; round += 1) {
@@ -127,11 +128,15 @@ export const mergeTrain: TrainBlock = (e, { project, train, run }) => e.serial(`
       let pr = await recordTrainPullRequest(e, project, train);
       const remote = await syncPullRequest(e, project, pr, { draft: true });
       pr = e.store.getPullRequest(pr.id)!;
-      if (!remote) return { do: 'stop', summary: `没能同步到 GitHub：${pr.sync_error ?? '原因不明'}` };
+      if (!remote) {
+        if (networkTrouble(pr.sync_error ?? '')) throw new HostOfflineError('项目所在的机器暂时连不上 GitHub');
+        return { do: 'stop', summary: `没能同步到 GitHub：${pr.sync_error ?? '原因不明'}` };
+      }
       let now = remote;
       if (now.state === 'open') {
         try { await mergePullRequest(cwd, now, head, { ...e.gh(project), retryMs: e.pollJobsMs }); } catch (err) {
           now = await viewPullRequest(cwd, now.number, e.gh(project));
+          if (now.state !== 'merged' && networkTrouble(errorText(err))) throw new HostOfflineError('项目所在的机器暂时连不上 GitHub');
           if (now.state !== 'merged') return { do: 'stop', summary: `GitHub 没有合并 #${now.number}：${errorText(err)}`.slice(0, 600) };
         }
         now = await viewPullRequest(cwd, now.number, e.gh(project));

@@ -56,6 +56,7 @@ export {
   closePullRequest,
   deleteRemoteBranch,
   githubAccess,
+  networkTrouble,
   importGitHubIssues,
   listLabelled,
   mergePullRequest,
