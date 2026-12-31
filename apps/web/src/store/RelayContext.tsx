@@ -103,7 +103,7 @@ interface RelayContextValue {
   subscribeTerminal: (fn: TerminalListener) => () => void;
   /** What Claude suggests to say next, by chat. */
   suggestions: Record<string, string>;
-  /** Terminals beside a chat; undefined until they were read. */
+  /** Terminals and web pages beside a chat; undefined until they were read. */
   tabsBySession: Record<string, ChatTab[] | undefined>;
   insights: InsightsToday | null;
   health: HealthResponse | null;

@@ -743,9 +743,11 @@ export function createRemoteNativeCliRunner(
 export {
   buildSshBaseArgs,
   closeControlMaster,
+  closeLocalSocket,
   ensureControlDir,
   execRemoteCommand,
   formatSshDestination,
+  openLocalSocket,
   openReversePort,
   probeRemoteHost,
   resolveControlPath,

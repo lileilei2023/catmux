@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
-import type { ChatTab, Session, TabsResponse, TabTerminal } from '@relay/shared';
+import { parseLocalAddress, type ChatTab, type Session, type TabsResponse, type TabTerminal } from '@relay/shared';
 import { TabStore, type TabRow } from '../db/tabs.js';
+import { Previews } from '../preview.js';
 import { ShellTabs } from '../runners/shells.js';
 import type { TmuxOptions } from '../runners/tmux.js';
 import type { RouteContext } from './context.js';
@@ -11,10 +12,12 @@ const MAX_TABS = 12;
 export class ChatTabs {
   private readonly store: TabStore;
   readonly shells: ShellTabs;
+  readonly previews: Previews;
 
   constructor(private readonly ctx: RouteContext, tmux: TmuxOptions | undefined) {
     this.store = new TabStore(ctx.db.db);
     this.shells = new ShellTabs(ctx, tmux);
+    this.previews = new Previews(ctx);
     ctx.sse.listen((e) => {
       if (e.type === 'session_deleted') this.closeAll(e.data.id);
       else if (e.type === 'session' && e.data.archived) this.closeAll(e.data.id);
@@ -35,23 +38,36 @@ export class ChatTabs {
     return row?.closing ? null : row;
   }
 
-  view({ id, session_id, kind, title, created_at }: TabRow): ChatTab {
-    return { id, session_id, kind, title, created_at, ...this.shells.state(id) };
+  view({ id, session_id, kind, title, url, created_at }: TabRow): ChatTab {
+    return { id, session_id, kind, title, url, created_at, ...(kind === 'terminal' ? this.shells.state(id) : { state: 'open', note: null }) };
   }
 
-  addTerminal(session: Session): ChatTab {
+  add(session: Session, kind: ChatTab['kind']): ChatTab {
+    if (kind === 'browser') return this.create(session, kind, '浏览器');
     const names = this.store.list(session.id).filter((row) => row.kind === 'terminal').map((row) => Number(/\d+$/.exec(row.title)?.[0] ?? 0));
-    const row = this.store.create({
-      session_id: session.id, kind: 'terminal', title: `终端 ${Math.max(0, ...names) + 1}`, remote_host_id: session.remote_host_id ?? null, cwd: session.cwd,
-    });
+    return this.create(session, kind, `终端 ${Math.max(0, ...names) + 1}`);
+  }
+
+  private create(session: Session, kind: ChatTab['kind'], title: string): ChatTab {
+    const row = this.store.create({ session_id: session.id, kind, title, remote_host_id: session.remote_host_id ?? null, cwd: session.cwd });
     this.changed(row.id);
     return this.view(row);
+  }
+
+  /** Another port is another service: what is still open to the old one ends. */
+  async setUrl(row: TabRow, url: string): Promise<ChatTab> {
+    this.store.setUrl(row.id, url, new URL(url).host);
+    if (row.url && new URL(row.url).origin !== new URL(url).origin) await this.previews.close(row.id);
+    this.changed(row.id);
+    return this.view(this.store.get(row.id) ?? row);
   }
 
   async close(row: TabRow): Promise<void> {
     this.store.setClosing(row.id);
     this.ctx.sse.broadcast({ type: 'tab_closed', data: { id: row.id, sessionId: row.session_id } });
-    await this.shells.end(row);
+    if (row.kind === 'terminal') return this.shells.end(row);
+    await this.previews.close(row.id);
+    this.ended(row.id);
   }
 
   changed(id: string): void {
@@ -62,7 +78,7 @@ export class ChatTabs {
   /** Nothing is left of it on the executor. */
   ended(id: string): void { this.store.remove(id); }
 
-  async shutdown(): Promise<void> { await this.shells.detachAll(); }
+  async shutdown(): Promise<void> { await Promise.all([this.shells.detachAll(), this.previews.closeAll()]); }
 
   private closeAll(sessionId: string): void {
     if (this.ctx.isClosed) return;
@@ -90,8 +106,18 @@ export function registerTabRoutes(app: FastifyInstance, ctx: RouteContext): void
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     if (session.archived) return reply.code(409).send({ error: '请先取消归档' });
     if (tabs.list(session.id).length >= MAX_TABS) return reply.code(409).send({ error: `一个对话最多开 ${MAX_TABS} 个标签` });
-    if (req.body?.kind !== 'terminal') return reply.code(400).send({ error: 'kind must be terminal' });
-    return reply.code(201).send(tabs.addTerminal(session));
+    const kind = req.body?.kind;
+    if (kind !== 'terminal' && kind !== 'browser') return reply.code(400).send({ error: 'kind must be terminal or browser' });
+    return reply.code(201).send(tabs.add(session, kind));
+  });
+
+  app.patch<Tab & { Body: { url?: string } }>('/api/tabs/:id', async (req, reply) => {
+    const row = tabs.get(req.params.id);
+    if (!row) return reply.code(404).send(gone);
+    const url = row.kind === 'browser' && typeof req.body?.url === 'string' ? parseLocalAddress(req.body.url) : null;
+    if (!url) return reply.code(400).send({ error: '只能打开这台机器自己的网页：输入端口（3000）或 localhost 地址' });
+    if (!row.remote_host_id && Number(new URL(url).port || 80) === ctx.port) return reply.code(400).send({ error: '这是 Relay 自己的端口，不能在预览里打开' });
+    return tabs.setUrl(row, url);
   });
 
   app.delete<Tab>('/api/tabs/:id', async (req, reply) => {
@@ -104,7 +130,7 @@ export function registerTabRoutes(app: FastifyInstance, ctx: RouteContext): void
 
   app.post<Tab & { Body: { cols?: number; rows?: number; anew?: boolean } }>('/api/tabs/:id/connect', async (req, reply): Promise<TabTerminal | undefined> => {
     const row = tabs.get(req.params.id);
-    if (!row) return reply.code(404).send(gone);
+    if (row?.kind !== 'terminal') return reply.code(404).send(gone);
     try {
       await tabs.shells.open(row, size(req.body) ?? { cols: 120, rows: 36 }, req.body?.anew === true);
     } catch (err) {

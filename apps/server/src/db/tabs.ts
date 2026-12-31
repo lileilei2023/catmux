@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ChatTab } from '@relay/shared';
 
-export interface TabRow extends Pick<ChatTab, 'id' | 'session_id' | 'kind' | 'title' | 'created_at'> {
+export interface TabRow extends Pick<ChatTab, 'id' | 'session_id' | 'kind' | 'title' | 'url' | 'created_at'> {
   /** Kept here because the chat may be gone when the tab still has to be cleaned up. */
   remote_host_id: string | null;
   cwd: string;
@@ -14,7 +14,7 @@ export interface TabRow extends Pick<ChatTab, 'id' | 'session_id' | 'kind' | 'ti
 export class TabStore {
   constructor(private readonly db: DatabaseSync) {
     this.db.exec(`CREATE TABLE IF NOT EXISTS chat_tabs (
-      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT,
       remote_host_id TEXT, cwd TEXT NOT NULL, closing INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`);
   }
 
@@ -34,6 +34,10 @@ export class TabStore {
     this.db.prepare('INSERT INTO chat_tabs (id, session_id, kind, title, remote_host_id, cwd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(id, input.session_id, input.kind, input.title, input.remote_host_id, input.cwd, Date.now());
     return this.get(id)!;
+  }
+
+  setUrl(id: string, url: string, title: string): void {
+    this.db.prepare('UPDATE chat_tabs SET url = ?, title = ? WHERE id = ?').run(url, title, id);
   }
 
   setClosing(id: string): void {

@@ -7,6 +7,7 @@ const send = <T,>(method: string, url: string, body: unknown = {}) => requestJso
 
 export const listTabs = (sessionId: string) => requestJson<TabsResponse>(`/api/sessions/${id(sessionId)}/tabs`).then(r => r.tabs);
 export const addTab = (sessionId: string, tab: { kind: ChatTab['kind'] }) => send<ChatTab>('POST', `/api/sessions/${id(sessionId)}/tabs`, tab);
+export const setTabUrl = (tabId: string, url: string) => send<ChatTab>('PATCH', `/api/tabs/${id(tabId)}`, { url });
 export const closeTab = (tabId: string) => send<{ ok: true }>('DELETE', `/api/tabs/${id(tabId)}`);
 export const connectTab = (tabId: string, options: { cols: number; rows: number; anew?: boolean }) =>
   send<TabTerminal>('POST', `/api/tabs/${id(tabId)}/connect`, options);
