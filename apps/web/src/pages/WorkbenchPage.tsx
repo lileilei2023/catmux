@@ -61,6 +61,7 @@ export function WorkbenchPage() {
     sendMessage,
     abortSession,
     composerDraftSeed,
+    suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
     loading,
@@ -125,6 +126,23 @@ export function WorkbenchPage() {
     } catch (err) { showToast(`没有登记上：${String(err)}`); } finally { setSending(false); }
   }
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** Suggestions that were typed over, by chat. The same one does not come back. */
+  const [typedOver, setTypedOver] = useState<Record<string, string>>({});
+  const offered = activeSession ? suggestions[activeSession.id] : undefined;
+  useEffect(() => {
+    if (activeSession && offered && draft) setTypedOver(prev => ({ ...prev, [activeSession.id]: offered }));
+  }, [activeSession?.id, offered, draft]);
+  // The next turn may end in the same suggestion, and then it is a new one.
+  useEffect(() => {
+    if (activeSession && !offered) setTypedOver(({ [activeSession.id]: _, ...rest }) => rest);
+  }, [activeSession?.id, offered]);
+  const suggestion = activeSession && offered && !draft && !busy && !attachments.hasFiles && activeSession.status === 'idle'
+    && typedOver[activeSession.id] !== offered ? offered : null;
+  function takeSuggestion() {
+    if (!suggestion) return;
+    setDraft(suggestion);
+    textareaRef.current?.focus();
+  }
   const lastSeedNonceRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -415,7 +433,13 @@ export function WorkbenchPage() {
     }
   };
 
+  const next = pendingSwitch ? null : suggestion;
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab' && next && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      takeSuggestion();
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
@@ -616,13 +640,14 @@ export function WorkbenchPage() {
               </div>
             )}
 
+            <div className="composer-input">
             <textarea
               ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder={
-                pendingSwitch
+                next ? '' : pendingSwitch
                   ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${getModelDisplayLabel(pendingSwitch.agentCli, pendingSwitch.model)}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`
                   : isRunning
                     ? '补充要求…（回车发送，Shift+回车换行）'
@@ -630,6 +655,10 @@ export function WorkbenchPage() {
               }
               aria-label={pendingSwitch ? '新建对话并发送' : '发送消息'}
             />
+            {next && <button type="button" className="suggestion" tabIndex={-1} aria-label={`填入 Claude 推荐的下一句：${next}`}
+              title="Claude 推荐的下一句，按 Tab 或点击填入，不会自动发送" onClick={takeSuggestion}>
+              <span>{next}</span><kbd>Tab</kbd></button>}
+            </div>
             <div className="row bottom">
               {actions}
               <ModelEffortPicker

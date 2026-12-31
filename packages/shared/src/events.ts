@@ -114,6 +114,7 @@ export type SseEventType =
   | 'limits'
   | 'git'
   | 'terminal'
+  | 'suggestion'
   | 'heartbeat';
 
 export type SseEnvelope =
@@ -136,6 +137,8 @@ export type SseEnvelope =
   /** sessionId is null for the project's own checkout. Chats that share a checkout are told apart by state.path. */
   | { type: 'git'; data: { sessionId: string | null; projectId: string; state: GitState } }
   | { type: 'terminal'; data: TerminalOutputPayload }
+  /** What Claude suggests to say next; null when that is over. */
+  | { type: 'suggestion'; data: { sessionId: string; text: string | null } }
   | { type: 'heartbeat'; data: { ts: number } };
 
 /**

@@ -2983,3 +2983,13 @@ label.field > * {
 .insbody > .page { padding: 0; overflow: visible; background: none; }
 .insbody > .page > .pageinner { margin: 0; max-width: none; }
 .insbody > .page .home-section { margin-top: 14px; }
+
+/* ---- What Claude suggests to say next ---- */
+.composer-input { position: relative; }
+.suggestion { position: absolute; top: 0; left: 0; max-width: 100%; padding: 0 2px; gap: 8px; align-items: flex-start; font-size: 14px; line-height: 1.5; text-align: left; white-space: normal; color: #9d9b92; cursor: text; }
+.suggestion span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.suggestion:hover { color: var(--muted); }
+.suggestion kbd { flex: none; margin-top: 2px; padding: 0 5px; border: 1px solid var(--line); border-radius: 5px; font: 11px/16px var(--mono); color: var(--soft); }
+.setting-switch { gap: 18px; cursor: pointer; }
+.setting-switch b, .setting-switch .small { display: block; }
+@media (hover: none) { .suggestion kbd { display: none; } }

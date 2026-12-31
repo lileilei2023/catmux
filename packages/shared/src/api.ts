@@ -446,3 +446,11 @@ export type TrainsListResponse = ListResponse<Train>;
 export type SchedulesListResponse = ListResponse<Schedule>;
 export type InsightsResponse = InsightsToday;
 export interface LimitsResponse { limits: AgentLimits[] }
+
+/** For all projects and chats. */
+export interface RelaySettings {
+  /** Let Claude Code suggest the next message after each turn. */
+  prompt_suggestions: boolean;
+}
+/** By session id. */
+export interface SuggestionsResponse { suggestions: Record<string, string> }

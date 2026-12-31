@@ -42,7 +42,7 @@ import type {
 } from '@relay/shared';
 import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
-import { answerMenu as postMenuAnswer, getHome, listSessionRuns } from '../api/flowApi';
+import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { onceStore } from '../utils/attention';
 import type { AgentLimits, GitState } from '@relay/shared';
@@ -50,7 +50,7 @@ import { useAttention } from './useAttention';
 import { useStatus } from './useStatus';
 
 export type PageKey = 'work' | 'home' | 'schedule' | 'settings';
-export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'usage';
+export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'chat' | 'usage';
 export type InspectorTab = 'progress' | 'files' | 'history' | 'diff' | 'tests' | 'art';
 
 /** The place in a chat to show: a tool call, or whatever was said around a moment. */
@@ -99,6 +99,8 @@ interface RelayContextValue {
   artifactsBySession: Record<string, Artifact[]>;
   diffBySession: Record<string, SessionDiffResponse>;
   subscribeTerminal: (fn: TerminalListener) => () => void;
+  /** What Claude suggests to say next, by chat. */
+  suggestions: Record<string, string>;
   insights: InsightsToday | null;
   health: HealthResponse | null;
   loading: boolean;
@@ -259,6 +261,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [panelRunId, setPanelRunId] = useState<string | null>(null);
   const [panelTrail, setPanelTrail] = useState<Detail[]>([]);
+  const [suggestions, setSuggestions] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (sseStatus === 'connected') getSuggestions().then(setSuggestions, () => {});
+  }, [sseStatus]);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('project');
   const [chatAnchor, setChatAnchor] = useState<ChatAnchor | null>(null);
 
@@ -717,6 +723,11 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           case 'pull_request':
             setFlowVersion(v => v + 1);
             break;
+          case 'suggestion': {
+            const { sessionId, text } = env.data;
+            setSuggestions(({ [sessionId]: _, ...rest }) => (text === null ? rest : { ...rest, [sessionId]: text }));
+            break;
+          }
           case 'pipelines':
             setPipelinesVersion(v => v + 1);
             break;
@@ -1410,6 +1421,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     artifactsBySession,
     diffBySession,
     subscribeTerminal,
+    suggestions,
     insights,
     health,
     loading,

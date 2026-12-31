@@ -274,6 +274,8 @@ export function handleClaudeHookEvent(
       const agentId = typeof payload.agent_id === 'string' && payload.agent_id ? payload.agent_id : undefined;
       const agentType =
         typeof payload.agent_type === 'string' && payload.agent_type ? payload.agent_type : undefined;
+      // Claude's own helper, such as the one that suggests the next message: it never started, and has no type.
+      if (agentId && !agentType && !state.activeSubagentIds.has(agentId)) return;
 
       if (agentId && state.activeSubagentIds.has(agentId)) {
         state.activeSubagentIds.delete(agentId);

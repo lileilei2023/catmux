@@ -27,6 +27,7 @@ import { registerRemoteHostRoutes } from './routes/remote-hosts.js';
 import { registerRunRoutes } from './routes/runs.js';
 import { registerScheduleRoutes } from './routes/schedules.js';
 import { registerSessionRoutes } from './routes/sessions.js';
+import { registerSettingsRoutes } from './routes/settings.js';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTrainRoutes } from './routes/trains.js';
@@ -285,6 +286,7 @@ export async function createRelayApp(
   registerFlowRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerRunRoutes(app, ctx);
+  registerSettingsRoutes(app, ctx);
   registerToolRoutes(app, ctx);
   registerLimitsRoutes(app, ctx);
   registerGitRoutes(app, ctx);
@@ -330,6 +332,7 @@ export async function createRelayApp(
     await engine.stop();
     ctx.subagents.close();
     ctx.menus.close();
+    ctx.suggestions.close();
     ctx.limits.close();
     ctx.git.close();
     ctx.cancelAllPendingNeedsYou();

@@ -81,6 +81,8 @@ export interface TaskNotice {
 
 export interface RunnerCallbacks {
   outbox?: MessageOutbox;
+  /** Whether Claude Code suggests the next message; said either way when it starts. */
+  promptSuggestions?: boolean;
   /** Resume reading at the last complete transcript line, scoped to this CLI session. */
   transcriptCursor?: { offset: number; through: number; lastUsage?: UsageDelta };
   onTranscriptOffset?: (offset: number) => void;

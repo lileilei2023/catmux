@@ -19,8 +19,10 @@ import type {
   UsageEventPayload,
 } from '@relay/shared';
 import type { RelayDatabase } from '../db/database.js';
+import { SettingsStore } from '../db/settings.js';
 import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
+import { SuggestionWatcher } from '../runners/suggestions.js';
 import { ToolChecker } from '../runners/tools.js';
 import { shellExec } from '../runners/tmux.js';
 import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
@@ -80,6 +82,8 @@ export class RouteContext {
   private readonly startingSessions = new Map<string, Promise<void>>();
 
   public readonly menus: MenuWatcher = new MenuWatcher(this);
+  public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
+  public readonly settings: SettingsStore;
   /** What a chat was doing when a question came up; it goes back to that. */
   private readonly beforeAsk = new Map<string, SessionStatus>();
   /** Chats whose settings changed while their CLI ran with the old ones. */
@@ -115,6 +119,7 @@ export class RouteContext {
     claudeProjectsRoot?: string;
   }) {
     this.db = params.db;
+    this.settings = new SettingsStore(params.db.db);
     this.sse = params.sse;
     this.registry = params.registry;
     this.hookToken = params.hookToken;
@@ -257,6 +262,14 @@ export class RouteContext {
     else this.outdated.add(session.id);
   }
 
+  /** A setting that Claude reads only when it starts changed: each chat starts it anew with its next message. */
+  public restartClaudeLater(): void {
+    for (const id of this.activeSessions) {
+      const session = this.db.getSession(id);
+      if (session?.runner_mode === 'native' && (session.agent_cli ?? 'claude') === 'claude') this.outdated.add(id);
+    }
+  }
+
   /** Back to a CLI that went on without Relay. Never starts one. */
   public async reattach(session: Session): Promise<void> {
     if (this.isSessionActive(session.id) || this.startingSessions.has(session.id)) return;
@@ -367,7 +380,7 @@ export class RouteContext {
   }
 
   /** The newest thing said in the chat is a finished reply. */
-  private turnIsOver(sessionId: string): boolean {
+  public turnIsOver(sessionId: string): boolean {
     const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
     const stop = last?.kind === 'assistant' ? last.payload.stopReason : null;
     return typeof stop === 'string' && stop !== 'tool_use' && stop !== 'pause_turn';
@@ -442,6 +455,7 @@ export class RouteContext {
   }
 
   public markSessionInactive(sessionId: string): void {
+    this.suggestions.drop(sessionId);
     this.activeSessions.delete(sessionId);
   }
 
@@ -472,6 +486,7 @@ export class RouteContext {
 
   public clearTerminalBuffer(sessionId: string): void {
     this.menus.forget(sessionId);
+    this.suggestions.forget(sessionId);
     this.terminalBuffer.delete(sessionId);
     this.screens.get(sessionId)?.dispose();
     this.screens.delete(sessionId);
@@ -517,6 +532,7 @@ export class RouteContext {
       // While Relay closes nothing is taken in: what the next start has not read, it will act on.
       onTranscriptOffset: offset => { if (!this.isClosed) this.db.saveTranscriptOffset(sessionId, offset); },
       outbox: this.db.outbox(sessionId),
+      promptSuggestions: this.settings.get().prompt_suggestions,
       onEvent: (event: NormalizedEvent) => {
         if (this.isClosed || !this.db.getSession(sessionId)) return;
         // Native observers report usage both as a delta and as a display event.
@@ -632,6 +648,8 @@ export class RouteContext {
         if (waiting) this.beforeAsk.set(sessionId, status);
         else if (status === 'needs_you') this.holdForAnswer(sessionId);
         else this.setStatus(sessionId, status);
+        if (status === 'idle') this.suggestions.touch(sessionId);
+        else this.suggestions.drop(sessionId);
         this.engine.sessionStatus(sessionId, status);
         if (detail && status === 'error') {
           const ev = this.db.appendEvent({
@@ -653,7 +671,10 @@ export class RouteContext {
           type: 'terminal',
           data: { sessionId, data: chunk, sequence, stream: 'pty' },
         });
-        if (session.runner_mode === 'native') this.menus.touch(sessionId);
+        if (session.runner_mode === 'native') {
+          this.menus.touch(sessionId);
+          this.suggestions.touch(sessionId);
+        }
       },
 
       onArtifact: (notice: NewArtifactNotice) => {

@@ -291,22 +291,21 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     return managed.link.reattach();
   }
 
-  private invocation(input: StartSessionInput, claudeSessionId: string): NativeAgentInvocation {
+  private invocation(input: StartSessionInput, claudeSessionId: string, cb: RunnerCallbacks): NativeAgentInvocation {
     const invocation = buildNativeAgentInvocation(input, claudeSessionId, {
       claudeBinary: this.options.claudeBinary,
       codexBinary: this.options.codexBinary,
       agyBinary: this.options.agyBinary,
       customBinary: this.options.customBinary,
     });
-    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode }) : null;
+    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode, promptSuggestions: cb.promptSuggestions }) : null;
     if (settings) invocation.args.push('--settings', settings);
     return invocation;
   }
 
-
   private shellCommand(input: StartSessionInput, managed: ManagedNativeSession): string {
     const line = (next: StartSessionInput) => {
-      const { command, args } = this.invocation(next, managed.claudeSessionId);
+      const { command, args } = this.invocation(next, managed.claudeSessionId, managed.callbacks);
       return `cd ${shellQuote(input.cwd)} && exec ${[command, ...args].map(shellQuote).join(' ')}`;
     };
     return managed.agentCli === 'claude' && input.claudeSessionId && !input.forkFromClaudeSessionId
@@ -364,7 +363,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         tmux: this.options.tmux,
         exec: this.exec,
         open: (script, size) => {
-          const direct = this.invocation(input, claudeSessionId);
+          const direct = this.invocation(input, claudeSessionId, cb);
           return new PtyProcess({
             command: script === null ? direct.command : '/bin/sh',
             args: script === null ? direct.args : ['-c', posixCommand(script)],

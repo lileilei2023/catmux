@@ -381,6 +381,7 @@ export class RelayApiClient {
       'artifact_deleted',
       'usage',
       'terminal',
+      'suggestion',
       'heartbeat',
     ];
 
