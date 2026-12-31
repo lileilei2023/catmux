@@ -23,6 +23,7 @@ import {
   decomposeTasksWithClarifications,
 } from '../scheduler/index.js';
 import { recordLanePullRequest, syncPullRequest } from '../scheduler/blocks/publish.js';
+import { knownIssues, recordIssue } from '../scheduler/issues.js';
 import type { RouteContext } from './context.js';
 
 export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -146,13 +147,8 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
         runner: projectRunner(project, ctx),
       });
 
-      const existingIssueNums = new Set(
-        ctx.db
-          .listTasks({ projectId: project.id })
-          // Issues started from the home page live on in the lane that closes them.
-          .flatMap((t) => [t.github_issue_num, ...t.context?.issueNumbers ?? []])
-          .filter((n): n is number => typeof n === 'number'),
-      );
+      // Issues started from the home page live on in the lane that closes them.
+      const existingIssueNums = knownIssues(ctx.engine, project.id);
 
       const items: Task[] = [];
       let skippedExisting = 0;
@@ -161,19 +157,10 @@ export function registerTaskRoutes(app: FastifyInstance, ctx: RouteContext): voi
           skippedExisting += 1;
           continue;
         }
-        const task = ctx.db.createTask({
-          project_id: project.id,
-          train_id: body.train_id ?? null,
-          github_issue_num: draft.github_issue_num,
-          title: draft.title,
-          description: draft.description,
-          acceptance: draft.acceptance,
-          priority: draft.priority,
-          status: 'ready',
-        });
+        // This list does not say who belongs to the repository; the next look at the issues does.
+        const task = recordIssue(ctx.engine, project, { ...draft, number: draft.github_issue_num, body: draft.description, member: false },
+          { priority: draft.priority, trainId: body.train_id });
         existingIssueNums.add(draft.github_issue_num);
-        ctx.sse.broadcast({ type: 'task', data: task });
-        ctx.engine.ensureItems(task);
         items.push(task);
       }
 

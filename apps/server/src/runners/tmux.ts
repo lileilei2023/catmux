@@ -155,6 +155,24 @@ rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg"
 ! T has-session -t "=$S" 2>/dev/null`;
 }
 
+/**
+ * Ends a shell with everything that was started in it, also what ignores the closing
+ * terminal ("nohup", "&"). The list is made first: afterwards nothing leads to them.
+ */
+export function endShellScript(o: TmuxOptions, id: string): string {
+  return `${prelude(o, id)}command -v tmux >/dev/null 2>&1 || exit 0
+at() { T display-message -p -t "=$S:" "$1" 2>/dev/null; }
+TTY=$(at '#{pane_tty}'); P=
+if [ -n "$TTY" ]; then
+  P=$({ ps -t "\${TTY#/dev/}" -o pid=; ps -A -o pid=,ppid= | awk -v root="$(at '#{pane_pid}')" '
+    { parent[$1] = $2 } END { for (p in parent) { q = p; for (n = 0; q in parent && q != root && n < 64; n++) q = parent[q]; if (q == root) print p } }'; } 2>/dev/null | sort -un)
+fi
+T kill-session -t "=$S" 2>/dev/null
+rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg"
+[ -z "$P" ] || { kill -HUP $P; kill -TERM $P; sleep 0.4; kill -KILL $P; } 2>/dev/null
+! T has-session -t "=$S" 2>/dev/null`;
+}
+
 // Claude's input line: a rule, then the prompt sign and a no-break space. Menus
 // use an ordinary space, and hide the input line.
 const READY = `ready() { T capture-pane -p -t "=$S:" 2>/dev/null | LC_ALL=C grep -A1 "$(printf '\\342\\224\\200\\342\\224\\200\\342\\224\\200')" | LC_ALL=C grep -q "^$(printf '\\342\\235\\257\\302\\240')"; }

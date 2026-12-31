@@ -183,6 +183,8 @@ function mapTrain(row: RawRow): Train {
     block_index: asNullableNumber(row.block_index),
     merged_sha: asNullableString(row.merged_sha),
     released_at: asNullableNumber(row.released_at),
+    express: Boolean(row.express),
+    due_at: asNullableNumber(row.due_at),
     id: asString(row.id),
     project_id: asString(row.project_id),
     name: asString(row.name),
@@ -449,6 +451,8 @@ export class RelayDatabase {
     this.ensureColumnExists('trains', 'block_index', 'INTEGER');
     this.ensureColumnExists('trains', 'merged_sha', 'TEXT');
     this.ensureColumnExists('trains', 'released_at', 'INTEGER');
+    this.ensureColumnExists('trains', 'express', 'INTEGER');
+    this.ensureColumnExists('trains', 'due_at', 'INTEGER');
     this.ensureColumnExists('projects', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'agent_cli', "TEXT NOT NULL DEFAULT 'claude'");
@@ -473,6 +477,9 @@ export class RelayDatabase {
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumnExists('runs', 'before_edit_cost_usd', 'REAL');
     this.ensureColumnExists('runs', 'first_edit_at', 'INTEGER');
+    this.ensureColumnExists('runs', 'block_id', 'TEXT');
+    for (const [column, type] of [['priority', 'TEXT'], ['priority_by', 'TEXT'], ['source', 'TEXT'], ['issue_number', 'INTEGER'], ['issue_url', 'TEXT'],
+      ['issue_author', 'TEXT'], ['labels_json', 'TEXT'], ['external', 'INTEGER'], ['confirmed_at', 'INTEGER']]) this.ensureColumnExists('items', column, type);
     this.ensureColumnExists('runs', 'log_bytes', 'INTEGER NOT NULL DEFAULT 0');
     this.repriceOldUsage();
     this.fillContextWindows();
@@ -1281,9 +1288,10 @@ export class RelayDatabase {
       AND json_extract(payload_json, '$.code') = ? LIMIT 1`).get(sessionId, code));
   }
 
-  public hasFlowNote(sessionId: string): boolean {
+  /** `standing`: the one that holds for later messages too, not one that came with a single message. */
+  public hasFlowNote(sessionId: string, standing = true): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND kind = 'user'
-      AND json_extract(payload_json, '$.flow') IS NOT NULL LIMIT 1`).get(sessionId));
+      AND json_extract(payload_json, '$.flow') IN (${standing ? "'auto'" : "'auto', 'train'"}) LIMIT 1`).get(sessionId));
   }
 
   /** A chat that boards requirements repeatedly points at its latest task. */

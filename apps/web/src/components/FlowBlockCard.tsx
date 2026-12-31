@@ -1,12 +1,12 @@
 import { parseFlowBody, type FlowItem } from '@relay/shared';
 import { Icon } from './Icon';
 
-function ItemRow({ item }: { item: Pick<FlowItem, 'id' | 'title' | 'lane' | 'verify' | 'accept'> & { status?: FlowItem['status'] } }) {
+function ItemRow({ item }: { item: Pick<FlowItem, 'id' | 'title' | 'lane' | 'verify' | 'accept'> & { agent?: string; status?: FlowItem['status'] } }) {
   const icon = item.status === 'done' ? 'CircleCheck' : item.status === 'blocked' ? 'CircleAlert' : 'CircleDashed';
   return <li>
     <Icon name={icon} size={15} className={item.status === 'done' ? 'green' : item.status === 'blocked' ? 'orange' : 'dim'} />
     <div>
-      <span>{item.id}. {item.title}</span>{item.lane && <span className="lane">lane {item.lane}</span>}
+      <span>{item.id}. {item.title}</span>{item.lane && <span className="lane">lane {item.lane}{item.agent === 'codex' && ' · Codex'}</span>}
       {(item.verify || item.accept.length > 0) && <small>{item.verify || '验收：' + item.accept.join('；')}</small>}
     </div>
   </li>;

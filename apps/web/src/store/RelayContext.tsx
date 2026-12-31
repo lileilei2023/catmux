@@ -6,10 +6,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type ReactNode,
+  type SetStateAction,
 } from 'react';
 import type {
   Artifact,
+  ChatTab,
   CreateArtifactRequest,
   CreateProjectRequest,
   CreateRemoteHostRequest,
@@ -40,15 +43,17 @@ import type {
 } from '@relay/shared';
 import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
-import { answerMenu as postMenuAnswer, getHome, listSessionRuns } from '../api/flowApi';
+import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
+import { listTabs } from '../api/tabsApi';
 import { onceStore } from '../utils/attention';
 import type { AgentLimits, GitState } from '@relay/shared';
 import { useAttention } from './useAttention';
 import { useStatus } from './useStatus';
+import { getHostStatus } from '../api/statusApi';
 
 export type PageKey = 'work' | 'home' | 'schedule' | 'settings';
-export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'usage';
+export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'chat' | 'usage';
 export type InspectorTab = 'progress' | 'files' | 'history' | 'diff' | 'tests' | 'art';
 
 /** The place in a chat to show: a tool call, or whatever was said around a moment. */
@@ -97,6 +102,10 @@ interface RelayContextValue {
   artifactsBySession: Record<string, Artifact[]>;
   diffBySession: Record<string, SessionDiffResponse>;
   subscribeTerminal: (fn: TerminalListener) => () => void;
+  /** What Claude suggests to say next, by chat. */
+  suggestions: Record<string, string>;
+  /** Terminals and web pages beside a chat; undefined until they were read. */
+  tabsBySession: Record<string, ChatTab[] | undefined>;
   insights: InsightsToday | null;
   health: HealthResponse | null;
   loading: boolean;
@@ -130,6 +139,9 @@ interface RelayContextValue {
   /** Shows the process of a run beside the chat. */
   panelRunId: string | null;
   showRun: (id: string | null) => void;
+  /** Requirements and trains opened beside the chat, the last one on top. */
+  panelTrail: Detail[];
+  setPanelTrail: Dispatch<SetStateAction<Detail[]>>;
   limits: AgentLimits[];
   gitBySession: Record<string, GitState>;
   gitByProject: Record<string, GitState>;
@@ -190,6 +202,7 @@ interface RelayContextValue {
   addRemoteHost: (req: CreateRemoteHostRequest) => Promise<RemoteHost>;
   editRemoteHost: (id: string, req: UpdateRemoteHostRequest) => Promise<RemoteHost>;
   removeRemoteHost: (id: string) => Promise<void>;
+  checkRemoteHost: (id: string) => Promise<RemoteHost>;
   selectProject: (projectId: string) => void;
   createProject: (req: CreateProjectRequest) => Promise<Project>;
   updateProject: (projectId: string, req: UpdateProjectRequest) => Promise<Project | null>;
@@ -253,6 +266,11 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const openTrainId = shown?.kind === 'train' ? shown.id : null;
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [panelRunId, setPanelRunId] = useState<string | null>(null);
+  const [panelTrail, setPanelTrail] = useState<Detail[]>([]);
+  const [suggestions, setSuggestions] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (sseStatus === 'connected') getSuggestions().then(setSuggestions, () => {});
+  }, [sseStatus]);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('project');
   const [chatAnchor, setChatAnchor] = useState<ChatAnchor | null>(null);
 
@@ -530,7 +548,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     setInspectorTab('progress');
     setInspectorHidden(false);
   }, []);
-  useEffect(() => setPanelRunId(null), [activeSessionId]);
+  useEffect(() => { setPanelRunId(null); setPanelTrail([]); }, [activeSessionId]);
   const startChat = useCallback((projectId: string) => {
     setActiveProjectId(projectId);
     setActiveSessionId(null);
@@ -545,6 +563,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     setSettingsTab(tab);
     setActivePage('settings');
   }, [setActivePage]);
+
+  const [tabsBySession, setTabs] = useState<Record<string, ChatTab[] | undefined>>({});
+  useEffect(() => {
+    if (!activeSessionId || sseStatus !== 'connected') return;
+    let stale = false;
+    listTabs(activeSessionId).then(list => { if (!stale) setTabs(prev => ({ ...prev, [activeSessionId]: list })); }, () => {});
+    return () => { stale = true; };
+  }, [activeSessionId, sseStatus]);
 
   // Load session details when activeSessionId changes
   useEffect(() => {
@@ -711,6 +737,23 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           case 'pull_request':
             setFlowVersion(v => v + 1);
             break;
+          case 'tab': {
+            const tab = env.data;
+            // A list that was not read yet comes whole.
+            setTabs(({ [tab.session_id]: list, ...rest }) => ({ ...rest, [tab.session_id]: list
+              && (list.some(t => t.id === tab.id) ? list.map(t => (t.id === tab.id ? tab : t)) : [...list, tab]) }));
+            break;
+          }
+          case 'tab_closed': {
+            const { id, sessionId } = env.data;
+            setTabs(({ [sessionId]: list, ...rest }) => ({ ...rest, [sessionId]: list?.filter(t => t.id !== id) }));
+            break;
+          }
+          case 'suggestion': {
+            const { sessionId, text } = env.data;
+            setSuggestions(({ [sessionId]: _, ...rest }) => (text === null ? rest : { ...rest, [sessionId]: text }));
+            break;
+          }
           case 'pipelines':
             setPipelinesVersion(v => v + 1);
             break;
@@ -826,6 +869,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     },
     [showToast],
   );
+
+  /** Whether a device answers now; the list then shows it everywhere. */
+  const checkRemoteHost = useCallback(async (id: string): Promise<RemoteHost> => {
+    const now = await getHostStatus(id);
+    setRemoteHosts((prev) => prev.map((h) => (h.id === now.id ? now : h)));
+    return now;
+  }, []);
 
   const removeRemoteHost = useCallback(
     async (id: string): Promise<void> => {
@@ -1404,6 +1454,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     artifactsBySession,
     diffBySession,
     subscribeTerminal,
+    suggestions,
+    tabsBySession,
     insights,
     health,
     loading,
@@ -1428,6 +1480,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     closeRun,
     panelRunId,
     showRun,
+    panelTrail,
+    setPanelTrail,
     limits,
     gitBySession,
     gitByProject,
@@ -1476,6 +1530,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     addRemoteHost,
     editRemoteHost,
     removeRemoteHost,
+    checkRemoteHost,
     selectProject,
     createProject,
     updateProject,
@@ -1505,6 +1560,21 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   };
 
   return <RelayContext.Provider value={value}>{children}</RelayContext.Provider>;
+}
+
+/** Requirements, trains and runs opened from inside show up beside the chat instead of replacing the page. */
+export function BesideChat({ children }: { children: ReactNode }) {
+  const relay = useRelay();
+  const { panelTrail, setPanelTrail, showRun } = relay;
+  const open = (next: Detail) => { showRun(null); setPanelTrail(prev => stepTo(prev, next)); };
+  return <RelayContext.Provider value={{
+    ...relay,
+    openItem: id => open({ kind: 'item', id }),
+    openTrain: id => open({ kind: 'train', id }),
+    closeDetail: () => setPanelTrail(prev => prev.slice(0, -1)),
+    detailBehind: panelTrail.at(-2)?.kind ?? null,
+    openRun: showRun,
+  }}>{children}</RelayContext.Provider>;
 }
 
 export function useRelay(): RelayContextValue {

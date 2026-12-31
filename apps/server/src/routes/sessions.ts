@@ -54,6 +54,7 @@ import {
   shellQuoteRemotePath,
 } from '../runners/remote/index.js';
 import { shellExec } from '../runners/tmux.js';
+import { aboutLane } from '../scheduler/lane-name.js';
 import { cutPoint, userPrompts, type CutResult } from '../runners/transcript-cut.js';
 import type { RouteContext } from './context.js';
 
@@ -486,7 +487,7 @@ A=$(git rev-parse -q --verify refs/stash)
 }
 
 function flowMode(value: unknown): FlowMode | undefined {
-  return value === 'auto' || value === 'train' ? value : undefined;
+  return value === 'auto' || value === 'train' || value === 'plain' ? value : undefined;
 }
 
 export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -551,14 +552,14 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         .code(400)
         .send({ error: 'Invalid effort: must be one of default, low, medium, high, xhigh, max' });
     }
-    const effort: EffortLevel = body.effort ?? 'default';
+    let effort: EffortLevel = body.effort ?? 'default';
 
     if (body.model !== undefined && body.model !== null) {
       if (typeof body.model !== 'string' || CONTROL_CHARS_RE.test(body.model)) {
         return reply.code(400).send({ error: 'Invalid model parameter' });
       }
     }
-    const model =
+    let model =
       typeof body.model === 'string' && body.model.trim().length > 0 ? body.model.trim() : null;
 
     if (body.fast_mode !== undefined && typeof body.fast_mode !== 'boolean') {
@@ -632,6 +633,9 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
 
     const missing = await ctx.missingCli({ runner_mode: runnerMode, remote_host_id: remoteHost?.id ?? null }, agentCli);
     if (missing) return reply.code(409).send({ error: missing, code: 'CLI_MISSING' });
+    const fitted = await ctx.fitModel({ runner_mode: runnerMode, remote_host_id: remoteHost?.id ?? null }, agentCli, model, effort);
+    if (fitted.error) return reply.code(409).send({ error: fitted.error, code: 'MODEL_MISSING' });
+    ({ model, effort } = fitted);
 
     // Red Line 2: 0-Token deterministic title derivation
     const title =
@@ -888,6 +892,14 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         patch.fast_mode = body.fast_mode;
       }
 
+      if (patch.model !== undefined || patch.effort !== undefined) {
+        const fitted = await ctx.fitModel(existing, effectiveAgentCli, patch.model !== undefined ? patch.model : existing.model ?? null, patch.effort ?? existing.effort ?? 'default');
+        // Only what was asked for can be refused; an old choice is looked at again when the CLI starts.
+        if (fitted.error && patch.model) return reply.code(409).send({ error: fitted.error, code: 'MODEL_MISSING' });
+        if (patch.model !== undefined) patch.model = fitted.model;
+        if (!fitted.error) patch.effort = fitted.effort;
+      }
+
       let updated = ctx.db.updateSession(existing.id, patch);
       if (!updated) {
         return reply.code(404).send({ error: 'Session not found' });
@@ -1039,13 +1051,13 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
 
       const agentCli: AgentCli =
         body.agent_cli ?? parent.agent_cli ?? remoteHost?.default_agent ?? 'claude';
-      const model =
+      let model =
         body.model !== undefined
           ? typeof body.model === 'string' && body.model.trim().length > 0
             ? body.model.trim()
             : null
           : (parent.model ?? null);
-      const effort: EffortLevel = body.effort ?? parent.effort ?? 'default';
+      let effort: EffortLevel = body.effort ?? parent.effort ?? 'default';
       const fastMode =
         body.fast_mode !== undefined ? body.fast_mode : (parent.fast_mode ?? false);
       const permissionMode = normalizePermissionModeForAgent(
@@ -1054,6 +1066,9 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       );
       const missing = await ctx.missingCli(parent, agentCli);
       if (missing) return reply.code(409).send({ error: missing, code: 'CLI_MISSING' });
+      const fitted = await ctx.fitModel(parent, agentCli, model, effort);
+      if (fitted.error && body.model) return reply.code(409).send({ error: fitted.error, code: 'MODEL_MISSING' });
+      ({ model, effort } = fitted);
 
       // The copy of Claude's record and the copied events end at the same point.
       const parentEvents = ctx.db.listEvents(parent.id, { limit: 10000 });
@@ -1401,7 +1416,9 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       }
       return {
         sessionId: session.id,
-        artifacts: ctx.db.listArtifacts(session.id),
+        // Reports from before they carried it say what they are about, too.
+        artifacts: ctx.db.listArtifacts(session.id).map((art) => (art.kind === 'gate_report' && !art.meta.about
+          ? { ...art, meta: { ...art.meta, about: aboutLane(ctx.db, art.task_id) } } : art)),
       };
     },
   );

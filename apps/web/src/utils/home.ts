@@ -84,6 +84,32 @@ export function groupHome(entries: HomeEntry[], store: NeedsYouItem[]): HomeGrou
   return out;
 }
 
+/** The cards that are about these requirements or their trains. */
+export function needsAbout(entries: HomeEntry[], store: NeedsYouItem[]): NeedsYouItem[] {
+  const tasks = new Set(entries.map(e => e.item.task_id));
+  const trains = new Set(entries.map(e => e.item.train_id));
+  return store.filter(need => {
+    const train = needTrain(need);
+    return needScope(need) !== 'chat' && (needTasks(need).some(id => tasks.has(id)) || (train !== null && trains.has(train)));
+  });
+}
+
+export interface StatusGroup { key: keyof HomeGroups; title: string; entries: HomeEntry[]; /** Trains that ask something. */ trains: NeedsYouItem[] }
+
+/** The groups of the home page as plain lists, for places that only have one column. Empty ones are left out. */
+export function statusGroups(groups: HomeGroups): StatusGroup[] {
+  const trains = groups.needs.flatMap(b => (b.need && needScope(b.need) === 'train' ? [b.need] : []));
+  const list: StatusGroup[] = [
+    // What a train carries stays under "waiting to depart".
+    { key: 'needs', title: '需要你', trains, entries: groups.needs.flatMap(b => (b.need && needScope(b.need) !== 'lane' ? [] : b.entries)) },
+    { key: 'active', title: '进行中', trains: [], entries: groups.active },
+    { key: 'ready', title: '等发车', trains: [], entries: groups.ready },
+    { key: 'todo', title: '已计划（还没开始）', trains: [], entries: groups.todo },
+    { key: 'done', title: '已关闭', trains: [], entries: groups.done },
+  ];
+  return list.filter(g => g.entries.length > 0 || g.trains.length > 0);
+}
+
 /** One requirement per line; list marks in front are not part of the title. */
 export function splitIntake(text: string): string[] {
   return text.split(/\r?\n/).map(line => line.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, '').trim()).filter(Boolean);

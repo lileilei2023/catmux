@@ -7,6 +7,7 @@ import {
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { enabled } from './engine.js';
+import { readTidy } from './tidy.js';
 
 export class ConversationFlow {
   /** Plans wait for the end of the turn, so the brief never lands in the middle of one. */
@@ -28,12 +29,13 @@ export class ConversationFlow {
   /** Text to hand to the CLI, and the marker stored with the user's message. */
   public outgoing(session: Session, text: string, mode?: FlowMode): { text: string; flow?: FlowMode } {
     if (!mode || text.trimStart().startsWith('/') || this.blocker(session)) return { text };
-    if (mode === 'auto') {
+    if (mode !== 'train') {
       const project = this.ctx.db.getProject(session.project_id)!;
       // Pipelines that end in a pull request; "change only" chats are left alone.
-      if (!enabled(this.ctx.db.flow.pipelineFor(project).lane).some((x) => x.kind === 'open_pr' || x.kind === 'merge')) return { text };
-      // Once per chat is enough: the note stays in the conversation's context.
-      if (this.ctx.db.hasFlowNote(session.id)) return { text };
+      const ships = enabled(this.ctx.db.flow.pipelineFor(project).lane).some((x) => x.kind === 'open_pr' || x.kind === 'merge');
+      // Once per chat is enough for "auto": the note stays in the conversation's context.
+      // For the same reason "plain" has to be said each time.
+      if (mode === 'auto' ? !ships || this.ctx.db.hasFlowNote(session.id) : !ships && !this.ctx.db.hasFlowNote(session.id, false)) return { text };
     }
     return { text: withFlowNote(text, mode), flow: mode };
   }
@@ -41,14 +43,22 @@ export class ConversationFlow {
   public observe(sessionId: string, text: string): void {
     const blocks: FlowBlock[] = parseFlowBlocks(text);
     for (const block of blocks) {
-      if (block.kind === 'plan') this.plans.set(sessionId, block.items);
+      if (block.kind === 'plan' && this.justTalk(sessionId)) {
+        this.ctx.engine.note(sessionId, '这条消息选的是「只聊天」，回复里的需求清单没有登记。要做的话，换成「按需求做完并发布」再发一次。', 'warn');
+      } else if (block.kind === 'plan') this.plans.set(sessionId, block.items);
       else this.ctx.engine.report(sessionId, block.items, block.lane);
     }
+    const tidy = readTidy(this.ctx, sessionId, text);
     const review = parseReview(text);
     if (review) this.ctx.engine.review(sessionId, review);
-    if (!blocks.length && !review && /^```relay-(plan|report|review)/m.test(text)) {
+    if (!blocks.length && !review && !tidy && /^```relay-(plan|report|review)/m.test(text)) {
       this.ctx.engine.note(sessionId, '需求清单的格式无法识别，没有登记。请让 Claude 重新输出 relay 代码块。', 'warn');
     }
+  }
+
+  /** The user's latest message was sent as "plain". */
+  private justTalk(sessionId: string): boolean {
+    return this.ctx.db.listEvents(sessionId, { limit: 500 }).filter((e) => e.kind === 'user').at(-1)?.payload.flow === 'plain';
   }
 
   /** Runs when a turn ends. */
@@ -69,6 +79,7 @@ export class ConversationFlow {
     const blocked = this.blocker(session);
     if (blocked) throw new Error(`需求没有登记：${blocked}`);
     const { items, tasks } = this.ctx.engine.register(session, planned);
-    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}，正在准备工作树。`);
+    const codex = tasks.filter((x) => this.ctx.engine.builtByCodex(x)).map((x) => x.lane_key ?? 'A');
+    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}${codex.length ? `，lane ${[...new Set(codex)].join('、')} 交给 Codex` : ''}，正在准备工作树。`);
   }
 }

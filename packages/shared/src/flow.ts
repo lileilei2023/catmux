@@ -11,8 +11,8 @@
 
 import type { FlowItem } from './types.js';
 
-/** auto: only when the message asks for changes. train: the user chose to build. */
-export type FlowMode = 'auto' | 'train';
+/** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
+export type FlowMode = 'auto' | 'train' | 'plain';
 
 const PLAN_RULES = [
   '先读必要的代码，把提到的每项需求都拆出来，不遗漏、不合并；关键信息不足先提问。然后在回复末尾输出下面的代码块并结束本轮，先不要改文件。Relay 会建好独立工作树，再把路径发给你。',
@@ -20,11 +20,14 @@ const PLAN_RULES = [
   '{"items":[{"title":"需求标题","accept":["可检查的验收标准"],"lane":"A","files":["要改的文件"]}]}',
   '```',
   '会改同一批文件、或有先后依赖的需求放同一条 lane；能一起做就不要分。',
+  '一条 lane 可以交给 Codex 做：给它的每一项加上 "agent":"codex"。只在用户点名要 Codex，或任务边界清楚、照标题和验收标准就能做、不需要本对话的上下文时才用；其他情况不写 agent。交给 Codex 的 lane 由 Relay 直接派给它，你不用做也不用回报。',
 ].join('\n');
 
 const NOTES: Record<FlowMode, string> = {
   auto: `Relay 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${PLAN_RULES}`,
   train: `Relay 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${PLAN_RULES}`,
+  // An earlier note stays in the conversation, so leaving this one out would not be enough.
+  plain: 'Relay 说明（固定文本，不是用户写的）：\n这条消息只聊天，照常回答。不要拆需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。本说明只管这一条消息。',
 };
 
 export function flowNote(mode: FlowMode): string {
@@ -54,7 +57,11 @@ export interface PlannedItem {
   lane?: string;
   /** Files the lane expects to change, relative to the repository. */
   files?: string[];
+  /** Who builds its lane; left out, the pipeline decides. */
+  agent?: LaneAgent;
 }
+
+export type LaneAgent = 'claude' | 'codex';
 
 export interface ReportedItem {
   id: number;
@@ -81,6 +88,11 @@ function cleanList(value: unknown, maxLength: number, maxCount: number): string[
   return (Array.isArray(value) ? value : [value]).map((x) => clean(x, maxLength)).filter(Boolean).slice(0, maxCount);
 }
 
+function agentOf(value: unknown): LaneAgent | undefined {
+  const name = clean(value, 20).toLowerCase();
+  return name === 'codex' || name === 'claude' ? name : undefined;
+}
+
 function parseJson(body: string): Record<string, unknown> | null {
   try {
     const raw: unknown = JSON.parse(body);
@@ -102,6 +114,7 @@ export function parseFlowBody(kind: string, body: string): FlowBlock | null {
         title: clean(x.title, 200),
         accept: cleanList(x.accept, 400, 20),
         lane: clean(x.lane, 20) || undefined,
+        ...(agentOf(x.agent) ? { agent: agentOf(x.agent) } : {}),
         ...(files.length ? { files } : {}),
       };
     }).filter((x) => x.title);
@@ -140,16 +153,24 @@ export function parseReview(text: string): ReviewResult | null {
   return issues.every((x) => x.problem) ? { issues, ...(lane ? { lane } : {}) } : null;
 }
 
-export interface PlannedLane { key: string; files: string[]; items: PlannedItem[] }
+export interface PlannedLane { key: string; files: string[]; items: PlannedItem[]; agent?: LaneAgent }
 
-/** Groups by the agent's own lane names; what exceeds `max` joins the closest lane. */
+/**
+ * Groups by the agent's own lane names; what exceeds `max` joins the closest lane. A lane has one builder: the first
+ * one named in it. What was meant for one builder never ends up with another, even if that takes one lane more.
+ */
 export function planLanes(planned: PlannedItem[], max: number): PlannedLane[] {
   const lanes: PlannedLane[] = [];
+  const keyOf = (x: PlannedItem) => x.lane?.replace(/^lane\s+/i, '') || planned[0].lane || 'A';
+  const builders = new Map<string, LaneAgent>();
+  for (const x of planned) if (x.agent && !builders.has(keyOf(x))) builders.set(keyOf(x), x.agent);
   for (const item of planned) {
-    const key = item.lane?.replace(/^lane\s+/i, '') || planned[0].lane || 'A';
+    const key = keyOf(item);
+    const agent = builders.get(key);
+    const alike = lanes.filter((x) => x.agent === agent);
     let lane = lanes.find((x) => x.key === key);
-    if (!lane && lanes.length < Math.max(1, max)) lanes.push(lane = { key, files: [], items: [] });
-    lane ??= lanes
+    if (!lane && (lanes.length < Math.max(1, max) || !alike.length)) lanes.push(lane = { key, files: [], items: [], ...(agent ? { agent } : {}) });
+    lane ??= alike
       .map((x) => ({ x, shared: x.files.filter((f) => item.files?.includes(f)).length }))
       .sort((a, b) => b.shared - a.shared || a.x.items.length - b.x.items.length)[0].x;
     lane.items.push(item);

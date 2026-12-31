@@ -11,10 +11,16 @@ import {
 import { createPortal } from 'react-dom';
 import {
   AGENT_MODEL_CATALOG,
+  deviceModel,
+  fitEffort,
   type AgentCli,
   type AgentModelOption,
+  type AgentModels,
+  type DeviceModels,
   type EffortLevel,
 } from '@relay/shared';
+import { useDeviceModels } from '../store/useDeviceModels';
+import { modelName } from '../utils/runLog';
 import { Icon } from './Icon';
 
 export interface ModelEffortValue {
@@ -72,11 +78,11 @@ export const EFFORT_STEPS: Array<{ value: EffortLevel; label: string }> = [
   { value: 'medium', label: '中' },
   { value: 'high', label: '高' },
   { value: 'xhigh', label: '极高' },
+  { value: 'max', label: '最高' },
 ];
 
 export function normalizeEffort(effort?: EffortLevel | null): EffortLevel {
   if (!effort) return 'default';
-  if (effort === 'max') return 'xhigh';
   return EFFORT_STEPS.some((s) => s.value === effort) ? effort : 'default';
 }
 
@@ -85,9 +91,37 @@ export function getEffortLabel(effort?: EffortLevel | null): string {
   return EFFORT_STEPS.find((s) => s.value === norm)?.label ?? '默认';
 }
 
+/** Codex has other models on every device: '' stands for the one set there. */
 export function getDefaultModelForAgent(agent: AgentCli): string {
+  if (agent === 'codex') return '';
   const first = AGENT_MODEL_CATALOG.find((m) => m.agent === agent);
   return first?.id ?? AGENT_META[agent]?.defaultModel ?? 'opus';
+}
+
+/** What the device can run, or the built-in list while nobody has asked it. */
+export function modelsOn(device: DeviceModels | null, agent: AgentCli): AgentModels {
+  return device?.agents.find((x) => x.agent === agent) ?? {
+    agent, detected: false, models: AGENT_MODEL_CATALOG.filter((m) => m.agent === agent), current: null, current_effort: null, note: null,
+  };
+}
+
+/** A choice for a new chat in terms of this device: nothing that it does not have. */
+export function onDevice(value: ModelEffortValue, device: DeviceModels | null): ModelEffortValue {
+  if (value.agentCli !== 'codex') return value;
+  const list = modelsOn(device, 'codex');
+  const model = (list.detected && value.model ? deviceModel(list, value.model) : value.model)
+    || list.current || (list.detected ? list.models[0].id : '');
+  return { ...value, model, effort: fitEffort(value.effort, list.models.find((m) => m.id === model)?.efforts) };
+}
+
+/** What to remember of a pick: the device's own model stays "whatever is set there", also on the next device. */
+export function choiceOf(value: ModelEffortValue, device: DeviceModels | null): ModelEffortValue {
+  return value.agentCli === 'codex' && value.model === onDevice({ ...value, model: '' }, device).model ? { ...value, model: '' } : value;
+}
+
+/** The steps to choose from: what the model takes, as far as the device said. */
+export function effortSteps(efforts: EffortLevel[] | undefined, now: EffortLevel) {
+  return EFFORT_STEPS.filter(({ value }) => value === 'default' || value === now || (efforts?.length ? efforts.includes(value) : value !== 'max'));
 }
 
 function isModel(option: AgentModelOption, modelId: string): boolean {
@@ -112,16 +146,20 @@ export function getModelOption(
   return undefined;
 }
 
+/** "GPT-6-Sol" says no more than its id: written like the others then. */
+export const optionLabel = (m: AgentModelOption) => (m.label.toLowerCase() === m.id.toLowerCase() ? modelName(m.id) : m.label);
+
 export function getModelDisplayLabel(
   agent?: AgentCli | null,
   modelId?: string | null,
 ): string {
   const trimmed = modelId?.trim();
+  if (!trimmed && agent === 'codex') return '默认模型';
   const opt = getModelOption(agent, trimmed);
   if (opt && (!trimmed || isModel(opt, trimmed))) {
     return opt.label;
   }
-  if (trimmed) return trimmed;
+  if (trimmed) return modelName(trimmed);
   return opt?.label ?? AGENT_META[agent ?? 'claude'].label;
 }
 
@@ -308,6 +346,8 @@ export function AgentBadge({
 export interface ModelEffortPickerProps {
   value: ModelEffortValue;
   onChange: (next: ModelEffortValue) => void;
+  /** Where it will run; null is the machine Relay is on. */
+  hostId: string | null | undefined;
   align?: 'up' | 'down';
   compact?: boolean;
   fullWidth?: boolean;
@@ -318,6 +358,7 @@ export interface ModelEffortPickerProps {
 export function ModelEffortPicker({
   value,
   onChange,
+  hostId,
   align = 'down',
   compact = false,
   fullWidth = false,
@@ -342,23 +383,30 @@ export function ModelEffortPicker({
   const listRef = useRef<HTMLDivElement | null>(null);
   const moreRef = useRef<HTMLButtonElement | null>(null);
 
+  const { device, busy: reading, reload } = useDeviceModels(hostId);
+  const own = modelsOn(device, value.agentCli);
+  const tab = modelsOn(device, activeTab);
+  const all = useMemo(() => AGENT_ORDER.flatMap((agent) => modelsOn(device, agent).models), [device]);
+
   const normEffort = normalizeEffort(value.effort);
+  const steps = effortSteps(own.models.find((m) => isModel(m, value.model))?.efforts, normEffort);
   const effortIndex = Math.max(
     0,
-    EFFORT_STEPS.findIndex((s) => s.value === normEffort),
+    steps.findIndex((s) => s.value === normEffort),
   );
-  const currentEffortLabel = EFFORT_STEPS[effortIndex]?.label ?? '默认';
+  const currentEffortLabel = steps[effortIndex]?.label ?? '默认';
   const currentModelLabel = getModelDisplayLabel(value.agentCli, value.model);
 
   useEffect(() => {
     if (open) {
+      void reload();
       setActiveTab(value.agentCli);
       setSearch('');
       window.requestAnimationFrame(() => {
         searchInputRef.current?.focus();
       });
     }
-  }, [open, value.agentCli]);
+  }, [open, value.agentCli, reload]);
 
   useEffect(() => {
     setShowMore(false);
@@ -379,7 +427,9 @@ export function ModelEffortPicker({
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const popWidth = Math.min(410, vw - 24);
-    const estHeight = 338;
+    const estHeight = 392;
+    // Rather over its own button than out of the window.
+    const lowest = Math.max(12, vh - 12 - estHeight);
 
     let left = rect.left;
     if (left + popWidth > vw - 12) {
@@ -391,18 +441,18 @@ export function ModelEffortPicker({
     const spaceAbove = rect.top - 12;
     const placeUp =
       align === 'up'
-        ? spaceAbove >= Math.min(estHeight, 240) || spaceAbove >= spaceBelow
-        : spaceBelow < Math.min(estHeight, 240) && spaceAbove > spaceBelow;
+        ? spaceAbove >= estHeight || spaceAbove >= spaceBelow
+        : spaceBelow < estHeight && spaceAbove > spaceBelow;
 
     if (placeUp) {
       setCoords({
-        bottom: vh - rect.top + 8,
+        bottom: Math.min(vh - rect.top + 8, lowest),
         left,
         width: popWidth,
       });
     } else {
       setCoords({
-        top: rect.bottom + 8,
+        top: Math.min(rect.bottom + 8, lowest),
         left,
         width: popWidth,
       });
@@ -451,10 +501,10 @@ export function ModelEffortPicker({
 
   const displayedModels = useMemo(() => {
     if (!isSearching) {
-      return AGENT_MODEL_CATALOG.filter((m) => m.agent === activeTab && !m.more);
+      return all.filter((m) => m.agent === activeTab && !m.more);
     }
     const q = trimmedQuery.toLowerCase();
-    return AGENT_MODEL_CATALOG.filter((m) => {
+    return all.filter((m) => {
       const meta = AGENT_META[m.agent];
       return (
         m.label.toLowerCase().includes(q) ||
@@ -466,15 +516,15 @@ export function ModelEffortPicker({
         meta.shortLabel.toLowerCase().includes(q)
       );
     });
-  }, [activeTab, isSearching, trimmedQuery]);
+  }, [all, activeTab, isSearching, trimmedQuery]);
 
   const hasExactMatch = useMemo(() => {
     if (!isSearching) return true;
     const q = trimmedQuery.toLowerCase();
-    return AGENT_MODEL_CATALOG.some((m) => isModel(m, q) || m.label.toLowerCase() === q);
-  }, [isSearching, trimmedQuery]);
+    return all.some((m) => isModel(m, q) || m.label.toLowerCase() === q);
+  }, [all, isSearching, trimmedQuery]);
 
-  const moreModels = AGENT_MODEL_CATALOG.filter((m) => m.agent === activeTab && m.more);
+  const moreModels = all.filter((m) => m.agent === activeTab && m.more);
   const isCurrent = (m: AgentModelOption) => value.agentCli === m.agent && isModel(m, value.model);
   /** The model in use has no row of its own: it is typed in, or among the folded ones. */
   const currentHidden =
@@ -489,6 +539,7 @@ export function ModelEffortPicker({
       ...value,
       agentCli,
       model,
+      effort: fitEffort(value.effort, modelsOn(device, agentCli).models.find((m) => m.id === model)?.efforts),
     });
     setOpen(false);
   };
@@ -506,7 +557,7 @@ export function ModelEffortPicker({
         handleSelectModel(exactMatch.agent, exactMatch.id);
       } else if (displayedModels.length === 1 && hasExactMatch) {
         handleSelectModel(displayedModels[0].agent, displayedModels[0].id);
-      } else {
+      } else if (!tab.detected) {
         handleSelectModel(activeTab, trimmedQuery);
       }
     }
@@ -528,7 +579,8 @@ export function ModelEffortPicker({
 
   const renderModel = (opt: AgentModelOption) => {
     const isSelected = isCurrent(opt);
-    const note = opt.description ?? opt.id;
+    const isOwn = modelsOn(device, opt.agent).current === opt.id;
+    const note = isOwn ? '设备当前设置' : opt.description ?? (opt.id === opt.label ? '' : opt.id);
     return (
       <button
         key={`${opt.agent}:${opt.id}`}
@@ -541,7 +593,7 @@ export function ModelEffortPicker({
       >
         <span className="mep-model-main">
           {isSearching && <AgentIcon agent={opt.agent} size={15} />}
-          <span className="mep-model-label">{opt.label}</span>
+          <span className="mep-model-label">{optionLabel(opt)}</span>
         </span>
         <span className="mep-model-desc cut">{note}</span>
       </button>
@@ -636,12 +688,12 @@ export function ModelEffortPicker({
                       </span>
                     </span>
                     <span className="mep-model-desc">
-                      {currentKnown ? '当前模型' : '当前自定义模型'}
+                      {currentKnown ? '当前模型' : own.current === value.model ? '设备当前设置' : own.detected ? '这台设备没有' : '当前自定义模型'}
                     </span>
                   </button>
                 )}
 
-                {!isSearching && (
+                {!isSearching && (!tab.detected || moreModels.length > 0) && (
                   <button
                     ref={moreRef}
                     type="button"
@@ -654,14 +706,14 @@ export function ModelEffortPicker({
                       <span className="mep-model-label">更多模型</span>
                     </span>
                     <span className="mep-model-desc">
-                      {moreModels.length > 0 ? `${moreModels.length} 个，或手动输入` : '手动输入模型 ID'}
+                      {tab.detected ? `${moreModels.length} 个` : moreModels.length > 0 ? `${moreModels.length} 个，或手动输入` : '手动输入模型 ID'}
                     </span>
                   </button>
                 )}
 
                 {!isSearching && showMore && (
                   <>
-                    <form
+                    {!tab.detected && <form
                       className="mep-search"
                       onSubmit={(e) => {
                         e.preventDefault();
@@ -683,13 +735,13 @@ export function ModelEffortPicker({
                       <button type="submit" className="btn tiny" disabled={!manualId.trim()}>
                         使用
                       </button>
-                    </form>
+                    </form>}
                     {moreModels.map(renderModel)}
                   </>
                 )}
 
                 {/* Direct custom model ID entry when searching */}
-                {isSearching && !hasExactMatch && (
+                {isSearching && !hasExactMatch && !tab.detected && (
                   <button
                     type="button"
                     className="mep-model-item mep-custom-entry"
@@ -707,12 +759,24 @@ export function ModelEffortPicker({
 
                 {isSearching && displayedModels.length === 0 && (
                   <div className="mep-empty-note">
-                    未找到预设模型，按 Enter 将以「{AGENT_META[activeTab].label}」使用模型 ID{' '}
-                    <code>{trimmedQuery}</code>
+                    {tab.detected ? <>这台设备的 {AGENT_META[activeTab].label} 没有 <code>{trimmedQuery}</code></>
+                      : <>未找到预设模型，按 Enter 将以「{AGENT_META[activeTab].label}」使用模型 ID{' '}
+                        <code>{trimmedQuery}</code></>}
                   </div>
                 )}
               </div>
             </div>
+
+            {activeTab !== 'custom' && !isSearching && (
+              <div className="mep-source" role="status">
+                <span>{reading ? '正在读取这台设备的模型…' : tab.detected ? `这台设备上有 ${tab.models.length} 个模型`
+                  : tab.note ?? '没有检测到这台设备的模型，这是内置列表'}</span>
+                {activeTab === 'codex' && <button type="button" className="icon" aria-label="重新检测模型" title="重新检测模型"
+                  disabled={reading} onClick={() => void reload(true)}>
+                  <Icon name={reading ? 'LoaderCircle' : 'RotateCcw'} size={13} className={reading ? 'spin' : ''} />
+                </button>}
+              </div>
+            )}
 
             {/* Bottom Effort + Fast Mode Bar */}
             <div className="mep-footer">
@@ -724,14 +788,16 @@ export function ModelEffortPicker({
                 className="mep-effort-track"
                 role="radiogroup"
                 aria-label="推理力度档位"
+                style={{ gridTemplateColumns: `repeat(${steps.length}, 1fr)` }}
               >
                 <span
                   className="mep-effort-thumb"
                   style={{
+                    width: `calc((100% - 4px) / ${steps.length})`,
                     transform: `translateX(${effortIndex * 100}%)`,
                   }}
                 />
-                {EFFORT_STEPS.map((step) => {
+                {steps.map((step) => {
                   const active = step.value === normEffort;
                   return (
                     <button
@@ -740,7 +806,9 @@ export function ModelEffortPicker({
                       role="radio"
                       aria-checked={active}
                       className={`mep-effort-step ${active ? 'active' : ''}`}
-                      title={`推理力度：${step.label} (${step.value})`}
+                      aria-label={step.label}
+                      title={step.value === 'default' && own.current_effort
+                        ? `推理力度：默认，这台设备设为${getEffortLabel(own.current_effort)}` : `推理力度：${step.label} (${step.value})`}
                       onClick={() => handleEffortSelect(step.value)}
                     >
                       <span className="mep-effort-dot" />

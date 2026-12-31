@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TrainDetail as Detail, TrainLane } from '@relay/shared';
-import { getTrain } from '../api/flowApi';
+import { depart, getTrain } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { PullRequestRow, Row } from './ItemDetail';
 import { ItemStatusIcon } from './ItemRow';
+import { agentText } from './RunView';
 import { NeedCard } from './NeedCard';
 import { Cautions, Stages } from './Stages';
 
@@ -33,7 +34,8 @@ export const costText = (x: { cost_usd: number | null; tokens: number }) =>
 export const shortSha = (sha: string) => sha.slice(0, 7);
 
 function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onChanged: () => void }) {
-  const { openItem, selectSession, sessions } = useRelay();
+  const { openItem, openRun, selectSession, sessions } = useRelay();
+  const { builder } = lane;
   const state = LANE_STATE[lane.state];
   return <li className="train-lane">
     <div className="row wrap">
@@ -43,6 +45,8 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
       {lane.session_id && sessions.some(s => s.id === lane.session_id) &&
         <button type="button" className="textbtn push" onClick={() => selectSession(lane.session_id!, true)}>打开对话</button>}
     </div>
+    {builder && <p className="small row wrap">{[agentText(builder.agent, builder.model), costText(builder)].filter(Boolean).join(' · ')}
+      {builder.run_id && <button type="button" className="textbtn" onClick={() => openRun(builder.run_id!)}>看过程</button>}</p>}
     {lane.items.map(item => <button key={item.id} type="button" className="item-row" onClick={() => openItem(item.id)}>
       <ItemStatusIcon status={item.status} />
       <span className="item-no">#{item.number}</span>
@@ -54,7 +58,7 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
 
 /** One train from its first lane to its release: where it is, what is on it, and everything that happened. */
 export function TrainDetail({ trainId, back }: { trainId: string; back: string }) {
-  const { closeDetail, flowVersion, mergeRuns, projects, needsYou } = useRelay();
+  const { closeDetail, flowVersion, mergeRuns, openPromptDialog, projects, needsYou, showToast } = useRelay();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -93,7 +97,9 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
     <header className="detail-head">
       {backlink}
       <h2>{train.name}</h2>
-      <div className="row wrap"><span className="row state"><Icon name={phase.icon} size={16} className={phase.tone} />{detail.step}</span></div>
+      <div className="row wrap"><span className="row state"><Icon name={phase.icon} size={16} className={phase.tone} />{detail.step}</span>
+        {detail.timed && <button type="button" className="btn tiny" onClick={() => openPromptDialog({ mode: 'confirm', title: '现在就发这趟车？', confirmLabel: '发车',
+          description: '不等发车时间，按流水线检查、合并和发布。', onConfirm: async () => { try { await depart(trainId); showToast('已发车'); await load(); } catch (err) { showToast(errorText(err)); } } })}>现在就发</button>}</div>
       <p className="small">{facts}</p>
     </header>
 

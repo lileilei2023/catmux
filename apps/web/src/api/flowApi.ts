@@ -1,18 +1,24 @@
 // Requirements, lanes, trains, pull requests, runs and pipelines.
 import type {
+  BatchPlan,
   CommandSuggestions,
   Departure,
   HistoryResponse,
   HomeEntry,
-  ImportIssuesRequest,
+  IssueSync,
   Item,
   ItemDetail,
   NeedsYouItem,
   Pipeline,
   PipelineDraft,
+  PipelineUsage,
+  PoolState,
+  Priority,
   PullRequest,
+  RelaySettings,
   Run,
   RunLogResponse,
+  SuggestionsResponse,
   Task,
   ToolStatus,
   Train,
@@ -25,22 +31,34 @@ const id = encodeURIComponent;
 const send = <T,>(method: string, url: string, body: unknown = {}) =>
   requestJson<T>(url, { method, body: JSON.stringify(body) });
 
+// ---- Settings ----
+
+export const getSettings = () => requestJson<RelaySettings>('/api/settings');
+export const updateSettings = (patch: Partial<RelaySettings>) => send<RelaySettings>('PATCH', '/api/settings', patch);
+export const getSuggestions = () => requestJson<SuggestionsResponse>('/api/suggestions').then(r => r.suggestions);
+
 // ---- Requirements ----
 
 export const getHome = () => requestJson<{ entries: HomeEntry[] }>('/api/home').then(r => r.entries);
 export const getItem = (itemId: string) => requestJson<ItemDetail>(`/api/items/${id(itemId)}`);
 export const markItemSeen = (itemId: string) => send<Item>('POST', `/api/items/${id(itemId)}/seen`);
-export const updateItem = (itemId: string, patch: { title?: string; accept?: string[]; status?: 'cancelled' | 'todo' }) =>
+export const updateItem = (itemId: string, patch: { title?: string; accept?: string[]; status?: 'cancelled' | 'todo'; priority?: Priority; confirmed?: true }) =>
   send<Item>('PATCH', `/api/items/${id(itemId)}`, patch);
-export const createItem = (project_id: string, title: string, accept: string[] = []) =>
-  send<Item>('POST', '/api/items', { project_id, title, accept });
+export const createItem = (project_id: string, title: string, accept: string[] = [], source: 'manual' | 'chat' = 'manual') =>
+  send<Item>('POST', '/api/items', { project_id, title, accept, source });
+export const getPool = (projectId: string) => requestJson<PoolState>(`/api/projects/${id(projectId)}/pool`);
+/** Looks at the open issues on GitHub now. */
+export const syncIssues = (projectId: string) => send<IssueSync>('POST', `/api/projects/${id(projectId)}/sync-issues`);
 export const startItems = (ids: string[], session_id?: string) =>
   send<{ session_id?: string; sessionId?: string; session?: { id: string } }>('POST', '/api/items/start', { ids, session_id });
 
-export async function importIssues(req: ImportIssuesRequest): Promise<{ imported: number; skipped: number }> {
-  const res = await send<{ items?: Task[]; skippedExisting?: number }>('POST', '/api/tasks/import-issues', req);
-  return { imported: res.items?.length ?? 0, skipped: res.skippedExisting ?? 0 };
-}
+/** How these would be spread over chats; nothing starts yet. */
+export const planBatch = (ids: string[]) => send<BatchPlan>('POST', '/api/items/plan-batch', { ids });
+export const startBatch = (groups: string[][]) => send<{ tasks: Task[]; problems?: string[] }>('POST', '/api/items/start-batch', { groups });
+/** Has a model sort the pool, in a chat of its own. Costs tokens. */
+export const tidyPool = (projectId: string) => send<{ session_id: string }>('POST', `/api/projects/${id(projectId)}/tidy`);
+export const applyTidy = (projectId: string, need_id: string, skip: string[]) =>
+  send<{ priorities: number; merges: number }>('POST', `/api/projects/${id(projectId)}/tidy/apply`, { need_id, skip });
 
 /** Picks an entry of a menu Claude shows in its terminal. */
 export const answerMenu = (needId: string, index: number) =>
@@ -79,6 +97,7 @@ export const listSessionRuns = (sessionId: string) =>
 
 export const listPipelines = (projectId: string) =>
   requestJson<{ pipelines: Pipeline[] }>(`/api/pipelines?projectId=${id(projectId)}`).then(r => r.pipelines);
+export const getPipelineUsage = (pipelineId: string) => requestJson<PipelineUsage>(`/api/pipelines/${id(pipelineId)}/usage`);
 export const createPipeline = (project_id: string, draft: PipelineDraft) =>
   send<Pipeline>('POST', '/api/pipelines', { project_id, ...draft });
 export const savePipeline = (pipelineId: string, draft: PipelineDraft) =>

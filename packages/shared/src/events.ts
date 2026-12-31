@@ -2,6 +2,8 @@
 // Relay Frozen Event & SSE Envelope Contracts (Wave 0 Baseline — v2.0)
 // ============================================================================
 
+import type { FlowMode } from './flow.js';
+import type { ChatTab } from './tabs.js';
 import type { Item, PullRequest, Run } from './flow-types.js';
 import type {
   AgentLimits,
@@ -21,7 +23,7 @@ import type {
 export interface UserEventPayload {
   text: string;
   /** The fixed Relay note that went out with this message. */
-  flow?: 'auto' | 'train';
+  flow?: FlowMode;
   /** Written by Relay itself (lane brief, gate repair), not typed by the user. */
   relay?: boolean;
 }
@@ -88,6 +90,7 @@ export interface NormalizedEvent<TPayload = Record<string, unknown>> {
 }
 
 export interface TerminalOutputPayload {
+  /** A chat, or a terminal tab. */
   sessionId: string;
   data: string;
   sequence?: number;
@@ -113,6 +116,9 @@ export type SseEventType =
   | 'limits'
   | 'git'
   | 'terminal'
+  | 'suggestion'
+  | 'tab'
+  | 'tab_closed'
   | 'heartbeat';
 
 export type SseEnvelope =
@@ -135,6 +141,10 @@ export type SseEnvelope =
   /** sessionId is null for the project's own checkout. Chats that share a checkout are told apart by state.path. */
   | { type: 'git'; data: { sessionId: string | null; projectId: string; state: GitState } }
   | { type: 'terminal'; data: TerminalOutputPayload }
+  /** What Claude suggests to say next; null when that is over. */
+  | { type: 'suggestion'; data: { sessionId: string; text: string | null } }
+  | { type: 'tab'; data: ChatTab }
+  | { type: 'tab_closed'; data: { id: string; sessionId: string } }
   | { type: 'heartbeat'; data: { ts: number } };
 
 /**

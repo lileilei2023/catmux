@@ -4,12 +4,11 @@
 
 import type { Project, Run, Train } from '@relay/shared';
 import { addDetachedWorktree, resolveBaseRef } from '../../git/index.js';
-import { detachedLogPath, readDetached, startDetached, type DetachedState, type HostExec } from '../../runners/detached.js';
+import { detachedLogPath, readDetached, readDetachedTail, startDetached } from '../../runners/detached.js';
 import { HostOfflineError, errorText, type FlowEngine } from '../engine.js';
 import { installDependencies } from './prepare.js';
 import type { Outcome, TrainBlock } from './types.js';
 
-const TAIL = 3_000;
 const jobId = (train: Train, attempt: number) => `rel-${train.id}-${attempt}`;
 
 export function releaseCommand(e: FlowEngine, project: Project, train: Train): string | null {
@@ -25,16 +24,6 @@ export function nextAttempt(e: FlowEngine, train: Train): Run {
   const id = jobId(train, attempt);
   return e.createRun({ project_id: train.project_id, train_id: train.id, kind: 'block', block: 'release', title: attempt > 1 ? `发布（第 ${attempt} 次）` : '发布',
     status: 'waiting', external_id: id, log_ref: detachedLogPath(id) });
-}
-
-async function readAll(exec: HostExec, id: string): Promise<DetachedState & { tail: string }> {
-  let state = await readDetached(exec, id);
-  let tail = state.output.slice(-TAIL);
-  while (state.output && state.state !== 'running') {
-    state = await readDetached(exec, id, state.next);
-    tail = (tail + state.output).slice(-TAIL);
-  }
-  return { ...state, tail };
 }
 
 const unknown = (run: Run, why: string): Outcome => ({
@@ -74,7 +63,7 @@ export const release: TrainBlock = async (e, { project, train, run: found }) => 
     }
     for (;;) {
       let state;
-      try { state = await readAll(exec, id); } catch (err) {
+      try { state = await readDetachedTail(exec, id); } catch (err) {
         if (!(err instanceof HostOfflineError)) e.setRun(run.id, { summary: `暂时读不到发布状态，会继续重试：${errorText(err)}`.slice(0, 300) });
         state = null;
       }

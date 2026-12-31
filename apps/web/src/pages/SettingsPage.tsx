@@ -1,4 +1,5 @@
 import type { KeyboardEvent } from 'react';
+import { ChatSettings } from '../components/ChatSettings';
 import { Icon } from '../components/Icon';
 import { PipelineEditor } from '../components/PipelineEditor';
 import { ProjectSettings } from '../components/ProjectSettings';
@@ -6,7 +7,7 @@ import { RunnersPanel } from '../components/RunnersPanel';
 import { UsagePanel } from '../components/UsagePanel';
 import { useRelay, type SettingsTab } from '../store/RelayContext';
 
-const TABS: Array<[SettingsTab, string]> = [['project', '项目'], ['pipelines', '流水线'], ['runners', '执行器'], ['usage', '用量']];
+const TABS: Array<[SettingsTab, string]> = [['project', '项目'], ['pipelines', '流水线'], ['runners', '执行器'], ['chat', '对话'], ['usage', '用量']];
 
 export function SettingsPage() {
   const { settingsTab, openSettings, notifPermission, requestDesktopNotification } = useRelay();
@@ -32,6 +33,7 @@ export function SettingsPage() {
       {settingsTab === 'project' && <ProjectSettings />}
       {settingsTab === 'pipelines' && <PipelineEditor />}
       {settingsTab === 'runners' && <RunnersPanel />}
+      {settingsTab === 'chat' && <ChatSettings />}
       {settingsTab === 'usage' && <UsagePanel />}
     </div>
   </div></section>;

@@ -3,18 +3,22 @@ import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
 import { formatAgo, formatDay, formatWan } from '../utils/format';
-import { departs, groupHome, needTasks, splitIntake } from '../utils/home';
+import { departs, groupHome, needsAbout, needTasks, splitIntake, statusGroups } from '../utils/home';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock } from '../utils/pipeline';
 import { contextUse, limitView, limitsOf } from '../utils/limits';
 import { buildProjectTree, projectBadge } from '../utils/projects';
 import { groupSteps, joinSubagents } from '../utils/steps';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { buildTimeline, buildTrainTimeline } from '../utils/timeline';
+import { moveTo } from '../utils/batch';
+import { cronText, fromCron, toCron } from '../utils/clock';
+import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
   id: `i${number}`, number, project_id: 'p', title: `t${number}`, accept: [], session_id: 's', task_id: null, train_id: null, status: 'doing',
-  note: null, verify: null, commit_sha: null, seen_at: 0, created_at: 100, updated_at: number, closed_at: null, ...extra,
+  note: null, verify: null, commit_sha: null, seen_at: 0, created_at: 100, updated_at: number, closed_at: null,
+  priority: 'P2', priority_by: 'default', source: 'manual', issue_number: null, issue_url: null, issue_author: null, labels: [], external: false, confirmed_at: null, ...extra,
 });
 const entry = (it: Item, group: HomeEntry['group'], needs: NeedsYouItem[] = []): HomeEntry => ({ item: it, group, step: '', unseen: false, needs_you: needs });
 const need = (id: string, payload: Record<string, unknown>, extra: Partial<NeedsYouItem> = {}): NeedsYouItem => ({
@@ -39,6 +43,23 @@ describe('groups of the home page', () => {
     expect(ids(out.active)).toEqual(['i5']);
     expect(ids(out.todo)).toEqual(['i6']);
     expect(ids(out.done)).toEqual(['i7']);
+  });
+  it('lists the same groups in one column, without empty ones', () => {
+    const elsewhere = need('elsewhere', { reason: 'lane_blocked', taskId: 'Z' });
+    const permission = need('perm', { toolName: 'Bash' }, { kind: 'permission' });
+    const list = [
+      entry(item(1, { task_id: 'A', train_id: 'T', status: 'ready' }), 'needs_you', [asks]),
+      entry(item(3, { task_id: 'L', status: 'blocked' }), 'needs_you', [stuck]),
+      entry(item(5, { status: 'doing' }), 'active'), entry(item(6, { status: 'todo' }), 'active'),
+      entry(item(7, { status: 'done' }), 'done'), entry(item(8, { status: 'cancelled' }), 'done'),
+    ];
+    const shown = (entries: HomeEntry[]) => statusGroups(groupHome(entries, needsAbout(entries, [asks, stuck, elsewhere, permission])))
+      .map(g => [g.title, ids(g.entries), g.trains.map(n => n.id)]);
+    expect(shown(list)).toEqual([
+      ['需要你', ['i3'], ['go']], ['进行中', ['i5'], []], ['等发车', ['i1'], []], ['已计划（还没开始）', ['i6'], []], ['已关闭', ['i8', 'i7'], []],
+    ]);
+    expect(shown(list.slice(2, 3))).toEqual([['进行中', ['i5'], []]]);
+    expect(shown([])).toEqual([]);
   });
   it('keeps every open question that no requirement explains', () => {
     const permission = need('perm', { toolName: 'Bash' }, { kind: 'permission', session_id: 'other' });
@@ -173,6 +194,39 @@ describe('calling the user back', () => {
   });
 });
 
+describe('the pool', () => {
+  it('lists the urgent first and filters by priority and source', () => {
+    const list = [item(1), item(2, { priority: 'P0', source: 'chat' }), item(3, { priority: 'P00', source: 'issue' }), item(4, { priority: 'P0', created_at: 50 })].map(x => entry(x, 'active'));
+    expect(ids(filterPool(list, { priority: null, source: null }))).toEqual(['i3', 'i4', 'i2', 'i1']);
+    expect(ids(filterPool(list, { priority: 'P0', source: null }))).toEqual(['i4', 'i2']);
+    expect(ids(filterPool(list, { priority: 'P0', source: 'chat' }))).toEqual(['i2']);
+    expect(ids(filterPool(list, { priority: 'P1', source: null }))).toEqual([]);
+  });
+});
+
+describe('departure times', () => {
+  it('writes a time of day as cron and reads it back', () => {
+    expect(toCron({ days: '1-5', time: '09:05' })).toBe('5 9 * * 1-5');
+    expect(fromCron('5 9 * * 1-5')).toEqual({ days: '1-5', time: '09:05' });
+    expect(cronText('0 18 * * 0')).toBe('每周日 18:00');
+    expect(fromCron('0 */2 * * *')).toBeNull();
+    expect(fromCron('99 9 * * *')).toBeNull();
+    expect(cronText('0 9 1 * *')).toBe('0 9 1 * *');
+  });
+});
+
+describe('arranging a batch', () => {
+  it('moves a requirement and drops a chat that is left empty', () => {
+    const groups = [['a', 'b'], ['c']];
+    expect(moveTo(groups, 'c', 0)).toEqual([['a', 'b', 'c']]);
+    expect(moveTo(groups, 'a', 1)).toEqual([['b'], ['c', 'a']]);
+    expect(moveTo(groups, 'a', 'new')).toEqual([['b'], ['c'], ['a']]);
+    expect(moveTo(groups, 'c', 'later')).toEqual([['a', 'b']]);
+    expect(moveTo([['a', 'b']], 'x', 0)).toEqual([['a', 'b', 'x']]);
+    expect(moveTo(groups, 'a', 0)).toBe(groups);
+  });
+});
+
 describe('pipeline editing', () => {
   it('puts every block that can be added where the pipeline stays valid', () => {
     for (const p of BUILTIN_PIPELINES.filter(x => x.train.length)) for (const column of ['lane', 'train'] as const) {
@@ -180,13 +234,15 @@ describe('pipeline editing', () => {
         const next = { ...p, [column]: addBlock(column, p[column], kind) };
         // Merging into the train is only right together with a merge of the train.
         if (p.id === 'builtin:project_train' && kind === 'merge') continue;
+        // A step of one's own still has to be filled in; its place is right already.
+        for (const b of next[column]) if (b.kind === 'custom') Object.assign(b, { name: '测', command: 'x' });
         expect([p.id, column, kind, validatePipeline(next)]).toEqual([p.id, column, kind, []]);
       }
     }
   });
-  it('allows one of each except checks and reviews', () => {
+  it('allows one of each except checks, reviews and steps of one\'s own', () => {
     const { lane } = BUILTIN_PIPELINES[0];
-    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['check', 'review']);
+    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['check', 'review', 'custom']);
     expect(canAdd('lane', [], 'release')).toBe(false);
   });
   it('moves without changing the list it was given', () => {

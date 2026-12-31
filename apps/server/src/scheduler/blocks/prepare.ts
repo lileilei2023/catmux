@@ -43,12 +43,13 @@ export async function mainBranch(e: FlowEngine, project: Project): Promise<strin
 const merges = (p: Pick<Pipeline, 'lane'>) => enabled(p.lane).some((x) => x.kind === 'merge');
 
 /** The train a lane belongs on: the one it had, the open one, or a new one from the newest main branch. */
-export async function openTrain(e: FlowEngine, project: Project, preferred: string | null, pipeline: Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'>): Promise<Train> {
+export async function openTrain(e: FlowEngine, project: Project, preferred: string | null, pipeline: Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'>, express = false): Promise<Train> {
   const o = e.git(project);
-  const fits = (x: Train) => e.takesLanes(x) && merges(e.store.pinnedPipeline('trains', x.id) ?? { lane: pipeline.lane }) === merges(pipeline);
+  // A P00 train takes nobody along, and a P00 lane boards no train that carries others.
+  const fits = (x: Train) => Boolean(x.express) === express && e.takesLanes(x) && merges(e.store.pinnedPipeline('trains', x.id) ?? { lane: pipeline.lane }) === merges(pipeline);
   const trains = e.db.listTrains(project.id);
   const wanted = trains.find((x) => x.id === preferred);
-  const found = wanted && fits(wanted) ? wanted : trains.find((x) => x.status === 'open' && fits(x));
+  const found = wanted && fits(wanted) ? wanted : express ? undefined : trains.find((x) => x.status === 'open' && fits(x));
   if (found) {
     // Someone may have merged it by hand since.
     const head = merges(pipeline) && e.aboard(found).length ? await revParse(project.cwd, `refs/heads/${found.branch_name}`, o) : null;
@@ -56,7 +57,7 @@ export async function openTrain(e: FlowEngine, project: Project, preferred: stri
     if (!head || !main || !await isAncestor(project.cwd, head, main.sha, o)) return found;
     await landTrain(e, project, found, main.sha);
     void e.kickTrain(found.id);
-    return openTrain(e, project, null, pipeline);
+    return openTrain(e, project, null, pipeline, express);
   }
   const base = await mainBranch(e, project);
   const now = new Date();
@@ -67,7 +68,9 @@ export async function openTrain(e: FlowEngine, project: Project, preferred: stri
     const seq = Math.max(0, ...reserved.filter((x) => x.startsWith(`train/${date}-`)).map((x) => Number(x.slice(-2)) || 0)) + 1;
     return { branchName: `train/${date}-${String(seq).padStart(2, '0')}`, seq };
   })();
-  const train = e.db.createTrain({ project_id: project.id, name: `${date} 班车 #${made.seq}`, base_branch: base, branch_name: made.branchName, status: 'open' });
+  const created = e.db.createTrain({ project_id: project.id, name: `${date} ${express ? 'P00 ' : ''}班车 #${made.seq}`, base_branch: base, branch_name: made.branchName, status: 'open' });
+  if (express) e.store.setTrain(created.id, { express });
+  const train = e.db.getTrain(created.id)!;
   e.store.pinPipeline('trains', train.id, pipeline);
   e.ctx.sse.broadcast({ type: 'train', data: train });
   return train;
@@ -114,7 +117,7 @@ export const prepare: LaneBlock = async (e, { project, task, block }) => {
   const notes: string[] = [];
   const start = await e.serial(`${project.id}:refs`, async () => {
     if (!await e.fetch(project)) notes.push('没能拉取远端，用的是本地的代码');
-    const train = enabled(pipeline.train).length || e.boards(task) ? await openTrain(e, project, task.train_id, pipeline) : null;
+    const train = enabled(pipeline.train).length || e.boards(task) ? await openTrain(e, project, task.train_id, pipeline, Boolean(task.context?.express)) : null;
     if (train && train.id !== task.train_id) e.setTask(task.id, { train_id: train.id });
     if (!train || !e.boards(task)) return (await resolveBaseRef(project.cwd, e.baseOverride.get(task.id) ?? await mainBranch(e, project), o)).ref;
     const fresh = await freshenTrain(e, project, train);

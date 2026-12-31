@@ -6,6 +6,7 @@ import {
 } from '@relay/shared';
 import { removeProjectClaudeHooks } from '../runners/native/index.js';
 import { removeRemoteClaudeHooks } from '../runners/remote/index.js';
+import { autoBlocked } from '../scheduler/rules.js';
 import type { RouteContext } from './context.js';
 
 export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -60,11 +61,14 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
         const chosen = ctx.db.flow.getPipeline(body.pipeline_id);
         if (!chosen || (chosen.project_id && chosen.project_id !== req.params.id)) return reply.code(400).send({ error: '这条流水线不存在或属于别的项目' });
       }
+      const blocked = body.config?.rules === 'auto' && ctx.db.getProject(req.params.id)?.config.rules !== 'auto' && ctx.db.getProject(req.params.id) && autoBlocked(ctx, ctx.db.getProject(req.params.id)!);
+      if (blocked) return reply.code(409).send({ error: blocked });
       // Choosing one of the old templates replaces an earlier choice of pipeline.
       const updated = ctx.db.updateProject(req.params.id, body.workflow_template && body.pipeline_id === undefined ? { ...body, pipeline_id: null } : body);
       if (!updated) {
         return reply.code(404).send({ error: 'Project not found' });
       }
+      ctx.automation?.wake();
       return reply.code(200).send(updated);
     },
   );
@@ -87,6 +91,10 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
       return reply.code(404).send({ error: 'Project not found' });
     }
 
+    for (const card of ctx.db.listNeedsYou({ status: 'pending' }).filter((x) => x.payload.projectId === project.id)) {
+      const data = ctx.db.resolveNeedsYou(card.id, { decision: 'dismiss' }, 'dismissed');
+      if (data) ctx.sse.broadcast({ type: 'needs_you', data });
+    }
     for (const sessionId of deletedSessionIds) {
       ctx.sse.broadcast({ type: 'session_deleted', data: { id: sessionId } });
     }

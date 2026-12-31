@@ -2,6 +2,8 @@ import { TerminalScreen } from './terminal-screen.js';
 import { messageKey, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
 import type {
+  AgentCli,
+  EffortLevel,
   GateReport,
   NeedsYouItem,
   NeedsYouResolution,
@@ -19,10 +21,13 @@ import type {
   UsageEventPayload,
 } from '@relay/shared';
 import type { RelayDatabase } from '../db/database.js';
+import { SettingsStore } from '../db/settings.js';
+import { ChatTabs } from './tabs.js';
 import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
+import { SuggestionWatcher } from '../runners/suggestions.js';
 import { ToolChecker } from '../runners/tools.js';
-import { shellExec } from '../runners/tmux.js';
+import { shellExec, type TmuxOptions } from '../runners/tmux.js';
 import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
@@ -32,6 +37,7 @@ import type { ExecRemoteCommandOptions } from '../runners/remote/index.js';
 import { LimitsTracker } from '../runners/limits.js';
 import { SubagentTracker } from '../runners/subagents.js';
 import type { CronScheduler } from '../scheduler/cron.js';
+import type { Automation } from '../scheduler/automation.js';
 import type { FlowEngine } from '../scheduler/engine.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
@@ -65,6 +71,8 @@ export class RouteContext {
   public orchestrator!: TaskOrchestrator;
   public cronScheduler!: CronScheduler;
   public engine!: FlowEngine;
+  /** Set once Relay is up. */
+  public automation?: Automation;
 
   private static readonly TERMINAL_BUFFER_MAX_BYTES = 64 * 1024;
   /** SSH startup or a queued message can delay the transcript's echo by minutes. */
@@ -80,6 +88,9 @@ export class RouteContext {
   private readonly startingSessions = new Map<string, Promise<void>>();
 
   public readonly menus: MenuWatcher = new MenuWatcher(this);
+  public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
+  public readonly settings: SettingsStore;
+  public readonly tabs: ChatTabs;
   /** What a chat was doing when a question came up; it goes back to that. */
   private readonly beforeAsk = new Map<string, SessionStatus>();
   /** Chats whose settings changed while their CLI ran with the old ones. */
@@ -113,8 +124,10 @@ export class RouteContext {
     ghExec?: GhExecFn;
     gitRunner?: CommandRunner;
     claudeProjectsRoot?: string;
+    tmux?: TmuxOptions;
   }) {
     this.db = params.db;
+    this.settings = new SettingsStore(params.db.db);
     this.sse = params.sse;
     this.registry = params.registry;
     this.hookToken = params.hookToken;
@@ -127,8 +140,12 @@ export class RouteContext {
     this.gitRunner = params.gitRunner;
     this.claudeProjectsRoot = params.claudeProjectsRoot;
     this.tools = new ToolChecker(params.remoteSshOpts);
+    for (const runner of [params.registry.get('native'), params.remoteRunner]) {
+      if (runner?.needsCli) runner.fit = (input) => this.fitInput(input);
+    }
     this.limits = new LimitsTracker(this);
     this.git = new GitStates(this);
+    this.tabs = new ChatTabs(this, params.tmux);
   }
 
   public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler, engine: FlowEngine): void {
@@ -257,6 +274,14 @@ export class RouteContext {
     else this.outdated.add(session.id);
   }
 
+  /** A setting that Claude reads only when it starts changed: each chat starts it anew with its next message. */
+  public restartClaudeLater(): void {
+    for (const id of this.activeSessions) {
+      const session = this.db.getSession(id);
+      if (session?.runner_mode === 'native' && (session.agent_cli ?? 'claude') === 'claude') this.outdated.add(id);
+    }
+  }
+
   /** Back to a CLI that went on without Relay. Never starts one. */
   public async reattach(session: Session): Promise<void> {
     if (this.isSessionActive(session.id) || this.startingSessions.has(session.id)) return;
@@ -341,6 +366,39 @@ export class RouteContext {
     return `${host ? `执行机「${host.name}」` : '这台机器'}上找不到 ${bin} 命令，开不了对话。请先装好它${host ? '，或在执行机设置里填写完整路径' : ''}。`;
   }
 
+  /** Model and effort as the device knows them; `error` when it has no such model. */
+  public async fitModel(
+    session: Pick<Session, 'runner_mode' | 'remote_host_id'>, agentCli: AgentCli, model: string | null, effort: EffortLevel,
+  ): Promise<{ model: string | null; effort: EffortLevel; error?: string }> {
+    if (agentCli !== 'codex' || (!model && effort === 'default') || !this.getRunnerForSession(session)?.needsCli) return { model, effort };
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    const fitted = await this.tools.fitCodex(host, model, effort);
+    if (!fitted) return { model, effort };
+    if (fitted.missing) return { model, effort, error: `${host ? `「${host.name}」` : '本机'}上的 Codex 没有模型 ${model}，请换一个` };
+    return { model: fitted.model, effort: fitted.effort };
+  }
+
+  /** The last check before a CLI starts: a chat may name a model that its device no longer has. */
+  private async fitInput(input: StartSessionInput): Promise<StartSessionInput> {
+    const model = input.model?.trim() || null;
+    const effort = input.effort ?? 'default';
+    if ((input.agentCli ?? input.remoteHost?.default_agent) !== 'codex' || (!model && effort === 'default')) return input;
+    const fitted = await this.tools.fitCodex(input.remoteHost ?? null, model, effort);
+    if (!fitted) return input;
+    const chat = this.db.getSession(input.sessionId);
+    if (chat && ((chat.model ?? null) !== fitted.model || (chat.effort ?? 'default') !== fitted.effort)) {
+      const data = this.db.updateSession(chat.id, { model: fitted.model, effort: fitted.effort });
+      if (data) this.sse.broadcast({ type: 'session', data });
+    }
+    if (chat && fitted.missing) {
+      const data = this.db.appendEvent({ session_id: chat.id, kind: 'system', payload: {
+        level: 'warn', code: 'MODEL_NOT_ON_DEVICE', message: `这台设备上的 Codex 没有模型 ${model}，改用它自己设置的模型`,
+      } });
+      this.sse.broadcast({ type: 'event', data });
+    }
+    return { ...input, model: fitted.model, effort: fitted.effort, effortChecked: fitted.effortKnown };
+  }
+
   /** What Claude did next tells whether a question was answered in the terminal. */
   private followClaude(session: Session, event: SessionEvent): void {
     if (event.parent_tool_use_id) return;
@@ -367,7 +425,7 @@ export class RouteContext {
   }
 
   /** The newest thing said in the chat is a finished reply. */
-  private turnIsOver(sessionId: string): boolean {
+  public turnIsOver(sessionId: string): boolean {
     const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
     const stop = last?.kind === 'assistant' ? last.payload.stopReason : null;
     return typeof stop === 'string' && stop !== 'tool_use' && stop !== 'pause_turn';
@@ -442,6 +500,7 @@ export class RouteContext {
   }
 
   public markSessionInactive(sessionId: string): void {
+    this.suggestions.drop(sessionId);
     this.activeSessions.delete(sessionId);
   }
 
@@ -472,6 +531,7 @@ export class RouteContext {
 
   public clearTerminalBuffer(sessionId: string): void {
     this.menus.forget(sessionId);
+    this.suggestions.forget(sessionId);
     this.terminalBuffer.delete(sessionId);
     this.screens.get(sessionId)?.dispose();
     this.screens.delete(sessionId);
@@ -517,6 +577,7 @@ export class RouteContext {
       // While Relay closes nothing is taken in: what the next start has not read, it will act on.
       onTranscriptOffset: offset => { if (!this.isClosed) this.db.saveTranscriptOffset(sessionId, offset); },
       outbox: this.db.outbox(sessionId),
+      promptSuggestions: this.settings.get().prompt_suggestions,
       onEvent: (event: NormalizedEvent) => {
         if (this.isClosed || !this.db.getSession(sessionId)) return;
         // Native observers report usage both as a delta and as a display event.
@@ -632,6 +693,8 @@ export class RouteContext {
         if (waiting) this.beforeAsk.set(sessionId, status);
         else if (status === 'needs_you') this.holdForAnswer(sessionId);
         else this.setStatus(sessionId, status);
+        if (status === 'idle') this.suggestions.touch(sessionId);
+        else this.suggestions.drop(sessionId);
         this.engine.sessionStatus(sessionId, status);
         if (detail && status === 'error') {
           const ev = this.db.appendEvent({
@@ -653,7 +716,10 @@ export class RouteContext {
           type: 'terminal',
           data: { sessionId, data: chunk, sequence, stream: 'pty' },
         });
-        if (session.runner_mode === 'native') this.menus.touch(sessionId);
+        if (session.runner_mode === 'native') {
+          this.menus.touch(sessionId);
+          this.suggestions.touch(sessionId);
+        }
       },
 
       onArtifact: (notice: NewArtifactNotice) => {

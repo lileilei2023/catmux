@@ -22,7 +22,7 @@ export const boardTrain: LaneBlock = (e, step) => e.serial(`${step.project.id}:t
   const dir = task.worktree_path;
   if (!dir) return { do: 'stop', summary: '工作树不在了，没法上车' };
   if (e.lanePullRequest(task)?.state === 'closed') return { do: 'stop', summary: '这条 PR 在 GitHub 上被关闭了' };
-  const train = await e.serial(`${project.id}:refs`, async () => { await e.fetch(project); return openTrain(e, project, task.train_id, e.pipelineOf(task)); });
+  const train = await e.serial(`${project.id}:refs`, async () => { await e.fetch(project); return openTrain(e, project, task.train_id, e.pipelineOf(task), Boolean(task.context?.express)); });
   if (train.id !== task.train_id) task = e.setTask(task.id, { train_id: train.id });
   const ref = `refs/heads/${train.branch_name}`;
 
