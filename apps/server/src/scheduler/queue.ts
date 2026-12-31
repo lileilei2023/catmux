@@ -83,6 +83,8 @@ export interface StartTaskOptions {
   runnerMode?: RunnerMode;
   baseBranch?: string;
   remoteHostId?: string | null;
+  /** The chat it was sent out from, when the task itself does not say. */
+  originSessionId?: string | null;
 }
 
 export interface StartTaskResult {
@@ -376,6 +378,7 @@ export class TaskOrchestrator {
       fast_mode: task.context?.fast,
       permission_mode: task.context?.permission,
       title: deriveSessionTitle(task.title),
+      origin_session_id: this.originOf(task, opts.originSessionId),
       cwd,
       status: 'running',
       cache_ttl_sec: mode === 'native' ? CACHE_TTL_1H_SEC : CACHE_TTL_5M_SEC,
@@ -411,6 +414,16 @@ export class TaskOrchestrator {
       if (failed) this.sse.broadcast({ type: 'session', data: failed });
       throw err;
     }
+  }
+
+  /** The chat a new lane chat was sent out from: the one its requirements came from, or the one it was started in. */
+  private originOf(task: Task, given?: string | null): string | null {
+    const fromItems = [...new Set(this.engine.laneItems(task).map((x) => x.session_id))];
+    for (const id of [task.context?.sourceSessionId, fromItems.length === 1 ? fromItems[0] : null, given]) {
+      const chat = id ? this.db.getSession(id) : null;
+      if (chat && chat.project_id === task.project_id) return chat.id;
+    }
+    return null;
   }
 
   /**

@@ -66,6 +66,25 @@ export class TerminalScreen {
     return { text: rows[at]!.slice(2).trim() || null, busy };
   }
 
+  /** Something typed on Claude's input line and not sent yet: text there that is not grey. */
+  async typedInput(): Promise<boolean> {
+    const rows = await this.rows();
+    let at = rows.length - 1;
+    while (at > 0 && !(/^[❯>]\u00a0/.test(rows[at]!) && /─{3,}/.test(rows[at - 1]!))) at -= 1;
+    if (at < 1) return false;
+    const { active } = this.term.buffer;
+    // A long text wraps over more rows, up to the line under the input; without that line only the first row is sure.
+    const below = rows.findIndex((row, y) => y > at && /^─{3,}/.test(row));
+    for (let y = at; y < (below < 0 ? at + 1 : below); y += 1) {
+      const line = active.getLine(active.baseY + y);
+      for (let x = y === at ? 2 : 0; line && x < this.term.cols; x += 1) {
+        const cell = line.getCell(x);
+        if (cell?.getChars().trim() && !cell.isDim() && !(y === at && x === 2 && cell.isInverse())) return true;
+      }
+    }
+    return false;
+  }
+
   /** The last thing on the screen, such as an error. */
   async lastLine(): Promise<string> {
     return (await this.rows()).map((row) => row.trim()).filter(Boolean).at(-1) ?? '';

@@ -1,0 +1,556 @@
+// Follows what an interactive Codex writes to its own session record
+// (~/.codex/sessions/.../rollout-<time>-<id>.jsonl): its replies, the tools it
+// used, and when a turn starts and ends. Nothing is sent to a model.
+//
+// Codex picks the id itself, so the record is found by the process: the CLI that
+// Relay started holds its record open. Several Codex chats in one folder each
+// find their own.
+
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import type { NormalizedEvent, RunnerCallbacks, ToolResultEventPayload, ToolUseEventPayload } from '@relay/shared';
+import { shellQuote, shellQuoteRemotePath } from './remote/ssh-control.js';
+
+type Json = Record<string, unknown>;
+const isRecord = (v: unknown): v is Json => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+export type CodexTurnEnd =
+  | { kind: 'complete' }
+  | { kind: 'aborted'; reason: string }
+  | { kind: 'error'; message: string };
+
+export interface CodexTranscriptCallbacks {
+  onEvent: (event: NormalizedEvent) => void;
+  onTurnStart?: () => void;
+  onTurnEnd?: (end: CodexTurnEnd) => void;
+}
+
+const ROLLOUT_ID = /rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+
+/** The conversation id in a record's file name. */
+export function codexIdFromPath(file: string): string | null {
+  return ROLLOUT_ID.exec(file)?.[1] ?? null;
+}
+
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part) => (isRecord(part) && typeof part.text === 'string' && part.type !== 'encrypted_content' ? part.text : ''))
+    .filter(Boolean)
+    .join('\n');
+}
+
+function outputOf(output: unknown): string {
+  if (typeof output === 'string') return output;
+  if (isRecord(output)) return typeof output.content === 'string' ? output.content : textOf(output.content) || JSON.stringify(output);
+  return textOf(output);
+}
+
+/** Shell commands look like Claude's Bash in the chat. */
+function toolOf(name: string, input: Json): { name: string; input: Json } {
+  const command = Array.isArray(input.command) ? input.command.map(String) : input.command ?? input.cmd;
+  if (/^(?:shell|shell_command|exec_command|local_shell|container\.exec)$/.test(name) && command) {
+    const line = Array.isArray(command)
+      // ["bash", "-lc", "ls"] is "ls".
+      ? (command.length === 3 && /(?:^|\/)(?:ba|z|)sh$/.test(command[0]) && /^-l?c$/.test(command[1]) ? command[2] : command.join(' '))
+      : String(command);
+    return { name: 'Bash', input: { command: line, ...(typeof input.workdir === 'string' ? { cwd: input.workdir } : {}) } };
+  }
+  return { name, input };
+}
+
+/**
+ * Turns the lines of a Codex record into Relay events. Two generations of Codex
+ * write different progress lines, but both write `response_item` for what the
+ * model said and did, so those are the only source of replies and tools.
+ */
+export class CodexTranscriptParser {
+  private readonly seen = new Set<string>();
+  private active: boolean | null = null;
+  private failed = false;
+  /** Reads lines without reporting them: an existing record that only tells the state. */
+  quiet = false;
+
+  constructor(private readonly cb: CodexTranscriptCallbacks, private readonly through = 0) {}
+
+  /** Whether a turn runs; null until the record says. */
+  get turnActive(): boolean | null {
+    return this.active;
+  }
+
+  parseLine(line: string): void {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isRecord(raw) || !isRecord(raw.payload)) return;
+    const p = raw.payload;
+    const parsed = typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN;
+    const at = Number.isNaN(parsed) ? Date.now() : parsed;
+    if (raw.type === 'event_msg') return this.progress(p, at);
+    if (raw.type === 'response_item') return this.item(p, at);
+  }
+
+  private emit(event: NormalizedEvent): void {
+    if (this.quiet || event.createdAt! <= this.through) return;
+    this.cb.onEvent(event);
+  }
+
+  private once(key: string): boolean {
+    if (!key) return true;
+    if (this.seen.has(key)) return false;
+    this.seen.add(key);
+    return true;
+  }
+
+  private progress(p: Json, at: number): void {
+    switch (p.type) {
+      case 'task_started':
+        this.active = true;
+        this.failed = false;
+        if (!this.quiet) this.cb.onTurnStart?.();
+        return;
+      case 'task_complete':
+        if (this.active === false && this.failed) return;
+        this.active = false;
+        if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'complete' });
+        return;
+      case 'turn_aborted':
+        this.active = false;
+        if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'aborted', reason: str(p.reason) || 'interrupted' });
+        return;
+      case 'error': {
+        // The turn is over; a task_complete may still follow.
+        const message = str(p.message) || 'Codex 报告了一个错误';
+        this.active = false;
+        this.failed = true;
+        if (!this.quiet) this.cb.onTurnEnd?.({ kind: 'error', message });
+        return;
+      }
+      case 'user_message': {
+        const text = str(p.message);
+        if (text.trim() && this.once(`user:${at}:${text}`)) this.emit({ kind: 'user', payload: { text }, createdAt: at });
+        return;
+      }
+      case 'item_completed': {
+        const item = isRecord(p.item) ? p.item : null;
+        if (item?.type !== 'UserMessage') return;
+        const text = textOf(item.content);
+        if (text.trim() && this.once(`user:${str(item.id)}`)) this.emit({ kind: 'user', payload: { text }, createdAt: at });
+        return;
+      }
+    }
+  }
+
+  private item(p: Json, at: number): void {
+    switch (p.type) {
+      case 'message': {
+        if (p.role !== 'assistant') return;
+        const text = textOf(p.content);
+        if (!text.trim() || !this.once(`msg:${str(p.id) || `${at}:${text}`}`)) return;
+        this.emit({
+          kind: 'assistant', createdAt: at,
+          payload: { text, messageId: str(p.id) || undefined, ...(p.phase === 'final_answer' ? { stopReason: 'end_turn' } : {}) },
+        });
+        return;
+      }
+      case 'function_call':
+      case 'custom_tool_call':
+      case 'local_shell_call':
+      case 'web_search_call':
+      case 'tool_search_call': {
+        const id = str(p.call_id) || str(p.id);
+        if (!this.once(`use:${id}`)) return;
+        let input: Json = {};
+        if (p.type === 'function_call') {
+          try {
+            const args: unknown = JSON.parse(str(p.arguments) || '{}');
+            input = isRecord(args) ? args : { arguments: args };
+          } catch {
+            input = { arguments: p.arguments };
+          }
+        } else if (p.type === 'custom_tool_call') input = { input: str(p.input) };
+        else if (isRecord(p.action)) input = p.action;
+        const fallback = p.type === 'local_shell_call' ? 'local_shell' : p.type === 'web_search_call' ? 'web_search' : 'tool_search';
+        const tool = toolOf(str(p.name) || fallback, input);
+        const payload: ToolUseEventPayload = { toolUseId: id, name: tool.name, input: tool.input };
+        this.emit({ kind: 'tool_use', payload: payload as unknown as Json, createdAt: at });
+        return;
+      }
+      case 'function_call_output':
+      case 'custom_tool_call_output':
+      case 'local_shell_call_output':
+      case 'tool_search_output': {
+        const id = str(p.call_id) || str(p.id);
+        if (!this.once(`result:${id}`)) return;
+        const out = isRecord(p.output) && 'success' in p.output ? p.output : null;
+        const payload: ToolResultEventPayload = {
+          toolUseId: id, content: outputOf(p.output), ...(out?.success === false ? { isError: true } : {}),
+        };
+        this.emit({ kind: 'tool_result', payload: payload as unknown as Json, createdAt: at });
+        return;
+      }
+    }
+  }
+}
+
+// ---- Finding the record ----
+
+/** Where the CLI's process tree starts, as a shell snippet that prints a pid; or a pid Relay knows itself. */
+export type CodexRoot = { script: string } | { pid: number } | null;
+
+export interface CodexLocateResult {
+  /** The executor's clock, seconds. */
+  now: number | null;
+  /** The record the CLI holds open. */
+  open: string | null;
+  /** The record of the id Relay already knows. */
+  byId: string | null;
+  /** Recent records, with the start of their first line and of their first user message, for when the process cannot tell. */
+  candidates: Array<{ path: string; head: string; user: string }>;
+}
+
+/**
+ * One shell script: the executor's clock, the record the process tree holds
+ * open (Linux /proc, otherwise lsof), the record of a known id, and with
+ * `candidates` the records written in the last minutes.
+ */
+export function codexLocateScript(o: { root: CodexRoot; id?: string; candidates: boolean; codexHome?: string; withinMinutes?: number }): string {
+  if (o.id && !/^[\w-]+$/.test(o.id)) throw new Error('Invalid Codex session id');
+  const home = o.codexHome ? shellQuoteRemotePath(o.codexHome) : '"${CODEX_HOME:-$HOME/.codex}"';
+  const root = !o.root ? '' : 'pid' in o.root ? String(Math.floor(o.root.pid)) : `$( { ${o.root.script}; } 2>/dev/null | head -n 1)`;
+  return `H=${home}/sessions
+echo "@now $(date +%s)"
+ROOT=${root || "''"}
+case "$ROOT" in ''|*[!0-9]*) ROOT= ;; esac
+if [ -n "$ROOT" ] && kill -0 "$ROOT" 2>/dev/null; then
+  P=$(ps -A -o pid=,ppid= 2>/dev/null | awk -v root="$ROOT" '
+    { parent[$1] = $2 } END { print root; for (p in parent) { q = p; for (n = 0; q in parent && q != root && n < 64; n++) q = parent[q]; if (q == root) print p } }' | sort -un)
+  if [ -d /proc/$$/fd ]; then
+    for p in $P; do ls -l /proc/$p/fd 2>/dev/null | sed -n 's/.* -> //p'; done
+  else
+    lsof -n -P -Fn -p "$(echo $P | tr ' ' ',')" 2>/dev/null | sed -n 's/^n//p'
+  fi | grep '/rollout-[^/]*\\.jsonl$' | sed -n '1s/^/@open /p'
+fi
+${o.id ? `find "$H" -name ${shellQuote(`rollout-*-${o.id}.jsonl`)} 2>/dev/null | sort | tail -n 1 | sed 's/^/@id /'\n` : ''}${o.candidates ? `find "$H" -name 'rollout-*.jsonl' -mmin -${Math.max(1, Math.floor(o.withinMinutes ?? 15))} 2>/dev/null | sort | tail -n 40 | while IFS= read -r f; do
+  printf '@cand %s\\t' "$f"; head -c 2000 "$f" | head -n 1 | tr '\\t\\r' '  '; echo
+  printf '@user %s\\t' "$f"; grep -m 1 -E '"type":"(user_message|UserMessage)"' "$f" 2>/dev/null | head -c 2000 | tr '\\t\\r\\n' '   '; echo
+done
+` : ''}exit 0`;
+}
+
+export function parseCodexLocate(stdout: string): CodexLocateResult {
+  const result: CodexLocateResult = { now: null, open: null, byId: null, candidates: [] };
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('@now ')) result.now = Number(line.slice(5)) || null;
+    else if (line.startsWith('@open ')) result.open ??= line.slice(6).trim() || null;
+    else if (line.startsWith('@id ')) result.byId = line.slice(4).trim() || null;
+    else if (line.startsWith('@cand ')) {
+      const tab = line.indexOf('\t');
+      if (tab > 6) result.candidates.push({ path: line.slice(6, tab), head: line.slice(tab + 1), user: '' });
+    } else if (line.startsWith('@user ')) {
+      const tab = line.indexOf('\t');
+      const cand = tab > 6 ? result.candidates.find((c) => c.path === line.slice(6, tab)) : undefined;
+      if (cand) cand.user = line.slice(tab + 1);
+    }
+  }
+  return result;
+}
+
+const samePath = (a: string, b: string) => {
+  const norm = (x: string) => x.replace(/\/+$/, '').replace(/^\/private(?=\/(?:tmp|var)\/)/, '');
+  return norm(a) === norm(b);
+};
+
+/** The text of the first user message in a line that may be cut off. */
+function firstUserText(line: string): string | null {
+  const m = /"(?:message|text)":"((?:[^"\\]|\\.)*)/.exec(line);
+  if (!m) return null;
+  const raw = m[1].replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, '');
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    return raw;
+  }
+}
+
+const squeeze = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/**
+ * The record of this folder that started after `since`, nobody else follows and,
+ * once Codex wrote the first message, holds one this chat sent. Null while there
+ * is none, or several to choose from.
+ */
+export function pickCodexCandidate(
+  candidates: CodexLocateResult['candidates'], cwd: string, since: number, taken: (path: string) => boolean, sent: string[] = [],
+): string | null {
+  const mine = sent.map(squeeze).filter(Boolean);
+  const fits = candidates.filter(({ path, head, user }) => {
+    if (taken(path)) return false;
+    const folder = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(head)?.[1];
+    const stamp = /"timestamp":"([^"]+)"/.exec(head)?.[1];
+    if (!folder || !stamp) return false;
+    let decoded = folder;
+    try { decoded = JSON.parse(`"${folder}"`) as string; } catch { /* as written */ }
+    if (!samePath(decoded, cwd) || Date.parse(stamp) / 1000 < since) return false;
+    if (!mine.length) return true;
+    // What Codex stored can be cut short above; the start has to agree.
+    const said = firstUserText(user);
+    if (said === null) return false;
+    const text = squeeze(said);
+    return Boolean(text) && mine.some((m) => m.startsWith(text) || text.startsWith(m));
+  });
+  return fits.length === 1 ? fits[0].path : null;
+}
+
+// ---- Following the record ----
+
+export interface CodexIo {
+  locate: (script: string) => Promise<string>;
+  /** Bytes of the file from `offset` on; null when it cannot be read now. */
+  read: (path: string, offset: number) => Promise<Buffer | null>;
+}
+
+export function localCodexRead(): CodexIo['read'] {
+  return async (file, offset) => {
+    let handle: fsp.FileHandle;
+    try {
+      handle = await fsp.open(file, 'r');
+    } catch {
+      return null;
+    }
+    try {
+      const { size } = await handle.stat();
+      if (size <= offset) return Buffer.alloc(0);
+      const buf = Buffer.allocUnsafe(size - offset);
+      let got = 0;
+      while (got < buf.length) {
+        const { bytesRead } = await handle.read(buf, got, buf.length - got, offset + got);
+        if (bytesRead <= 0) break;
+        got += bytesRead;
+      }
+      return buf.subarray(0, got);
+    } finally {
+      await handle.close();
+    }
+  };
+}
+
+export function codexTailCommand(file: string, offset: number): string {
+  const q = shellQuoteRemotePath(file);
+  return `if [ -f ${q} ]; then tail -c +${Math.max(0, Math.floor(offset)) + 1} ${q}; else exit 3; fi`;
+}
+
+export interface CodexObserverOptions {
+  sessionId: string;
+  cwd: string;
+  /** The executor; records are only unique per executor. */
+  hostKey: string;
+  io: CodexIo;
+  root: () => CodexRoot;
+  /** Codex's id, when Relay knows it from before. */
+  knownId?: string;
+  /** What Relay typed into this CLI so far, to tell its record from others in the folder. */
+  sent?: () => string[];
+  /** Only work out the state from what is already written, without repeating it in the chat. */
+  catchUp?: boolean;
+  pollIntervalMs?: number;
+  codexHome?: string;
+}
+
+export interface CodexObserverCallbacks extends CodexTranscriptCallbacks {
+  transcriptCursor?: RunnerCallbacks['transcriptCursor'];
+  onTranscriptOffset?: (offset: number) => void;
+  onSessionId?: (id: string) => void;
+  /** After catching up: whether a turn is running. */
+  onCaughtUp?: (turnActive: boolean | null) => void;
+}
+
+/** Records followed right now, per executor; another chat never takes one. */
+const followed = new Map<string, string>();
+
+const LOOK_AGAIN_MS = 10_000;
+
+export class CodexSessionObserver {
+  private readonly parser: CodexTranscriptParser;
+  private readonly pollMs: number;
+  private path: string | null = null;
+  private offset: number;
+  private rest: Buffer = Buffer.alloc(0);
+  private since: number | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private busy: Promise<void> | null = null;
+  private again = false;
+  private stopped = false;
+  private lookedAt = 0;
+  private pidWorks = false;
+  private catchingUp: boolean;
+  private watcher: fs.FSWatcher | null = null;
+
+  constructor(private readonly o: CodexObserverOptions, private readonly cb: CodexObserverCallbacks) {
+    this.offset = cb.transcriptCursor?.offset ?? 0;
+    this.parser = new CodexTranscriptParser(cb, cb.transcriptCursor?.through ?? 0);
+    this.catchingUp = Boolean(o.catchUp) && this.offset === 0;
+    this.pollMs = Math.max(50, o.pollIntervalMs ?? 1000);
+  }
+
+  get turnActive(): boolean | null {
+    return this.parser.turnActive;
+  }
+
+  get transcriptPath(): string | null {
+    return this.path;
+  }
+
+  start(): void {
+    if (this.timer || this.stopped) return;
+    void this.pollNow();
+    this.timer = setInterval(() => void this.pollNow(), this.pollMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.watcher?.close();
+    this.watcher = null;
+    this.release();
+  }
+
+  /** Reads what is new; calls during a read are folded into one more. */
+  async pollNow(): Promise<void> {
+    if (this.stopped) return;
+    if (this.busy) {
+      this.again = true;
+      return this.busy;
+    }
+    this.busy = (async () => {
+      do {
+        this.again = false;
+        await this.step().catch(() => {});
+      } while (this.again && !this.stopped);
+    })().finally(() => { this.busy = null; });
+    return this.busy;
+  }
+
+  private key(path: string): string {
+    return `${this.o.hostKey}\n${path}`;
+  }
+
+  private release(): void {
+    if (this.path && followed.get(this.key(this.path)) === this.o.sessionId) followed.delete(this.key(this.path));
+  }
+
+  private async step(): Promise<void> {
+    const due = Date.now() - this.lookedAt >= (this.path ? LOOK_AGAIN_MS : Math.min(this.pollMs * 2, 2000));
+    // Once found, only the process can tell of a newer record (e.g. after /new).
+    if (!this.path || (this.pidWorks && due)) {
+      if (due) await this.locate();
+    }
+    if (this.path) await this.read();
+  }
+
+  private async locate(): Promise<void> {
+    this.lookedAt = Date.now();
+    const root = this.o.root();
+    // Any older record in the folder could be the one of a CLI from before; only its messages tell.
+    const old = Boolean(this.o.catchUp && !this.o.knownId);
+    // A Codex that holds its record only while it works may not tell yet; the folder's recent records can.
+    const script = codexLocateScript({
+      root, id: this.path ? undefined : this.o.knownId, candidates: !this.path, codexHome: this.o.codexHome,
+      withinMinutes: old ? 7 * 24 * 60 : 15,
+    });
+    const found = parseCodexLocate(await this.o.io.locate(script));
+    const sent = this.o.sent?.() ?? [];
+    if (this.stopped) return;
+    // A CLI from before may have started any time; its messages tell its record then.
+    if (found.now !== null && this.since === null) this.since = old ? 0 : found.now - 10;
+    if (found.open) this.pidWorks = true;
+    const next = found.open ?? (this.path ? null : found.byId)
+      ?? (this.path || (old && !sent.length) ? null : pickCodexCandidate(found.candidates, this.o.cwd, this.since ?? 0, (p) => followed.has(this.key(p)), sent));
+    if (!next || next === this.path) return;
+    const owner = followed.get(this.key(next));
+    if (owner && owner !== this.o.sessionId) return;
+    const first = this.path === null;
+    this.release();
+    this.path = next;
+    followed.set(this.key(next), this.o.sessionId);
+    // A new record of the same CLI starts from its beginning; the first keeps the saved place.
+    if (!first) {
+      this.offset = 0;
+      this.rest = Buffer.alloc(0);
+    }
+    const id = codexIdFromPath(next);
+    if (id && id !== this.o.knownId) this.cb.onSessionId?.(id);
+    this.watch();
+  }
+
+  private watch(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    if (this.o.hostKey !== 'local' || !this.path) return;
+    try {
+      this.watcher = fs.watch(this.path, () => void this.pollNow());
+      this.watcher.on('error', () => { this.watcher?.close(); this.watcher = null; });
+    } catch {
+      this.watcher = null;
+    }
+  }
+
+  private async read(): Promise<void> {
+    const path = this.path!;
+    const chunk = await this.o.io.read(path, this.offset);
+    if (this.stopped || path !== this.path || chunk === null) return;
+    if (chunk.length > 0) {
+      this.offset += chunk.length;
+      const all = this.rest.length ? Buffer.concat([this.rest, chunk]) : chunk;
+      let start = 0;
+      this.parser.quiet = this.catchingUp;
+      for (let nl = all.indexOf(0x0a, start); nl !== -1; nl = all.indexOf(0x0a, start)) {
+        const line = all.subarray(start, nl).toString('utf8').trim();
+        start = nl + 1;
+        if (line) this.parser.parseLine(line);
+      }
+      this.parser.quiet = false;
+      this.rest = Buffer.from(all.subarray(start));
+      if (start > 0) this.cb.onTranscriptOffset?.(this.offset - this.rest.length);
+    }
+    if (this.catchingUp) {
+      this.catchingUp = false;
+      this.cb.onCaughtUp?.(this.parser.turnActive);
+    }
+  }
+}
+
+/**
+ * What the chat shows and which state it is in, from what the record says.
+ * `live`: this CLI is still the chat's. `again`: Relay joined a CLI from before.
+ */
+export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, again: boolean): CodexObserverCallbacks {
+  const notice = (level: 'info' | 'error', code: string, message: string) =>
+    cb.onEvent({ kind: 'system', payload: { level, code, message }, createdAt: Date.now() });
+  return {
+    transcriptCursor: cb.transcriptCursor,
+    onTranscriptOffset: cb.onTranscriptOffset,
+    onSessionId: (id) => cb.onCliSessionId?.(id),
+    onEvent: (event) => cb.onEvent(event),
+    onTurnStart: () => { if (live()) cb.onStatus('running'); },
+    onTurnEnd: (end) => {
+      if (end.kind === 'aborted') {
+        notice('info', 'codex_turn_aborted', end.reason === 'interrupted'
+          ? 'Codex 这一轮已停下，可以接着发消息。'
+          : `Codex 这一轮没有做完（${end.reason}），可以接着发消息。`);
+      } else if (end.kind === 'error') {
+        notice('error', 'codex_turn_error', `Codex 这一轮出错了：${end.message}`);
+      }
+      if (live()) cb.onStatus('idle');
+    },
+    // Only a chat Relay joins again takes its state from there; a new start has said it already.
+    onCaughtUp: (active) => { if (again && live()) cb.onStatus(active ? 'running' : 'idle'); },
+  };
+}

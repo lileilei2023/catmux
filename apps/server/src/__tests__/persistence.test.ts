@@ -33,7 +33,7 @@ const tmux = (...args: string[]) => {
 const sessions = () => tmux('list-sessions', '-F', '#{session_name}').split('\n').filter(Boolean);
 const clients = () => tmux('list-clients', '-F', '#{client_pid}').split('\n').filter(Boolean).map(Number);
 
-interface Entry { id: string; got?: string; start?: string[]; tmux?: string | null; hook?: string; ms?: number; allowed?: boolean; chose?: number | null; keys?: string }
+interface Entry { id: string; got?: string; toAgent?: string; stopped?: string; interrupted?: boolean; start?: string[]; tmux?: string | null; hook?: string; ms?: number; allowed?: boolean; chose?: number | null; keys?: string }
 const journal = (): Entry[] => {
   try {
     return fs.readFileSync(path.join(home, 'fake.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Entry);
@@ -307,6 +307,58 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
     await call('POST', `/api/needs-you/${item.id}/resolve`, { answer: '3' });
     expect(chat(s.id).status).toBe('idle');
     expect(journal().filter((e) => e.chose !== undefined).map((e) => e.chose)).toEqual([2]);
+  }, 40_000);
+
+  // As the user would in the terminal: ↓ into the list, ↓ to the subagent, Enter shows it.
+  async function showSubagent(s: Session): Promise<void> {
+    const target = `=${tmuxSessionName(s.id)}:`;
+    for (const key of ['Down', 'Down', 'Enter']) {
+      tmux('send-keys', '-t', target, key);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    await until('subagent on screen', () => tmux('capture-pane', '-p', '-t', target).includes('napper ─'));
+  }
+
+  it('sends to the chat while the terminal shows a subagent, and stops no subagent', async () => {
+    await open();
+    const s = await newChat('bg', remote);
+    await until('idle', () => texts(s.id, 'assistant').length === 1 && chat(s.id).status === 'idle');
+    await showSubagent(s);
+    await call('POST', `/api/sessions/${s.id}/messages`, { text: 'for the chat' });
+    await until('answer', () => texts(s.id, 'assistant').includes('answer to for the chat'));
+    expect(got()).toEqual(['bg', 'for the chat']);
+
+    // Stopping the chat's turn while the user looks at the subagent: Esc must not reach it.
+    await call('POST', `/api/sessions/${s.id}/messages`, { text: 'slow 4000 long' });
+    await until('working', () => got().length === 3);
+    await showSubagent(s);
+    await call('POST', `/api/sessions/${s.id}/abort`);
+    await until('turn stopped', () => journal().some((e) => e.interrupted));
+    expect(journal().filter((e) => e.toAgent !== undefined || e.stopped !== undefined)).toEqual([]);
+    expect(codes(s.id)).not.toContain('cli_in_subagent_view');
+  }, 40_000);
+
+  it('keeps the message and says why while text is typed on the subagent screen', async () => {
+    await open();
+    const s = await newChat('bg', remote);
+    await until('idle', () => texts(s.id, 'assistant').length === 1 && chat(s.id).status === 'idle');
+    await showSubagent(s);
+    const target = `=${tmuxSessionName(s.id)}:`;
+    tmux('send-keys', '-t', target, '-l', 'half a thought');
+    await call('POST', `/api/sessions/${s.id}/messages`, { text: 'wait for me' });
+    await until('told', () => codes(s.id).includes('cli_in_subagent_view'));
+    const told = app!.db.listEvents(s.id, { limit: 1000 }).find((e) => e.payload.code === 'cli_in_subagent_view')!;
+    expect(String(told.payload.message)).toMatch(/子代理「napper」.*输入框里有还没发出的字.*不要按 Esc/);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(got()).toEqual(['bg']);
+    expect(tmux('capture-pane', '-p', '-t', target)).toContain('half a thought');
+
+    tmux('send-keys', '-t', target, 'C-u');
+    await until('answer', () => texts(s.id, 'assistant').includes('answer to wait for me'), 15_000);
+    expect(got()).toEqual(['bg', 'wait for me']);
+    expect(codes(s.id).filter((c) => c === 'cli_in_subagent_view')).toHaveLength(1);
+    expect(codes(s.id)).toContain('cli_back_in_main');
+    expect(journal().filter((e) => e.toAgent !== undefined || e.stopped !== undefined)).toEqual([]);
   }, 40_000);
 
   it('rolls back and forks into a shorter conversation, leaving the original file alone', async () => {

@@ -45,12 +45,13 @@ const TASK_CHARS = 220;
 const TASK_LINES = 4;
 
 /** What the subagent was told, apart from what it answered. */
-function TaskBlock({ text, more }: { text: string; more: boolean }) {
+function TaskBlock({ text, more, stray }: { text: string; more: boolean; stray?: boolean }) {
   const { showToast } = useRelay();
   const [open, setOpen] = useState(false);
   const long = text.length > TASK_CHARS || text.split('\n').length > TASK_LINES;
-  const label = more ? '补充说明' : '任务说明';
-  return <section className={`runlog-task ${long && !open ? 'is-cut' : ''}`} aria-label={label}>
+  // Typed at the terminal while it showed this subagent: meant for the chat.
+  const label = stray ? '发给主对话的消息（进了这个子代理）' : more ? '补充说明' : '任务说明';
+  return <section className={`runlog-task ${long && !open ? 'is-cut' : ''} ${stray ? 'is-stray' : ''}`} aria-label={label}>
     <h4>{label}</h4>
     <div className="runlog-task-text"><MarkdownBlock text={text} onCopy={showToast} /></div>
     {long && <button type="button" className="textbtn" aria-expanded={open} onClick={() => setOpen(v => !v)}>
@@ -58,31 +59,37 @@ function TaskBlock({ text, more }: { text: string; more: boolean }) {
   </section>;
 }
 
-/** Reads the transcript of a run from the start and keeps reading while it runs. */
-export function RunLog({ runId, live }: { runId: string; live: boolean }) {
+/**
+ * Reads the transcript of a run from the start and keeps reading while it runs.
+ * `from` and `until` (byte offsets) show one part of it; `inline` sits in the
+ * chat, which it never scrolls by itself.
+ */
+export function RunLog({ runId, live, from = 0, until = null, inline = false }: {
+  runId: string; live: boolean; from?: number; until?: number | null; inline?: boolean;
+}) {
   const { showToast, runs } = useRelay();
   const [entries, setEntries] = useState<RunLogEntry[]>([]);
   const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const next = useRef(0);
+  const next = useRef(from);
   const end = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const liveRef = useRef(live);
   liveRef.current = live;
 
   useEffect(() => {
-    next.current = 0;
+    next.current = from;
     setEntries([]);
     setState('loading');
-  }, [runId]);
+  }, [runId, from, until]);
 
   useEffect(() => {
     let stopped = false;
     let timer = 0;
     async function read() {
       try {
-        const res = await getRunLog(runId, next.current);
+        const res = await getRunLog(runId, next.current, until ?? undefined);
         if (stopped) return;
         next.current = res.next;
         if (res.entries.length) setEntries(prev => [...prev, ...res.entries]);
@@ -100,27 +107,27 @@ export function RunLog({ runId, live }: { runId: string; live: boolean }) {
     }
     void read();
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [runId, attempt]);
+  }, [runId, attempt, from, until]);
 
   useEffect(() => {
     const box = end.current?.closest<HTMLElement>('.page, .insbody');
-    if (!box) return;
+    if (!box || inline) return;
     const onScroll = () => { follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 90; };
     box.addEventListener('scroll', onScroll);
     return () => box.removeEventListener('scroll', onScroll);
   }, []);
   // A finished run is read from the top; only a live one is followed.
-  useEffect(() => { if (live && follow.current) end.current?.scrollIntoView({ block: 'end' }); }, [entries.length, live]);
+  useEffect(() => { if (live && follow.current && !inline) end.current?.scrollIntoView({ block: 'end' }); }, [entries.length, live, inline]);
 
   const blocks = useMemo(() => foldLog(entries), [entries]);
   const summary = runs[runId]?.summary;
   const over = !live && (state === 'done' || error !== null);
-  return <div className="runlog">
-    {summary && over && !repeatsLastReply(summary, blocks) && <section className="runlog-result" aria-label="结果">
+  return <div className={`runlog ${inline ? 'is-inline' : ''}`}>
+    {summary && over && !from && until === null && !repeatsLastReply(summary, blocks) && <section className="runlog-result" aria-label="结果">
       <h4>结果</h4><MarkdownBlock text={summary} onCopy={showToast} /></section>}
     {blocks.map((block, i) => {
       if (block.kind === 'text') return <div key={i} className="answer"><MarkdownBlock text={block.text} onCopy={showToast} /></div>;
-      if (block.kind === 'task') return <TaskBlock key={i} text={block.text} more={block.more} />;
+      if (block.kind === 'task') return <TaskBlock key={i} text={block.text} more={block.more || Boolean(from)} stray={block.stray} />;
       if (block.kind === 'note') return <p key={i} className="runlog-note"><span>{block.text}</span></p>;
       if (block.kind === 'output') return <pre key={i} className="runlog-out">{block.text}</pre>;
       return <details key={i} className="runlog-tool">

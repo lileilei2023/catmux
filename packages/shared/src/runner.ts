@@ -30,6 +30,8 @@ export interface StartSessionInput {
   /** User retried a remote session that failed before recording activity. */
   retryFailedStart?: boolean;
   forkFromClaudeSessionId?: string;
+  /** Messages the chat sent before; with Codex they tell its record apart while its id is unknown. */
+  earlierMessages?: string[];
   prompt?: string;
   budgetUsd?: number;
   maxTurns?: number;
@@ -88,6 +90,8 @@ export interface RunnerCallbacks {
   /** Resume reading at the last complete transcript line, scoped to this CLI session. */
   transcriptCursor?: { offset: number; through: number; lastUsage?: UsageDelta };
   onTranscriptOffset?: (offset: number) => void;
+  /** The CLI's own conversation id became known after the start (Codex picks it itself). */
+  onCliSessionId?: (id: string) => void;
   onEvent: (event: NormalizedEvent) => void;
   onUsage: (usage: UsageDelta) => void;
   /** api_sdk awaits user decision; native notifies asynchronously and resolves immediately. */

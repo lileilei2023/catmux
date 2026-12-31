@@ -17,7 +17,7 @@ import type {
   PullRequest,
   RelaySettings,
   Run,
-  RunLogResponse,
+  RunLogResponse, StrayMessagesResponse,
   SuggestionsResponse,
   Task,
   ToolStatus,
@@ -88,8 +88,11 @@ export const syncPullRequest = (prId: string) => send<PullRequest>('POST', `/api
 /** Sends CI failures and trusted comments back to the chat the work came from. */
 export const fixPullRequest = (prId: string) =>
   send<{ triggered: boolean; reason?: string; message?: string }>('POST', `/api/pull-requests/${id(prId)}/fix`);
-export const getRunLog = (runId: string, after: number) =>
-  requestJson<RunLogResponse>(`/api/runs/${id(runId)}/log?after=${after}`);
+export const getRunLog = (runId: string, after: number, before?: number) =>
+  requestJson<RunLogResponse>(`/api/runs/${id(runId)}/log?after=${after}${before ? `&before=${before}` : ''}`);
+/** Messages for the chat that went to one of its subagents. */
+export const getStrays = (sessionId: string) =>
+  requestJson<StrayMessagesResponse>(`/api/sessions/${id(sessionId)}/strays`).then(r => r.strays);
 export const listSessionRuns = (sessionId: string) =>
   requestJson<{ runs: Run[] }>(`/api/runs?sessionId=${id(sessionId)}`).then(r => r.runs);
 

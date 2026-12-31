@@ -116,6 +116,8 @@ export interface RunLogEntry {
   /** Tool name for kind "tool". */
   name?: string;
   at?: number;
+  /** A "task" the person at the terminal sent: meant for the chat, it reached this subagent. */
+  stray?: boolean;
 }
 
 export interface RunLogResponse {
@@ -123,6 +125,19 @@ export interface RunLogResponse {
   /** Pass back as ?after= to read on. */
   next: number;
   done: boolean;
+}
+
+/** A message for the chat that went to one of its subagents, because the terminal showed that subagent. */
+export interface StrayMessage {
+  runId: string;
+  text: string;
+  at: number | null;
+  /** Where it starts in the subagent's transcript: ?after= for its log from there on. */
+  offset: number;
+}
+
+export interface StrayMessagesResponse {
+  strays: StrayMessage[];
 }
 
 export type HomeGroup = 'needs_you' | 'active' | 'ready' | 'done';

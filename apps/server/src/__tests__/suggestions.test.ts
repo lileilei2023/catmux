@@ -102,14 +102,14 @@ it('does not take other grey text for a suggestion', async () => {
 
 it('can be switched off, for running chats from their next message on', async () => {
   const id = await chat();
-  expect(await call('GET', '/api/settings')).toEqual({ prompt_suggestions: true });
+  expect(await call('GET', '/api/settings')).toEqual({ prompt_suggestions: true, auto_compact: true });
   expect(cli.starts[0].suggestions).toBe(true);
   answer(id);
   draw(id, screen(grey('修好它')));
   await vi.waitFor(async () => expect(await list()).toEqual({ [id]: '修好它' }));
 
   expect((await relay.app.inject({ method: 'PATCH', url: '/api/settings', payload: { prompt_suggestions: 'no' } })).statusCode).toBe(400);
-  expect(await call('PATCH', '/api/settings', { prompt_suggestions: false })).toEqual({ prompt_suggestions: false });
+  expect(await call('PATCH', '/api/settings', { prompt_suggestions: false })).toEqual({ prompt_suggestions: false, auto_compact: true });
   expect(sent.at(-1)).toEqual({ sessionId: id, text: null });
   draw(id, screen(grey('修好它吧')));
   await settle();

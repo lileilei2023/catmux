@@ -216,6 +216,11 @@ export class RouteContext {
       permissionMode: session.permission_mode ?? undefined,
       claudeSessionId: session.claude_session_id ?? undefined,
       retryFailedStart: Boolean(remoteHost && session.last_active_at === null),
+      // A Codex chat from before its id was kept: what it said finds its record.
+      ...(session.agent_cli === 'codex' && !session.claude_session_id ? {
+        earlierMessages: this.db.listEvents(session.id, { limit: 200 })
+          .filter((e) => e.kind === 'user' && typeof e.payload.text === 'string').map((e) => String(e.payload.text)).slice(-20),
+      } : {}),
     };
   }
 
@@ -424,6 +429,14 @@ export class RouteContext {
     return this.db.listNeedsYou({ sessionId, status: 'pending' }).filter((x) => x.payload.hookEvent && !x.payload.agentId);
   }
 
+  /** What a slash command printed, while the chat still counts as busy with that command. */
+  private commandEnded(sessionId: string, event: SessionEvent): boolean {
+    if (event.kind !== 'system' || event.parent_tool_use_id || event.payload.code !== 'claude_command_output') return false;
+    if (this.db.getSession(sessionId)?.status !== 'running') return false;
+    const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
+    return last?.kind === 'user' && String(last.payload.text ?? '').trimStart().startsWith('/');
+  }
+
   /** The newest thing said in the chat is a finished reply. */
   public turnIsOver(sessionId: string): boolean {
     const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
@@ -572,10 +585,16 @@ export class RouteContext {
     const sessionId = session.id;
     const projectId = session.project_id;
 
-    return {
+    const callbacks: RunnerCallbacks = {
       transcriptCursor: session.claude_session_id ? this.db.transcriptCursor(sessionId) : undefined,
       // While Relay closes nothing is taken in: what the next start has not read, it will act on.
       onTranscriptOffset: offset => { if (!this.isClosed) this.db.saveTranscriptOffset(sessionId, offset); },
+      // Codex names its conversation itself; kept so that a later start goes on with it.
+      onCliSessionId: (id) => {
+        if (this.isClosed || this.db.getSession(sessionId)?.claude_session_id === id) return;
+        const data = this.db.updateSession(sessionId, { claude_session_id: id });
+        if (data) this.sse.broadcast({ type: 'session', data });
+      },
       outbox: this.db.outbox(sessionId),
       promptSuggestions: this.settings.get().prompt_suggestions,
       onEvent: (event: NormalizedEvent) => {
@@ -613,6 +632,8 @@ export class RouteContext {
         if (event.kind === 'user') this.echoed.add(saved.id);
         this.sse.broadcast({ type: 'event', data: saved });
         if (session.runner_mode === 'native') this.followClaude(session, saved);
+        // A slash command such as /compact ends with its output and without a Stop hook.
+        if (session.runner_mode === 'native' && this.commandEnded(sessionId, saved)) callbacks.onStatus('idle', 'command_done');
         this.subagents.observe(sessionId, saved);
         if (event.kind === 'assistant' && !event.parentToolUseId && typeof event.payload.text === 'string') {
           this.flow.observe(sessionId, event.payload.text);
@@ -746,5 +767,6 @@ export class RouteContext {
         }
       },
     };
+    return callbacks;
   }
 }

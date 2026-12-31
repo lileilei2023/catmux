@@ -1,0 +1,11 @@
+✻ Kneading…
+  ⎿  Tip: Run /big-bets to find the big jobs that could make or save you the most money
+                                                     ctrl+y to paste deleted text · Update available · run brew upgrade claude-code@latest
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  enter to view · x to clear
+
+  ⏺ main
+❯ ◯ general-purpose  Waiting out 900-second sleep                                                         stopped · 3m 3s · ↓ 28.0k tokens

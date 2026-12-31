@@ -9,6 +9,8 @@ export interface ProjectNode {
   chats: Session[];
   groups: Array<[string, Session[]]>;
   archived: Session[];
+  /** Lane chats by the chat they sit under; only the chats on top are in the lists above. Empty while searching. */
+  kids: Map<string, Session[]>;
 }
 export interface MachineNode { host: RemoteHost | null; projects: ProjectNode[] }
 
@@ -29,7 +31,8 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
 }): { machines: MachineNode[]; hidden: ProjectNode[] } {
   const needle = query.trim().toLowerCase();
   const nodes = new Map<string, ProjectNode>(projects.map(project => [project.id,
-    { project, lastActive: 0, waiting: waitingProjects.has(project.id), news: false, chats: [], groups: [], archived: [] }]));
+    { project, lastActive: 0, waiting: waitingProjects.has(project.id), news: false, chats: [], groups: [], archived: [], kids: new Map() }]));
+  const above = needle ? () => null : parentFinder(sessions);
   const groups = new Map<string, Map<string, Session[]>>();
   for (const s of sessions) {
     const node = nodes.get(s.project_id);
@@ -39,6 +42,8 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
       node.waiting ||= waiting.has(s.id) || s.status === 'needs_you';
       node.news ||= news.has(s.id);
     }
+    const parent = above(s);
+    if (parent) { node.kids.set(parent, [...node.kids.get(parent) ?? [], s]); continue; }
     const group = s.group_name?.trim();
     if (needle && !s.title.toLowerCase().includes(needle) && !group?.toLowerCase().includes(needle)) continue;
     if (s.archived) node.archived.push(s);
@@ -53,7 +58,7 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
 
   const list = [...nodes.values()].filter(n => !needle || n.project.name.toLowerCase().includes(needle)
     || n.chats.length || n.groups.length || n.archived.length);
-  for (const n of list) { n.chats.sort(byUse); n.archived.sort(byUse); }
+  for (const n of list) { n.chats.sort(byUse); n.archived.sort(byUse); for (const kids of n.kids.values()) kids.sort(byUse); }
   const rank = (n: ProjectNode) => { const at = pinned.indexOf(n.project.id); return at < 0 ? Infinity : at; };
   list.sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)) || b.lastActive - a.lastActive || a.project.name.localeCompare(b.project.name, 'zh-CN'));
 
@@ -65,6 +70,52 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
   const machines = [null, ...hosts].map((host): MachineNode => ({ host, projects: shown.filter(n => hostOf(n) === (host?.id ?? null)) }));
   const used = (m: MachineNode) => Math.max(0, ...m.projects.map(n => n.lastActive));
   return { machines: machines.filter(m => m.projects.length).sort((a, b) => used(b) - used(a)), hidden: away };
+}
+
+/**
+ * The chat a chat is shown under: the nearest one it was sent out from that is in the same project and,
+ * like itself, archived or not. A lane whose chat was archived or deleted moves up, never out of sight.
+ */
+export function parentFinder(sessions: Session[]): (s: Session) => string | null {
+  const byId = new Map(sessions.map(s => [s.id, s]));
+  const nearest = (s: Session): string | null => {
+    const seen = new Set([s.id]);
+    for (let at = byId.get(s.origin_session_id ?? ''); at && !seen.has(at.id); at = byId.get(at.origin_session_id ?? '')) {
+      if (at.project_id === s.project_id && Boolean(at.archived) === Boolean(s.archived)) return at.id;
+      seen.add(at.id);
+    }
+    return null;
+  };
+  // Relay refuses loops; should one be in the data anyway, its chats all stay on top rather than vanish.
+  const looped = (s: Session) => {
+    const seen = new Set<string>();
+    for (let at: string | null = nearest(s); at; at = nearest(byId.get(at)!)) {
+      if (at === s.id) return true;
+      if (seen.has(at)) return false;
+      seen.add(at);
+    }
+    return false;
+  };
+  return (s) => (looped(s) ? null : nearest(s));
+}
+
+export interface LaneSummary { total: number; running: number; waiting: number; ids: Set<string> }
+
+/** What the lane chats under a chat are doing, at any depth: for a folded row. */
+export function laneSummary(id: string, kids: Map<string, Session[]>, waiting: Set<string>): LaneSummary {
+  const out: LaneSummary = { total: 0, running: 0, waiting: 0, ids: new Set() };
+  const walk = (at: string) => {
+    for (const s of kids.get(at) ?? []) {
+      if (out.ids.has(s.id)) continue;
+      out.ids.add(s.id);
+      out.total += 1;
+      if (!s.archived && (s.status === 'needs_you' || waiting.has(s.id))) out.waiting += 1;
+      else if (s.status === 'running') out.running += 1;
+      walk(s.id);
+    }
+  };
+  walk(id);
+  return out;
 }
 
 /** Two letters and a steady warm colour, so a project is found by eye. */

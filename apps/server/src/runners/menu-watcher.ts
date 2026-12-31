@@ -200,9 +200,17 @@ export class MenuWatcher {
         target = asked.options.findIndex((o) => YES.test(o.label));
         if (target < 0) throw new MenuError('认不出哪一项是同意，请直接选择选项');
       }
-      if (target < 0) await runner.writeTerminal(id, '\x1b');
-      else {
+      // A key that outlives its menu lands on the input line: ↓ there selects in the
+      // list of subagents, and Esc stops the chat's turn, or the subagent on screen.
+      const still = async () => {
+        if ((await read())?.key !== asked.key) throw new MenuError('终端里的选择已经关掉了，没有替你确认。');
+      };
+      if (target < 0) {
+        await still();
+        await runner.writeTerminal(id, '\x1b');
+      } else {
         for (let step = Math.abs(target - asked.selected); step > 0; step -= 1) {
+          await still();
           await runner.writeTerminal(id, target > asked.selected ? '\x1b[B' : '\x1b[A');
           await new Promise((resolve) => setTimeout(resolve, 40));
         }
