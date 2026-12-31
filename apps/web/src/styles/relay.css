@@ -3083,3 +3083,8 @@ label.field > * {
   .device-project { max-width: 84px; }
 }
 #toast { white-space: pre-line; overflow-wrap: anywhere; }
+
+/* Whole-chat cache hit rate beside the countdown. */
+.cache-lamp .cache-hit-total {
+  opacity: 0.8;
+}

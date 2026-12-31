@@ -199,6 +199,12 @@ function mapTrain(row: RawRow): Train {
   };
 }
 
+/** What the chat's lanes used; already part of its totals. NULL when it has none. */
+const laneSum = (column: string) => `(SELECT SUM(${column}) FROM runs WHERE runs.session_id = sessions.id
+  AND runs.kind = 'subagent' AND runs.task_id IS NOT NULL)`;
+const SESSION_COLUMNS = `sessions.*, ${laneSum('input_tokens')} AS lane_input, ${laneSum('cache_read_tokens')} AS lane_cache_read,
+  ${laneSum('cache_write_tokens')} AS lane_cache_create FROM sessions`;
+
 function mapSession(row: RawRow): Session {
   return {
     id: asString(row.id),
@@ -231,6 +237,9 @@ function mapSession(row: RawRow): Session {
     total_cache_create: asNumber(row.total_cache_create),
     total_output_tokens: asNumber(row.total_output_tokens),
     total_cost_usd: asNumber(row.total_cost_usd),
+    ...(row.lane_input !== undefined && row.lane_input !== null ? { lane_usage: {
+      input: asNumber(row.lane_input), cache_read: asNumber(row.lane_cache_read), cache_create: asNumber(row.lane_cache_create),
+    } } : {}),
     created_at: asNumber(row.created_at),
     updated_at: asNumber(row.updated_at),
   };
@@ -847,13 +856,13 @@ export class RelayDatabase {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
-      .prepare(`SELECT * FROM sessions ${where} ORDER BY pinned DESC, updated_at DESC, created_at DESC`)
+      .prepare(`SELECT ${SESSION_COLUMNS} ${where} ORDER BY pinned DESC, updated_at DESC, created_at DESC`)
       .all(...params) as RawRow[];
     return rows.map(mapSession);
   }
 
   public getSession(id: string): Session | null {
-    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as
+    const row = this.db.prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.id = ?`).get(id) as
       | RawRow
       | undefined;
     return row ? mapSession(row) : null;
@@ -861,7 +870,7 @@ export class RelayDatabase {
 
   public getSessionByClaudeSessionId(claudeSessionId: string): Session | null {
     const row = this.db
-      .prepare('SELECT * FROM sessions WHERE claude_session_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .prepare(`SELECT ${SESSION_COLUMNS} WHERE sessions.claude_session_id = ? ORDER BY sessions.updated_at DESC LIMIT 1`)
       .get(claudeSessionId) as RawRow | undefined;
     return row ? mapSession(row) : null;
   }
