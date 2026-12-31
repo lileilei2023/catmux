@@ -3,6 +3,7 @@
 
 import type { Run, RunLogEntry, RunLogResponse, StrayMessage } from '@relay/shared';
 import type { HostExec } from './detached.js';
+import { withoutEnvelope } from './codex-transcript.js';
 import { linesFunction, pathWord } from './transcript-files.js';
 
 const MAX_BYTES = 256 * 1024;
@@ -144,6 +145,52 @@ export function codexEntries(event: Json): RunLogEntry[] | null {
   }
 }
 
+/** Lines of a Codex subagent's record worth showing. */
+const CODEX_RECORD_TYPES = ['message', 'agent_message', 'function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call',
+  'function_call_output', 'custom_tool_call_output', 'local_shell_call_output', 'turn_aborted'];
+const isCodexRecord = (ref: string) => /\/rollout-[^/]*\.jsonl$/.test(ref);
+
+/**
+ * One line of a Codex record (rollout-….jsonl). Lines before `start` are the
+ * parent's history that a subagent was given, not its own work.
+ */
+export function codexRecordEntries(record: Json, start = 0): RunLogEntry[] {
+  if (typeof record.ordinal === 'number' && record.ordinal < start) return [];
+  const p = record.payload;
+  if (!isRecord(p)) return [];
+  const at = Date.parse(str(record.timestamp)) || undefined;
+  if (record.type === 'event_msg') return p.type === 'turn_aborted' ? [{ kind: 'note', text: '被中断', at }] : [];
+  if (record.type !== 'response_item') return [];
+  switch (p.type) {
+    case 'message': {
+      const text = blockText(p.content).trim();
+      if (!text) return [];
+      if (p.role === 'assistant') return [{ kind: 'text', text: cut(text, TEXT_LIMIT), at }];
+      return p.role === 'user' ? [{ kind: 'task', text: cut(text, TEXT_LIMIT), at }] : [];
+    }
+    case 'agent_message': {
+      const raw = blockText(p.content);
+      const text = withoutEnvelope(raw);
+      if (text) return [{ kind: 'task', text: cut(text, TEXT_LIMIT), at }];
+      const what = /^Message Type: *NEW_TASK/.test(raw) ? '新任务' : '消息';
+      return [{ kind: 'note', text: `收到 ${str(p.author) || '主代理'} 的${what}（内容已加密）`, at }];
+    }
+    case 'function_call': {
+      let args: unknown = p.arguments;
+      try { args = JSON.parse(str(p.arguments) || '{}'); } catch { /* as written */ }
+      return [{ kind: 'tool', name: str(p.name), text: isRecord(args) ? inputLine(args) : cut(str(p.arguments), INPUT_LIMIT), at }];
+    }
+    case 'custom_tool_call': return [{ kind: 'tool', name: str(p.name), text: cut(str(p.input).replace(/\s+/g, ' ').trim(), INPUT_LIMIT), at }];
+    case 'local_shell_call':
+    case 'web_search_call': return [{ kind: 'tool', name: p.type === 'local_shell_call' ? 'Bash' : 'web_search', text: inputLine(p.action), at }];
+    default: {
+      const out = p.output;
+      const text = typeof out === 'string' ? out : isRecord(out) ? str(out.content) || blockText(out.content) : blockText(out);
+      return text.trim() ? [{ kind: 'result', text: cut(text, RESULT_LIMIT), at }] : [];
+    }
+  }
+}
+
 function plainEntries(text: string): RunLogEntry[] {
   const entries: RunLogEntry[] = [];
   let output: string[] = [];
@@ -187,10 +234,11 @@ export async function readRunLog(exec: HostExec, run: Pick<Run, 'log_ref' | 'sta
   const transcript = run.log_ref.endsWith('.jsonl');
   const end = transcript && before && before > from ? before : null;
   if (end === null && before && before <= from) return { entries: [], next: from, done: true };
-  const res = await exec(`${linesFunction(['assistant', 'user', 'queued_command'], MAX_BYTES)}
+  const codex = isCodexRecord(run.log_ref);
+  const res = await exec(`${codex ? linesFunction(CODEX_RECORD_TYPES, MAX_BYTES) : linesFunction(['assistant', 'user', 'queued_command'], MAX_BYTES)}
 f=${file}; [ -f "$f" ] || { echo gone; exit 0; }
 echo "size $(($(wc -c < "$f")))"
-${transcript ? `lines "$f" ${from}${end ? ` ${end - from}` : ''}` : `tail -c +${from + 1} "$f" | head -c ${MAX_BYTES} | base64`}`);
+${codex ? `printf '@O '; head -n 1 "$f" | grep -oE '"subagent_history_start_ordinal": *[0-9]+' | grep -oE '[0-9]+$'; echo\n` : ''}${transcript ? `lines "$f" ${from}${end ? ` ${end - from}` : ''}` : `tail -c +${from + 1} "$f" | head -c ${MAX_BYTES} | base64`}`);
   if (res.exitCode !== 0) throw new Error(res.stderr.trim() || '读不到执行机上的日志');
   const [head, ...rest] = res.stdout.split('\n');
   if (head === 'gone') return null;
@@ -199,7 +247,8 @@ ${transcript ? `lines "$f" ${from}${end ? ` ${end - from}` : ''}` : `tail -c +${
     const read = rest.find((l) => l.startsWith('@E '));
     if (!read) throw new Error('读不到执行机上的日志');
     const next = from + Number(read.slice(3));
-    const entries = dropRepeats(rest.flatMap((l) => { const r = parse(l); return r ? claudeEntries(r) : []; }));
+    const start = Number(rest.find((l) => l.startsWith('@O '))?.slice(3) || 0);
+    const entries = dropRepeats(rest.flatMap((l) => { const r = parse(l); return !r ? [] : codex ? codexRecordEntries(r, start) : claudeEntries(r); }));
     // A line cut short by a crash stays unread for good; more than that means there is another page.
     return { entries, next, done: (end !== null && next >= end) || (over && (next >= size || next === from)) };
   }
