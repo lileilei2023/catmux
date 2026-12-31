@@ -41,6 +41,7 @@ import type { FlowEngine } from '../scheduler/engine.js';
 import type { Intake } from '../scheduler/intake.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
+import { changedDeliverables, snapshot, type Snapshot } from './turn-artifacts.js';
 
 /** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
 const FRESH_REQUEST_MS = 3000;
@@ -87,6 +88,8 @@ export class RouteContext {
   /** User events whose transcript echo has been seen (or that came from it). */
   private readonly echoed = new Set<number>();
   private readonly startingSessions = new Map<string, Promise<void>>();
+  private readonly turnFiles = new Map<string, { cwd: string; before: Promise<Snapshot | null> }>();
+  private readonly finishingFiles = new Map<string, Promise<void>>();
 
   public readonly menus: MenuWatcher = new MenuWatcher(this);
   public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
@@ -203,6 +206,42 @@ export class RouteContext {
   public withWorkRoot(session: Session): Session {
     const worktree = session.task_id ? this.db.getTask(session.task_id)?.worktree_path : null;
     return worktree ? { ...session, cwd: worktree } : session;
+  }
+
+  private captureFiles(session: Session, cwd: string, before?: Snapshot) {
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    if (session.remote_host_id && !host) return Promise.resolve(null);
+    return snapshot(shellExec(host, this.remoteSshOpts), cwd, before).catch(() => null);
+  }
+
+  public async beginTurnFiles(session: Session): Promise<void> {
+    const finishing = this.finishingFiles.get(session.id);
+    if (finishing) await finishing;
+    if (this.isClosed || !this.db.getSession(session.id)) return;
+    const current = this.turnFiles.get(session.id);
+    if (current) { await current.before; return; }
+    const cwd = this.withWorkRoot(this.db.getSession(session.id) ?? session).cwd;
+    const before = this.captureFiles(session, cwd);
+    this.turnFiles.set(session.id, { cwd, before });
+    await before;
+  }
+
+  private finishTurnFiles(session: Session): void {
+    const turn = this.turnFiles.get(session.id);
+    if (!turn) return;
+    this.turnFiles.delete(session.id);
+    const work = (async () => {
+      const before = await turn.before;
+      if (!before || this.isClosed) return;
+      const after = await this.captureFiles(session, turn.cwd, before);
+      const current = this.isClosed ? null : this.db.getSession(session.id);
+      if (!after || !current) return;
+      for (const file of changedDeliverables(before, after)) {
+        const artifact = this.db.recordFileArtifact(current, file, before.files.has(file) || after.committed.includes(file) ? 'file_edit' : 'file_create');
+        this.sse.broadcast({ type: 'artifact', data: artifact });
+      }
+    })().catch(() => {}).finally(() => this.finishingFiles.delete(session.id));
+    this.finishingFiles.set(session.id, work);
   }
 
   private startInput(session: Session, remoteHost: RemoteHost | null): StartSessionInput {
@@ -502,6 +541,7 @@ export class RouteContext {
     const resolved = this.resolveRunnerForSession(session);
     await this.ensureStarted(session, resolved);
     const lanes = Array.isArray(extra.lanes) ? extra.lanes.filter((id): id is string => typeof id === 'string') : [];
+    await this.beginTurnFiles(session);
     if (!this.db.getSession(session.id) || (lanes.length && !this.engine.ownsExecution(lanes))) throw new Error('任务已停止，消息未发送');
     const event = this.db.appendEvent({
       session_id: session.id, kind: 'user', payload: { text, relay: true, ...extra },
@@ -712,6 +752,8 @@ export class RouteContext {
         // The hook can arrive when the next message is already on its way. The
         // transcript says for certain which turn ended.
         if (detail === 'claude_stop' && !this.turnIsOver(sessionId)) return;
+        if (status === 'running') void this.beginTurnFiles(session);
+        else if (status !== 'needs_you') this.finishTurnFiles(session);
         if (status === 'done' || status === 'error' || status === 'interrupted') {
           this.markSessionInactive(sessionId);
         }
@@ -751,6 +793,8 @@ export class RouteContext {
 
       onArtifact: (notice: NewArtifactNotice) => {
         if (this.isClosed || !this.db.getSession(sessionId)) return;
+        // File writes belong to the turn diff until a snapshot finds an actual deliverable.
+        if (notice.kind === 'file_create' || notice.kind === 'file_edit') return;
         const artifact = this.db.createArtifact({
           session_id: notice.sessionId || sessionId,
           task_id: notice.taskId ?? this.db.getSession(sessionId)?.task_id ?? null,

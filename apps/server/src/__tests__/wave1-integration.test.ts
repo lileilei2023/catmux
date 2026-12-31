@@ -118,6 +118,11 @@ const lines = [
   },
 ];
 
+fs.writeFileSync(path.join(process.cwd(), 'README.md'), '# Relay');
+lines.push({
+  type: 'assistant', sessionId: sid, isSidechain: false,
+  message: { id: 'msg_w1_final', role: 'assistant', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' },
+});
 fs.writeFileSync(jsonlPath, lines.map((l) => JSON.stringify(l)).join('\\n') + '\\n', 'utf8');
 
 // Stay alive briefly to allow interactive terminal input & hooks
@@ -193,11 +198,11 @@ setTimeout(() => process.exit(0), 4000);
     ).toBe(true);
 
     // Verify 0-Token artifact extraction persisted to DB
-    const artRes = await handle.app.inject({
-      method: 'GET',
-      url: `/api/sessions/${session.id}/artifacts`,
+    const artData = await waitFor(async () => {
+      const artRes = await handle.app.inject({ method: 'GET', url: `/api/sessions/${session.id}/artifacts` });
+      const data = artRes.json() as ArtifactsListResponse;
+      return data.artifacts.length ? data : null;
     });
-    const artData = artRes.json() as ArtifactsListResponse;
     expect(artData.artifacts.some((a) => a.kind === 'file_create' && a.path_or_ref === 'README.md')).toBe(true);
 
     // Verify 1h cache TTL & high hit rate persisted on session + 0-Token insights

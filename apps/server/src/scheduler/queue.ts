@@ -394,6 +394,7 @@ export class TaskOrchestrator {
     if (opts.poolPrompt === undefined) for (const x of engine.laneItems(running)) engine.setItem(x.id, { session_id: session.id });
     if (opts.poolPrompt === undefined) engine.markSent([running]);
     try {
+      await engine.ctx.beginTurnFiles(session);
       const { claudeSessionId } = await runner.start({
         sessionId: session.id,
         cwd,
@@ -687,6 +688,7 @@ export class TaskOrchestrator {
     this.sse.broadcast({ type: 'event', data: userEvent });
 
     const callbacks = this.createRunnerCallbacks(session);
+    await this.engine.ctx.beginTurnFiles(session);
     const { claudeSessionId } = await runner.start(
       {
         sessionId: session.id,

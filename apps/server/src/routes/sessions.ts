@@ -712,6 +712,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     const callbacks = ctx.createRunnerCallbacks(session);
     let claudeSessionId: string;
     try {
+      if (body.prompt?.trim()) await ctx.beginTurnFiles(session);
       const started = await runner.start(
         {
           sessionId: session.id,
@@ -1396,6 +1397,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
 
+      await ctx.beginTurnFiles(session);
       await runner.sendMessage(session.id, out.text);
       return reply.code(200).send({ ok: true, event: userEvent });
     },

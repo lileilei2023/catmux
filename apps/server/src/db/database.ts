@@ -1637,6 +1637,18 @@ export class RelayDatabase {
     return row ? mapArtifact(row) : null;
   }
 
+  /** Automatic file notices retain their identity across turns (and SSE updates). */
+  public recordFileArtifact(session: Session, ref: string, kind: 'file_create' | 'file_edit', meta: Record<string, unknown> = {}): Artifact {
+    const row = this.db.prepare(
+      "SELECT * FROM artifacts WHERE session_id = ? AND path_or_ref = ? AND kind IN ('doc','file_create','file_edit') ORDER BY id LIMIT 1",
+    ).get(session.id, ref) as RawRow | undefined;
+    if (!row) return this.createArtifact({ session_id: session.id, task_id: session.task_id, kind, path_or_ref: ref, meta });
+    const existing = mapArtifact(row);
+    this.db.prepare('UPDATE artifacts SET meta_json = ? WHERE id = ?')
+      .run(JSON.stringify({ ...existing.meta, ...meta, updated_at: Date.now() }), existing.id);
+    return this.getArtifact(existing.id)!;
+  }
+
   public updateArtifact(
     id: number,
     patch: {
