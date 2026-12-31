@@ -464,7 +464,9 @@ describe('BE-MultiAgent — 2: Remote Multi-CLI Probe & RemoteNativeCliRunner (c
       const p = path.join(workDir, `fake-ssh-${path.basename(logPath)}.sh`);
       fs.writeFileSync(
         p,
+        // Only the interactive connection is logged; Relay's background commands (-T) find nothing.
         `#!/bin/sh
+case " $* " in *" -T "*) exit 0 ;; esac
 printf '%s\\n' "$@" > ${shellQuote(logPath)}
 echo "REMOTE_MULTI_READY"
 while IFS= read -r line; do

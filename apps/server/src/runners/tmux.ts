@@ -131,6 +131,7 @@ ${l.fresh ? '  T kill-session -t "=$S" 2>/dev/null\n' : ''}  if T has-session -t
   # TMUX is unset so that a "tmux" the agent runs reaches the user's server, not this one.
   cat > "$D/cli/$S.sh" <<'RELAY_RUN'
 unset TMUX TMUX_PANE
+echo $$ > "\${3%.exit}.pid"
 PATH=$1; SHELL=$2; COLORTERM=truecolor; export PATH SHELL COLORTERM
 "$SHELL" -lc ${shellQuote(l.command)}
 echo $? > "$3"
@@ -139,6 +140,8 @@ RELAY_RUN
 fi
 prepare
 ${mark('direct')}
+# The CLI is this process from here on; Relay finds its files through it.
+mkdir -p "$D/cli" 2>/dev/null && echo $$ > "$D/cli/$S.pid" 2>/dev/null
 ${loginCommand(l.command)}`;
 }
 
@@ -148,10 +151,15 @@ export function attachScript(o: TmuxOptions, sessionId: string, historyRows = 0)
 ${mark('"gone;$(cat "$D/cli/$S.exit" 2>/dev/null)"')}`;
 }
 
+/** Prints the pid that the CLI's processes descend from: the tmux pane, else the one recorded without tmux. */
+export function cliRootScript(o: TmuxOptions, sessionId: string): string {
+  return `${prelude(o, sessionId)}T display-message -p -t "=$S:" '#{pane_pid}' 2>/dev/null || cat "$D/cli/$S.pid"`;
+}
+
 export function endScript(o: TmuxOptions, sessionId: string): string {
   return `${prelude(o, sessionId)}command -v tmux >/dev/null 2>&1 || exit 0
 T kill-session -t "=$S" 2>/dev/null
-rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg"
+rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg" "$D/cli/$S.pid"
 ! T has-session -t "=$S" 2>/dev/null`;
 }
 
@@ -168,7 +176,7 @@ if [ -n "$TTY" ]; then
     { parent[$1] = $2 } END { for (p in parent) { q = p; for (n = 0; q in parent && q != root && n < 64; n++) q = parent[q]; if (q == root) print p } }'; } 2>/dev/null | sort -un)
 fi
 T kill-session -t "=$S" 2>/dev/null
-rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg"
+rm -f "$D/cli/$S.sh" "$D/cli/$S.exit" "$D/cli/$S.msg" "$D/cli/$S.pid"
 [ -z "$P" ] || { kill -HUP $P; kill -TERM $P; sleep 0.4; kill -KILL $P; } 2>/dev/null
 ! T has-session -t "=$S" 2>/dev/null`;
 }
@@ -309,6 +317,8 @@ export class CliLink {
   get closed(): boolean { return this.done; }
   /** Survives this connection. */
   get persistent(): boolean { return this.mode === 'tmux'; }
+  /** The local terminal process, while one runs. */
+  get ptyPid(): number | null { return this.pty && !this.pty.exited ? this.pty.pid ?? null : null; }
 
   /** Joins the CLI if it still runs, unless `fresh`; otherwise starts it. */
   start(l: Pick<LaunchOptions, 'cwd' | 'command' | 'fresh' | 'prepare'>, first?: string): void {
@@ -540,7 +550,8 @@ export class CliLink {
       const claude = this.o.agentCli === 'claude';
       const body = item.text.replace(/[\r\n]+$/, '');
       const res = await this.o.exec(deliverScript(this.o.tmux!, this.o.sessionId, {
-        id: item.id, multiline: /[\r\n]/.test(body), claude, clearInput: this.clearInput,
+        // Typed in, Codex lost a "?" of a message right after it started; a paste it takes as it is.
+        id: item.id, multiline: /[\r\n]/.test(body) || this.o.agentCli === 'codex', claude, clearInput: this.clearInput,
       }), { stdin: body });
       if (res.exitCode === 0) {
         this.outbox.remove(item.id);

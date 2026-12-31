@@ -20,9 +20,10 @@ import {
   withoutRelayHooks,
 } from '../native/hooks-bridge.js';
 import { claudeSettingsArg } from '../claude-settings.js';
+import { CodexSessionObserver, codexStatusCallbacks, codexTailCommand } from '../codex-transcript.js';
 import type { HookRoute } from '../hook-route.js';
 import {
-  CliLink, claudeResumeCommand, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type TmuxOptions,
+  CliLink, claudeResumeCommand, cliRootScript, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type TmuxOptions,
 } from '../tmux.js';
 import { PtyProcess } from '../native/pty-process.js';
 import { STATUS_LINE_INSTALL } from '../status-line.js';
@@ -89,6 +90,10 @@ interface ManagedRemoteSession {
   cwd: string;
   link: CliLink;
   observer: RemoteJsonlObserver | null;
+  /** Codex's own record of the conversation, on the executor. */
+  codex: CodexSessionObserver | null;
+  /** What Relay typed into this CLI. */
+  sent: string[];
   callbacks: RunnerCallbacks;
   hookState: HookBridgeState;
 }
@@ -349,14 +354,16 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       prepare: managed.agentCli === 'claude' && this.options.statusLine ? STATUS_LINE_INSTALL : undefined,
     }, input.prompt);
     managed.observer?.start();
+    managed.codex?.start();
     cb.onStatus(input.prompt ? 'running' : 'idle');
     return { claudeSessionId: managed.claudeSessionId };
   }
 
   async reattach(input: StartSessionInput, cb: RunnerCallbacks): Promise<'alive' | 'gone' | 'waiting'> {
     if (this.sessions.has(input.sessionId)) return 'alive';
-    const managed = this.manage(input, cb);
+    const managed = this.manage(input, cb, true);
     managed.observer?.start();
+    managed.codex?.start();
     return managed.link.reattach();
   }
 
@@ -394,7 +401,8 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       ? `/bin/sh -c ${shellQuote(STATUS_LINE_INSTALL)} </dev/null >/dev/null 2>&1; ${command}` : command;
   }
 
-  private manage(input: StartSessionInput, cb: RunnerCallbacks): ManagedRemoteSession {
+  /** `again`: back to a CLI from before, whose record may already say a lot. */
+  private manage(input: StartSessionInput, cb: RunnerCallbacks, again = false): ManagedRemoteSession {
     const host = input.remoteHost;
     if (!host) {
       throw new Error('RemoteNativeCliRunner.start requires input.remoteHost');
@@ -456,6 +464,32 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
           )
         : null;
 
+    const knownId = input.forkFromClaudeSessionId ? undefined : input.claudeSessionId || undefined;
+    const { tmux } = this.options;
+    const exec = shellExec(host, this.sshOptions());
+    const codex = agentCli === 'codex'
+      ? new CodexSessionObserver({
+        sessionId: input.sessionId,
+        cwd,
+        hostKey: host.id,
+        io: {
+          locate: async (script) => (await exec(script)).stdout,
+          read: async (file, offset) => {
+            const res = await execRemoteCommand(host, codexTailCommand(file, offset), {
+              ...this.sshOptions(), controlPath, timeoutMs: 8000, maxBuffer: 256 * 1024 * 1024,
+            });
+            return res.exitCode === 0 ? res.stdoutBuffer : null;
+          },
+        },
+        // Without tmux the CLI's pid is only known when it is recorded by the launch script.
+        root: () => (tmux ? { script: cliRootScript(tmux, input.sessionId) } : null),
+        knownId,
+        sent: () => managed.sent,
+        catchUp: again || Boolean(knownId),
+        pollIntervalMs: this.options.jsonlPollIntervalMs ?? 1000,
+      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again))
+      : null;
+
     const managed: ManagedRemoteSession = {
       sessionId: input.sessionId,
       agentCli,
@@ -464,13 +498,15 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       leaseGeneration: host.lease_generation,
       cwd,
       observer,
+      codex,
+      sent: [...(input.earlierMessages ?? []), ...(input.prompt ? [input.prompt] : [])],
       callbacks: cb,
       hookState,
       link: new CliLink({
         sessionId: input.sessionId,
         agentCli,
         tmux: this.options.tmux,
-        exec: shellExec(host, this.sshOptions()),
+        exec,
         open: (script, size) => new PtyProcess({
           command: this.options.sshBinary ?? 'ssh',
           args: [
@@ -506,9 +542,10 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
   }
 
   private onEnd(managed: ManagedRemoteSession, end: LinkEnd): void {
-    const { observer, callbacks: cb } = managed;
+    const { observer, codex, callbacks: cb } = managed;
     // Drain any final remote JSONL lines before stopping the observer (Claude only)
     if (observer) void observer.pollNow().finally(() => observer.stop());
+    if (codex) void codex.pollNow().finally(() => codex.stop());
     if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
     if (end.kind === 'session') return reportEnd(cb, managed.agentCli, end.exitCode);
 
@@ -553,6 +590,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
       );
     }
     managed.link.send(text);
+    managed.sent.push(text);
     managed.callbacks.onStatus('running');
   }
 
@@ -608,6 +646,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     const managed = this.sessions.get(sessionId);
     this.sessions.delete(sessionId);
     managed?.observer?.stop();
+    managed?.codex?.stop();
     return managed;
   }
 
