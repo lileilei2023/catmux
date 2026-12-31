@@ -24,6 +24,8 @@ export interface ImportedIssueDraft {
   labels: string[];
   priority: 1 | 2 | 3;
   acceptance: string[];
+  author: string | null;
+  url: string | null;
 }
 
 export interface SyncPrSignalsParams {
@@ -247,7 +249,7 @@ function inferPriorityFromLabels(labels: string[]): 1 | 2 | 3 {
   return 2;
 }
 
-function extractAcceptanceFromBody(body: string): string[] {
+export function extractAcceptanceFromBody(body: string): string[] {
   const items: string[] = [];
   for (const line of body.split('\n')) {
     const match = /^\s*[-*]\s+\[[ xX]\]\s+(.+)$/.exec(line);
@@ -272,7 +274,7 @@ export async function importGitHubIssues(
     '--state',
     'open',
     '--json',
-    'number,title,body,labels',
+    'number,title,body,labels,author,url',
     '--limit',
     String(Math.max(1, Math.min(200, Math.floor(limit)))),
   ];
@@ -299,6 +301,8 @@ export async function importGitHubIssues(
       title?: unknown;
       body?: unknown;
       labels?: unknown;
+      author?: { login?: unknown } | null;
+      url?: unknown;
     };
     if (typeof rec.number !== 'number' || !Number.isInteger(rec.number)) continue;
     const title = typeof rec.title === 'string' ? rec.title.trim() : `Issue #${rec.number}`;
@@ -322,6 +326,8 @@ export async function importGitHubIssues(
       labels,
       priority: inferPriorityFromLabels(labels),
       acceptance: extractAcceptanceFromBody(body),
+      author: typeof rec.author?.login === 'string' ? rec.author.login : null,
+      url: typeof rec.url === 'string' ? rec.url : null,
     });
   }
 

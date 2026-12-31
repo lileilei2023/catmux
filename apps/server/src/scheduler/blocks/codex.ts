@@ -2,7 +2,7 @@
 // run, so after a restart Relay goes on reading the same job instead of
 // starting another.
 
-import type { Project, Run, Task, Train } from '@relay/shared';
+import { parseFlowBlock, type Project, type Run, type Task, type Train } from '@relay/shared';
 import { requestCostUsd } from '../../usage/pricing.js';
 import type { CodexJob } from '../../runners/codex-exec.js';
 import { detachedLogPath } from '../../runners/detached.js';
@@ -29,6 +29,17 @@ export function codexRuns(e: FlowEngine, on: { task?: Task; train?: Train }): Ru
   return e.store.listRuns(on.task ? { taskId: on.task.id } : { trainId: on.train!.id }).filter((x) => x.kind === 'agent' && x.agent === 'codex');
 }
 
+/** Jobs that wrote code, as opposed to reviews: a repair goes on in their thread. */
+export const codexBuilds = (e: FlowEngine, task: Task): Run[] => codexRuns(e, { task }).filter((x) => x.title !== REVIEW_TITLE);
+export const REVIEW_TITLE = 'Codex 审查';
+
+/** What it said before its report; one that only wrote the report has said it there. */
+function resultLine(message: string): string {
+  const said = message.replace(/```[\s\S]*$/, '').trim().split('\n')[0];
+  const block = said ? null : parseFlowBlock(message);
+  return block?.kind === 'report' ? block.items.map((x) => x.verify).filter(Boolean).join('；') : said;
+}
+
 export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResult> {
   const { task, train } = job;
   const exec = e.exec(job.project);
@@ -38,6 +49,12 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
   });
   const id = `codex-${run.id}`;
   if (run.status === 'waiting') {
+    // Said and left at that: nobody else takes the work over.
+    const problem = await e.codex.problem?.(exec);
+    if (problem) {
+      e.setRun(run.id, { status: 'failed', summary: problem });
+      return { do: 'stop', summary: problem };
+    }
     // Starting the same id twice is harmless: its folder on the executor is the lock.
     await e.codex.start(exec, { id, cwd: job.cwd, prompt: await job.prompt(), sandbox: job.sandbox, ...(job.resumeThread ? { resumeThread: job.resumeThread } : {}), ...(job.effort ? { effort: job.effort } : {}) });
     run = e.setRun(run.id, { status: 'running', log_ref: detachedLogPath(id) });
@@ -55,7 +72,7 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
     log_ref: state.logRef, model: state.model, external_id: state.threadId, input_tokens: usage.input, cache_read_tokens: usage.cacheRead,
     cache_write_tokens: usage.cacheWrite, output_tokens: usage.output, requests: usage.requests,
     cost_usd: requestCostUsd(state.model, { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite5m: usage.cacheWrite, cacheWrite1h: 0 }),
-    ...(over && !run.ended_at ? { status: failed ? 'failed' as const : 'passed' as const, summary: (why ?? state.message!.replace(/```[\s\S]*$/, '').trim().split('\n')[0]).slice(0, 200) || null } : {}),
+    ...(over && !run.ended_at ? { status: failed ? 'failed' as const : 'passed' as const, summary: (why ?? resultLine(state.message!)).slice(0, 200) || null } : {}),
   });
   if (!over) {
     e.later(e.pollJobsMs, () => (task ? e.kickLane(task.id) : e.kickTrain(train!.id)));

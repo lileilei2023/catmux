@@ -13,6 +13,7 @@ import {
   probeRemoteHost,
   validateRemoteHost,
 } from '../runners/remote/index.js';
+import { shellExec } from '../runners/tmux.js';
 import type { RouteContext } from './context.js';
 
 const VALID_AGENT_CLIS = new Set<AgentCli>(['claude', 'codex', 'agy', 'custom']);
@@ -210,6 +211,27 @@ export function registerRemoteHostRoutes(app: FastifyInstance, ctx: RouteContext
 
     ctx.db.deleteRemoteHost(req.params.id);
     return reply.code(200).send({ ok: true, id: req.params.id });
+  });
+
+  /** Whether the device answers now, without the versions and all that a probe reads. */
+  const looking = new Map<string, Promise<RemoteHost | null>>();
+  app.get<{ Params: { id: string } }>('/api/remote-hosts/:id/status', async (req, reply) => {
+    const { id } = req.params;
+    const host = ctx.db.getRemoteHost(id);
+    if (!host) return reply.code(404).send({ error: 'Remote host not found' });
+    let work = looking.get(id);
+    if (!work) {
+      work = shellExec(host, ctx.remoteSshOpts)('echo @@here', { timeoutMs: 12_000 }).then((res) => {
+        const here = res.stdout.includes('@@here');
+        return ctx.db.updateRemoteHost(id, {
+          status: here ? 'online' : 'offline',
+          last_seen_at: here ? Date.now() : ctx.db.getRemoteHost(id)?.last_seen_at ?? null,
+          last_error: here ? null : res.stderr.trim().slice(0, 300) || '没有回应',
+        });
+      }).finally(() => looking.delete(id));
+      looking.set(id, work);
+    }
+    return (await work) ?? reply.code(404).send({ error: 'Remote host not found' });
   });
 
   app.post<{ Params: { id: string } }>('/api/remote-hosts/:id/probe', async (req, reply) => {

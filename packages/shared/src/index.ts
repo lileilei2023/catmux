@@ -6,3 +6,5 @@ export * from './flow.js';
 export * from './tabs.js';
 export * from './pipeline.js';
 export * from './flow-types.js';
+export * from './pool.js';
+export * from './grouping.js';

@@ -22,6 +22,8 @@ export interface StartSessionInput {
   agentCli?: AgentCli;
   model?: string | null;
   effort?: EffortLevel;
+  /** The device's model takes this effort: pass it on as it is. */
+  effortChecked?: boolean;
   fastMode?: boolean;
   permissionMode?: PermissionMode;
   claudeSessionId?: string;
@@ -113,6 +115,8 @@ export interface RunnerAdapter {
   resizeTerminal?(sessionId: string, cols: number, rows: number): Promise<void>;
   /** The CLI needs its own command on the executor (`claude`, `codex`, ...). */
   readonly needsCli?: boolean;
+  /** Set by Relay: puts the model and effort in terms the device knows, before every start. */
+  fit?: (input: StartSessionInput) => Promise<StartSessionInput>;
   /** CLIs go on without Relay; at startup, `reattach` finds them again. */
   readonly persistent?: boolean;
   /** Joins a CLI that still runs and never starts one. `waiting`: the executor cannot be reached yet, tries go on. */

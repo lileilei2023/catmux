@@ -16,6 +16,13 @@ if (args[0] === 'auth') {
   console.log(JSON.stringify({ loggedIn: true, loginExpiresAt: new Date(Date.now() + 3 * 86_400_000 + 60_000).toISOString() }));
   process.exit(0);
 }
+if (args[0] === 'debug') {
+  // As Codex lists its models, with more in it than anybody should pass on.
+  const models = path.join(process.env.HOME, 'codex-models.json');
+  if (!fs.existsSync(models)) { console.error("error: unrecognized subcommand 'debug'"); process.exit(2); }
+  process.stdout.write(fs.readFileSync(models, 'utf8'));
+  process.exit(0);
+}
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? null : args[at + 1]; };
 const id = flag('--resume') ?? flag('--session-id');
 const dir = path.join(process.env.HOME, '.claude/projects', fs.realpathSync(process.cwd()).replace(/[^a-zA-Z0-9-]/g, '-'));

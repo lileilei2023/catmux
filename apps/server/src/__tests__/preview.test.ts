@@ -180,7 +180,8 @@ describe.each([['here', false], ['over ssh', true]])('a page %s', (_name, remote
     await endless;
     if (remote) {
       await vi.waitFor(() => expect(sshLog().at(-1)).toMatch(/^cancel /), { timeout: 5000 });
-      expect(fs.readdirSync(path.join(home, 'cm')).filter((f) => f.startsWith('pv-') && !f.endsWith('.pid'))).toEqual([]);
+      // The bridge writes its log line before it is gone itself.
+      await vi.waitFor(() => expect(fs.readdirSync(path.join(home, 'cm')).filter((f) => f.startsWith('pv-') && !f.endsWith('.pid'))).toEqual([]), { timeout: 5000 });
     }
     if (what !== 'its address') expect((await ask(tab.host)).status).toBe(404);
     expect(asked).toHaveLength(1);

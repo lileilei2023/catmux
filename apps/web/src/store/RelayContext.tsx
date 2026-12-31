@@ -50,6 +50,7 @@ import { onceStore } from '../utils/attention';
 import type { AgentLimits, GitState } from '@relay/shared';
 import { useAttention } from './useAttention';
 import { useStatus } from './useStatus';
+import { getHostStatus } from '../api/statusApi';
 
 export type PageKey = 'work' | 'home' | 'schedule' | 'settings';
 export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'chat' | 'usage';
@@ -201,6 +202,7 @@ interface RelayContextValue {
   addRemoteHost: (req: CreateRemoteHostRequest) => Promise<RemoteHost>;
   editRemoteHost: (id: string, req: UpdateRemoteHostRequest) => Promise<RemoteHost>;
   removeRemoteHost: (id: string) => Promise<void>;
+  checkRemoteHost: (id: string) => Promise<RemoteHost>;
   selectProject: (projectId: string) => void;
   createProject: (req: CreateProjectRequest) => Promise<Project>;
   updateProject: (projectId: string, req: UpdateProjectRequest) => Promise<Project | null>;
@@ -868,6 +870,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
+  /** Whether a device answers now; the list then shows it everywhere. */
+  const checkRemoteHost = useCallback(async (id: string): Promise<RemoteHost> => {
+    const now = await getHostStatus(id);
+    setRemoteHosts((prev) => prev.map((h) => (h.id === now.id ? now : h)));
+    return now;
+  }, []);
+
   const removeRemoteHost = useCallback(
     async (id: string): Promise<void> => {
       const target = remoteHosts.find((h) => h.id === id);
@@ -1521,6 +1530,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     addRemoteHost,
     editRemoteHost,
     removeRemoteHost,
+    checkRemoteHost,
     selectProject,
     createProject,
     updateProject,

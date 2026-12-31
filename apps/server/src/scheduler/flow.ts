@@ -7,6 +7,7 @@ import {
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { enabled } from './engine.js';
+import { readTidy } from './tidy.js';
 
 export class ConversationFlow {
   /** Plans wait for the end of the turn, so the brief never lands in the middle of one. */
@@ -47,9 +48,10 @@ export class ConversationFlow {
       } else if (block.kind === 'plan') this.plans.set(sessionId, block.items);
       else this.ctx.engine.report(sessionId, block.items, block.lane);
     }
+    const tidy = readTidy(this.ctx, sessionId, text);
     const review = parseReview(text);
     if (review) this.ctx.engine.review(sessionId, review);
-    if (!blocks.length && !review && /^```relay-(plan|report|review)/m.test(text)) {
+    if (!blocks.length && !review && !tidy && /^```relay-(plan|report|review)/m.test(text)) {
       this.ctx.engine.note(sessionId, '需求清单的格式无法识别，没有登记。请让 Claude 重新输出 relay 代码块。', 'warn');
     }
   }
@@ -77,6 +79,7 @@ export class ConversationFlow {
     const blocked = this.blocker(session);
     if (blocked) throw new Error(`需求没有登记：${blocked}`);
     const { items, tasks } = this.ctx.engine.register(session, planned);
-    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}，正在准备工作树。`);
+    const codex = tasks.filter((x) => this.ctx.engine.builtByCodex(x)).map((x) => x.lane_key ?? 'A');
+    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}${codex.length ? `，lane ${[...new Set(codex)].join('、')} 交给 Codex` : ''}，正在准备工作树。`);
   }
 }

@@ -16,6 +16,7 @@ import { ChatFeed } from '../components/ChatFeed';
 import { ChatTabs } from '../components/ChatTabs';
 import { TerminalDrawer } from '../components/TerminalDrawer';
 import { MessageModePicker } from '../components/MessageModePicker';
+import { DeviceChip } from '../components/DeviceChip';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
 import { ChatProgress } from '../components/ProgressPanel';
@@ -23,15 +24,19 @@ import {
   AGENT_META,
   AgentBadge,
   ModelEffortPicker,
+  choiceOf,
   getDefaultModelForAgent,
   getEffortLabel,
   getModelDisplayLabel,
+  modelsOn,
   normalizeEffort,
+  onDevice,
   type ModelEffortValue,
 } from '../components/ModelEffortPicker';
 import { PermissionPicker, getPermissionLabel } from '../components/PermissionPicker';
 import { useRelay } from '../store/RelayContext';
 import { flowOf, loadMessageMode, messageModes, saveMessageMode, type MessageMode } from '../utils/messageMode';
+import { useDeviceModels } from '../store/useDeviceModels';
 
 type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
 
@@ -120,7 +125,7 @@ export function WorkbenchPage() {
     setSending(true);
     try {
       const [title, ...rest] = (await attachments.prepare(draft.trim(), hostId)).split('\n').map(line => line.trim()).filter(Boolean);
-      const item = await createItem(target.id, title.slice(0, 200), rest);
+      const item = await createItem(target.id, title.slice(0, 200), rest, 'chat');
       clearSent();
       showToast(`已登记为 #${item.number}，在主页可以开始`);
       void reloadHome();
@@ -169,12 +174,15 @@ export function WorkbenchPage() {
     return host?.default_agent ?? 'claude';
   }, [activeProject, remoteHosts]);
 
-  const [quickPicker, setQuickPicker] = useState<ModelEffortValue>(() => ({
+  const { device } = useDeviceModels(hostId);
+  const [quickChoice, setQuickPicker] = useState<ModelEffortValue>(() => ({
     agentCli: projectDefaultAgent,
     model: getDefaultModelForAgent(projectDefaultAgent),
     effort: 'default',
     fastMode: false,
   }));
+
+  const quickPicker = onDevice(quickChoice, device);
 
   const [quickPerm, setQuickPerm] = useState<PermissionMode>('ask');
 
@@ -192,7 +200,7 @@ export function WorkbenchPage() {
   }, [projectDefaultAgent]);
 
   const handleQuickPickerChange = (next: ModelEffortValue) => {
-    setQuickPicker(next);
+    setQuickPicker(choiceOf(next, device));
     if (next.agentCli !== quickPicker.agentCli) {
       setQuickPerm((prev) => normalizePermissionModeForAgent(next.agentCli, prev));
     }
@@ -203,11 +211,11 @@ export function WorkbenchPage() {
     const agentCli: AgentCli = activeSession.agent_cli ?? 'claude';
     return {
       agentCli,
-      model: activeSession.model?.trim() || getDefaultModelForAgent(agentCli),
+      model: activeSession.model?.trim() || modelsOn(device, agentCli).current || getDefaultModelForAgent(agentCli),
       effort: normalizeEffort(activeSession.effort),
       fastMode: Boolean(activeSession.fast_mode),
     };
-  }, [activeSession]);
+  }, [activeSession, device]);
 
   /** Another agent was picked, which needs a new chat. */
   const [pendingSwitch, setPendingSwitch] = useState<ModelEffortValue | null>(null);
@@ -367,6 +375,7 @@ export function WorkbenchPage() {
               {actions}
               <ModelEffortPicker
                 value={quickPicker}
+                hostId={hostId}
                 onChange={handleQuickPickerChange}
                 align="up"
                 compact
@@ -399,6 +408,7 @@ export function WorkbenchPage() {
               </button>
             </div>
           </div>
+          <div className="row meta"><DeviceChip hostId={hostId} project={activeProject.name} cwd={activeProject.cwd} /></div>
 
         </div>
       </section>
@@ -665,6 +675,7 @@ export function WorkbenchPage() {
               {actions}
               <ModelEffortPicker
                 value={effectivePicker}
+                hostId={hostId}
                 onChange={handleSessionPickerChange}
                 disabled={busy}
                 align="up"

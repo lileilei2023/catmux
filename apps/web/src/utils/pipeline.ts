@@ -4,10 +4,10 @@ export type Column = 'lane' | 'train';
 
 /** What may stand in each column, in the order it normally runs. */
 export const COLUMN_KINDS: Record<Column, BlockKind[]> = {
-  lane: ['prepare', 'develop', 'check', 'review', 'open_pr', 'merge'],
-  train: ['check', 'review', 'confirm', 'merge', 'release'],
+  lane: ['prepare', 'develop', 'check', 'review', 'custom', 'open_pr', 'merge'],
+  train: ['check', 'review', 'custom', 'confirm', 'merge', 'release'],
 };
-const REPEATS = new Set<BlockKind>(['check', 'review']);
+const REPEATS = new Set<BlockKind>(['check', 'review', 'custom']);
 
 export const canAdd = (column: Column, blocks: PipelineBlock[], kind: BlockKind) =>
   COLUMN_KINDS[column].includes(kind) && (REPEATS.has(kind) || !blocks.some(b => b.kind === kind));
@@ -17,6 +17,7 @@ export function newBlock(kind: BlockKind): PipelineBlock {
     kind, on: true,
     ...(kind === 'develop' ? { agent: 'same' as const } : {}),
     ...(kind === 'review' ? { agent: 'codex' as const } : {}),
+    ...(kind === 'custom' ? { id: Math.random().toString(36).slice(2, 10), name: '', onFail: 'stop' as const } : {}),
     ...(kind === 'check' || kind === 'review' || kind === 'merge' ? { onFail: 'fix_once' as const } : {}),
   };
 }

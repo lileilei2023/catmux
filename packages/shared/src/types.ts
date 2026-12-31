@@ -77,6 +77,8 @@ export type GateCheckStatus = 'pass' | 'fail' | 'skipped';
 export type RemoteHostStatus = 'unknown' | 'online' | 'offline' | 'error';
 export type AgentCli = 'claude' | 'codex' | 'agy' | 'custom';
 export type EffortLevel = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+/** From least to most. */
+export const EFFORT_ORDER: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 export type PermissionMode = 'ask' | 'accept_edits' | 'auto' | 'full_access';
 
 export interface AgentPermissionOption {
@@ -213,6 +215,42 @@ export interface AgentModelOption {
   fullId?: string;
   /** Listed under "more models" instead of among the usual ones. */
   more?: boolean;
+  /** What the device says this model takes; absent when it was not asked. */
+  efforts?: EffortLevel[];
+}
+
+/** The models of one agent on one device. */
+export interface AgentModels {
+  agent: AgentCli;
+  /** The device named them itself. Otherwise this is the built-in list and `note` says why. */
+  detected: boolean;
+  models: AgentModelOption[];
+  /** The device's own settings, which apply when nothing is picked. */
+  current: string | null;
+  current_effort: EffortLevel | null;
+  note: string | null;
+}
+
+export interface DeviceModels {
+  agents: AgentModels[];
+  checked_at: number;
+}
+
+const lastPart = (id: string) => id.slice(id.lastIndexOf('/') + 1);
+
+/** The device's full name for a model, also when it goes by another prefix there; null when it is not there. */
+export function deviceModel(list: AgentModels, name: string): string | null {
+  const ids = [...new Set([...list.models.map((m) => m.id), ...(list.current ? [list.current] : [])])];
+  if (ids.includes(name)) return name;
+  const same = ids.filter((id) => lastPart(id) === lastPart(name));
+  return same.length === 1 ? same[0] : null;
+}
+
+/** The nearest effort the model takes, rather less than more. */
+export function fitEffort(effort: EffortLevel, efforts: EffortLevel[] | undefined): EffortLevel {
+  if (effort === 'default' || !efforts?.length || efforts.includes(effort)) return effort;
+  const known = EFFORT_ORDER.filter((x) => efforts.includes(x));
+  return known.filter((x) => EFFORT_ORDER.indexOf(x) < EFFORT_ORDER.indexOf(effort)).at(-1) ?? known[0] ?? 'default';
 }
 
 /**
@@ -293,6 +331,18 @@ export interface ProjectConfig {
   testCmd?: string;
   allowedBashPrefixes?: string[];
   trustedPrReviewers?: string[];
+  /** Look at the open GitHub issues every issueSyncMinutes and keep the pool in step. */
+  issueSync?: boolean;
+  issueSyncMinutes?: number;
+  /** Beside members of the repository: whose issues may set rules in motion. */
+  trustedIssueAuthors?: string[];
+  /** What happens once enough requirements of a priority have come together. */
+  rules?: 'off' | 'remind' | 'auto';
+  p1Batch?: number;
+  p2Batch?: number;
+  /** How many chats a batch may open, and how many requirements each takes at most. */
+  maxChats?: number;
+  itemsPerChat?: number;
   dailyBudgetUsd?: number;
   forbiddenPaths?: string[];
   maxBinaryBytes?: number;
@@ -316,6 +366,10 @@ export interface Train {
   block_index?: number | null;
   merged_sha?: string | null;
   released_at?: number | null;
+  /** Carries one P00 lane and nothing else. */
+  express?: boolean;
+  /** Set while a timetable is sending it off: nobody is there, so no agent is asked to repair anything. */
+  due_at?: number | null;
   id: string;
   project_id: string;
   name: string;
@@ -447,6 +501,12 @@ export interface TaskContext {
   effort?: EffortLevel;
   fast?: boolean;
   permission?: PermissionMode;
+  /** Who builds this lane, when the plan said so; otherwise its pipeline decides. */
+  builder?: 'claude' | 'codex';
+  /** P00: a train of its own, which leaves by itself once its checks have passed. */
+  express?: boolean;
+  /** Started by a rule while nobody was there; needs an API key. */
+  auto?: boolean;
 }
 
 export interface Task {

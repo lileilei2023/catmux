@@ -182,7 +182,8 @@ export function buildNativeAgentInvocation(
       args.push('--model', model);
     }
     if (effort) {
-      const codexEffort = effort === 'max' ? 'xhigh' : effort;
+      // Not every model takes max; unless this one is known to, stay below it.
+      const codexEffort = effort === 'max' && !input.effortChecked ? 'xhigh' : effort;
       args.push('-c', `model_reasoning_effort=${codexEffort}`);
     }
     if (input.fastMode === true) {
@@ -253,6 +254,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   readonly mode = 'native' as const;
   readonly supportsUnattended = false as const;
   readonly needsCli = true;
+  fit?: RunnerAdapter['fit'];
   readonly persistent: boolean;
 
   private readonly options: NativeCliObserverRunnerOptions;
@@ -269,6 +271,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     input: StartSessionInput,
     cb: RunnerCallbacks,
   ): Promise<{ claudeSessionId: string }> {
+    if (this.fit) input = await this.fit(input);
     if (this.sessions.has(input.sessionId)) {
       await this.dispose(input.sessionId);
     }

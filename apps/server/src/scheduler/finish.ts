@@ -7,6 +7,7 @@ import { cleanLane, cleanRemoteBranch, landLane, landTrain, recordLanePullReques
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { enabled, errorText, type FlowEngine } from './engine.js';
 import { mainBranch } from './blocks/prepare.js';
+import { expressProblems } from './blocks/express.js';
 import { checksOf } from './record.js';
 
 /** The last block is behind it. */
@@ -70,12 +71,21 @@ export async function departure(e: FlowEngine, train: Train): Promise<Departure>
   return {
     train, items: lanes.flatMap((x) => e.laneItems(x)), pull_requests: prs, others, checks: checksOf(e, train, lanes),
     release_command: releaseCommand(e, project, train), target_branch: train.base_branch, github: access.state !== 'local', problems,
+    ...(train.express && !train.merged_sha ? { asks_because: expressProblems(e, project, train) } : {}),
     later: e.pendingLanes(train).map((x) => ({ task_id: x.id, title: x.title })),
   };
 }
 
 export class DepartError extends Error {
   constructor(public readonly problems: string[]) { super(problems.join('；')); }
+}
+
+/** Whoever is not aboard by now takes the next one. */
+export function leaveBehind(e: FlowEngine, train: Train): void {
+  for (const task of e.pendingLanes(train)) {
+    e.setTask(task.id, { train_id: null });
+    for (const x of e.laneItems(task)) e.setItem(x.id, { train_id: null });
+  }
 }
 
 /** The one click a train waits for; also the answer to every card a train raises. */
@@ -96,11 +106,8 @@ export async function depart(e: FlowEngine, trainId: string, answer?: 'done' | '
   const { problems } = await departure(e, train);
   if (problems.length) throw new DepartError(problems);
 
-  // Whoever is not aboard by now takes the next one.
-  for (const task of e.pendingLanes(train)) {
-    e.setTask(task.id, { train_id: null });
-    for (const x of e.laneItems(task)) e.setItem(x.id, { train_id: null });
-  }
+  leaveBehind(e, train);
+  if (train.due_at) e.setTrain(train.id, { due_at: null });
   if (!train.merged_sha) e.setTrain(train.id, { status: 'verifying' });
   const runs = e.store.listRuns({ trainId: train.id }).filter((x) => x.block === 'confirm');
   const open = runs.find((x) => x.status === 'waiting');

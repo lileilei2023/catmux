@@ -4,7 +4,7 @@
 import { buildFixPrompt, buildReviewPrompt, parseReview, type LaneBrief, type Project, type ReviewIssue, type ReviewResult, type Run, type Task } from '@relay/shared';
 import { addDetachedWorktree, execGitOrThrow, removeDetachedWorktree, resolveBaseRef, revParse } from '../../git/index.js';
 import type { FlowEngine } from '../engine.js';
-import { codexRuns, runCodex } from './codex.js';
+import { REVIEW_TITLE as TITLE, codexRuns, runCodex } from './codex.js';
 import { laneBase } from './prepare.js';
 import type { LaneBlock, Outcome, TrainBlock } from './types.js';
 
@@ -20,8 +20,6 @@ function verdict(brief: Pick<LaneBrief, 'key' | 'worktree'>, result: ReviewResul
   const list = result.issues.map((x) => `- ${x.file}${x.line ? `:${x.line}` : ''} ${x.problem}`).join('\n');
   return { do: 'fix', summary: `审查发现 ${result.issues.length} 个问题`, detail: list, text: buildFixPrompt(brief, `审查发现这些问题，逐条核实，属实的修好，不属实的在 verify 里说明：\n${list}`) };
 }
-
-const TITLE = 'Codex 审查';
 
 /** What the last finished review of this lane asked for, read back from its own output. */
 async function earlierIssues(e: FlowEngine, project: Project, task: Task, block: Run): Promise<ReviewIssue[]> {

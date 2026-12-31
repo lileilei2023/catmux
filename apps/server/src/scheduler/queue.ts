@@ -271,8 +271,8 @@ export class TaskOrchestrator {
     if (task.parent_task_id && this.db.getTask(task.parent_task_id)?.context?.issueNumbers) {
       throw new TaskAdmissionError('此 Issue 已加入合并任务，请从合并任务启动', 'GROUPED', 409);
     }
-    // Unattended work goes one at a time; people may have several lanes open.
-    const activeWriter = opts.unattended ? this.getActiveWriterTask(project.id, task.id) : null;
+    // Unattended work goes one at a time; people may have several lanes open. P00 waits for nobody.
+    const activeWriter = opts.unattended && !task.context?.express ? this.getActiveWriterTask(project.id, task.id) : null;
     if (activeWriter) {
       throw new TaskAdmissionError(
         `项目 ${project.name} 已有活跃写任务 "${activeWriter.title}" (${activeWriter.status})，无人值守时同一时刻只跑 1 个。`,

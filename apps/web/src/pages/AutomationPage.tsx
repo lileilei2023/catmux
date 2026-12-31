@@ -3,6 +3,7 @@ import type { MissedPolicy, Schedule, Task } from '@relay/shared';
 import { listTasks, queueForSchedule } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { createSchedule, deleteSchedule, dryRunSchedule, listSchedules, runScheduleNow, updateSchedule } from '../api/scheduleApi';
+import { Departures } from '../components/Departures';
 import { Icon } from '../components/Icon';
 import { useRelay } from '../store/RelayContext';
 import { formatWhen } from '../utils/format';
@@ -68,11 +69,13 @@ export function AutomationPage() {
     <button type="button" className="btn primary" onClick={() => setProjectModalOpen(true)}>添加项目</button></div></div></section>;
 
   return <section className="page"><div className="pageinner narrow">
+    <Departures key={project.id} project={project} />
+    <h3 className="part-title">定时开始</h3>
     <div className="row home-head">
       <p className="small grow">到点自动做排好的事，做完只留下代码或 PR，不会自己发布。</p>
       <button type="button" className="btn primary" disabled={!local} onClick={() => setEditing('new')}><Icon name="Plus" size={14} />新建计划</button>
     </div>
-    {!local ? <div className="notice">自动化只能在本机的项目上运行，「{project.name}」在远程机器上。</div>
+    {!local ? <div className="notice">定时开始只能用在本机的项目上，「{project.name}」在远程机器上。定时发车不受影响。</div>
       : !ready && <div className="notice row wrap"><span className="grow">无人值守要用 API Key，现在没有配置，计划不会自己运行。订阅账号只能由你手动开对话。</span>
         <button type="button" className="btn tiny" onClick={() => openSettings('runners')}>查看</button></div>}
     {error && <div className="notice err row"><span className="grow">读取失败：{error}</span><button type="button" className="btn tiny" onClick={() => void load()}>重试</button></div>}

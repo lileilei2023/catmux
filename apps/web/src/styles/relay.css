@@ -3017,3 +3017,69 @@ label.field > * {
 .tab-browser > .notice { flex: none; margin: 8px 10px; }
 .tab-browser iframe { flex: 1; min-height: 0; width: 100%; border: 0; background: white; }
 .tab-browser .empty-state { margin: auto; padding: 24px; text-align: center; }
+/* Pipelines: who uses one, and how it went */
+.pipe-usage { margin-top: 26px; }
+.pipe-run { display: grid; gap: 3px; padding: 8px 0; }
+.pipe-run + .pipe-run { border-top: 1px solid var(--line); }
+.pipe-run .linkrow { display: flex; justify-content: flex-start; align-items: center; gap: 8px; max-width: 100%; min-width: 0; text-align: left; }
+.pipe-run .linkrow:hover .cut { text-decoration: underline; }
+.pipe-run .linkrow .tag { flex: none; padding: 0 6px; font-size: 11px; }
+
+/* The pool */
+.pool-filter { gap: 6px 18px; padding: 4px 12px 10px; }
+.pool-filter > span { gap: 6px; }
+.pool-filter .prompt-chip small { margin-left: 5px; color: var(--muted); }
+.pool .intake-list { max-height: 440px; }
+.pool .intake-list li { gap: 6px; }
+.pool .intake-list .item-step { display: block; }
+.prio { flex: none; width: auto; height: 27px; padding: 0 4px; border-radius: 8px; font-size: 12px; font-weight: 600; }
+.prio.is-P00 { color: #b42318; }
+.prio.is-P0 { color: #b7600a; }
+.prio.is-P2 { color: var(--muted); font-weight: 400; }
+.issue-text { max-height: 320px; overflow: auto; margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: white; font: inherit; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.home-section > p a { color: var(--accent-text); }
+.settings-form input.tiny-number { width: 62px; height: 28px; margin: 0 6px; padding: 0 6px; }
+.settings-form dd { font-size: 13px; }
+.settings-form .facts { margin-top: 10px; }
+.settings-form dd.row { gap: 0; }
+.need .plainlist .linkrow { display: block; max-width: 100%; text-align: left; }
+.need .plainlist .linkrow:hover { text-decoration: underline; }
+.batch-group { margin: 12px 0 4px; }
+.batch-group h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 9px; margin: 0 0 4px; font-size: 13.5px; }
+.batch-group h3 span { font-size: 12px; font-weight: 400; color: var(--muted); }
+.batch-group li { min-width: 0; padding: 3px 0; font-size: 13.5px; }
+.batch-group select { flex: none; width: auto; height: 28px; padding: 0 6px; font-size: 12.5px; }
+.tidy .option { margin: 0 0 6px; }
+.tidy small { display: block; color: var(--muted); }
+
+/* Departure times */
+.part-title { margin: 30px 0 8px; font-size: 13.5px; color: var(--muted); }
+.departure-runs { margin-top: 12px; }
+.departure-runs li { gap: 9px; padding: 5px 2px; font-size: 13px; }
+.departure-runs li + li { border-top: 1px solid var(--line); }
+.departure-runs .textbtn { margin: 0 2px 0 6px; }
+.departure-runs .grow .small { margin-left: 7px; }
+
+/* Models as the device lists them */
+.mep-source { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 13px; border-top: 1px solid #f3f1ec; font-size: 11.5px; line-height: 1.45; color: #96938a; }
+.mep-source span { min-width: 0; overflow-wrap: anywhere; }
+.mep-source .icon { flex: none; width: 24px; height: 24px; }
+.machine-models { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.machine-models b { font-weight: 550; margin-right: 3px; }
+.machine-models .tag { overflow-wrap: anywhere; }
+
+/* Which device the input box works on */
+.device-chip { min-width: 0; max-width: 100%; }
+.device-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-name { max-width: 170px; font-weight: 550; color: var(--muted); }
+.device-host { max-width: 130px; }
+.device-project { max-width: 150px; }
+.device-project::before { content: '·'; margin-right: 5px; }
+.device-chip b { flex: none; font-weight: 600; }
+.meta .device-chip.is-away { background: #ffeced; color: var(--red); }
+.device-chip.is-away .device-name { color: inherit; }
+@media (max-width: 760px) {
+  .device-name { max-width: 92px; }
+  .device-project { max-width: 84px; }
+}
+#toast { white-space: pre-line; overflow-wrap: anywhere; }

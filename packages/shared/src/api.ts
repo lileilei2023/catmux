@@ -46,6 +46,8 @@ export interface HealthResponse {
   version: string;
   pid: number;
   startedAt: number;
+  /** Name of the machine Relay runs on. */
+  hostname: string;
   runners: RunnerInfo[];
   hookEndpoint: string;
 }

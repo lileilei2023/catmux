@@ -1,7 +1,8 @@
 // What the home page says about each requirement, worked out from the records.
 
-import type { HomeEntry, HomeGroup, Item, ItemDetail, NeedsYouItem, PullRequest, Run, Task, Train } from '@relay/shared';
+import { blockLabel, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
+import { whyWaiting } from './rules.js';
 
 const LANE_STEP: Record<string, string> = {
   prepare: '正在准备', check: '正在检查', review: '正在审查', open_pr: '正在开 PR', merge: '正在上车',
@@ -9,25 +10,28 @@ const LANE_STEP: Record<string, string> = {
 const TRAIN_STEP: Record<string, string> = { check: '正在检查班车', review: '正在审查班车', confirm: '等你确认发车', merge: '正在合进主干', release: '正在发布' };
 const MAX_CLOSED = 200;
 
-interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[] }
+interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[]; why: (item: Item) => string }
 
 function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | undefined, r: Records): string {
   if (item.status === 'done') return train?.released_at ? '已发布' : '已完成';
   if (item.status === 'cancelled') return item.note ?? '已取消';
   if (item.status === 'blocked') return item.note ?? '停下了';
-  if (item.status === 'todo') return task?.block_index != null ? '排队中' : '还没开始';
+  if (item.status === 'todo' && task?.block_index != null) return '排队中';
+  if (item.status === 'todo') return r.why(item);
   if (item.status === 'ready') {
     if (train && !e.trainOver(train)) {
       const others = e.pendingLanes(train).length;
       if (train.status === 'open' && others) return `已上车，还有 ${others} 条 lane 没做完`;
-      const block = train.block_index != null ? e.trainBlocks(train)[train.block_index]?.kind : undefined;
-      return (block === 'confirm' && train.merged_sha ? '已合进主干，等你确认发布' : block && TRAIN_STEP[block]) || '已上车';
+      const block = train.block_index != null ? e.trainBlocks(train)[train.block_index] : undefined;
+      if (block?.kind === 'custom') return `正在跑「${blockLabel(block)}」`;
+      return (block?.kind === 'confirm' && train.merged_sha ? '已合进主干，等你确认发布' : block && TRAIN_STEP[block.kind]) || (e.waitsForTime(train) ? '已上车，等发车时间' : '已上车');
     }
     const pr = r.prs.find((x) => x.task_id === item.task_id && x.kind === 'lane');
     return pr?.remote_number ? `等你合并 PR #${pr.remote_number}` : item.note ?? '改好了，等你看';
   }
   const block = task ? e.blockOf(task) : null;
   if (!task || !block) return '正在做';
+  if (block.kind === 'custom') return `正在跑「${blockLabel(block)}」`;
   if (block.kind !== 'develop') return LANE_STEP[block.kind] ?? '正在做';
   if (e.usesCodex(task)) return task.status === 'repairing' ? 'Codex 正在修' : 'Codex 正在开发';
   const session = task.session_id ? e.db.getSession(task.session_id) : null;
@@ -50,11 +54,18 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
     return item.status === 'doing' && x.session_id === (task?.session_id ?? item.session_id) && (x.kind === 'permission' || x.kind === 'question');
   });
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
-  return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you };
+  return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you,
+    builder: task?.block_index != null ? e.builderOf(task) : null };
 }
 
 function records(e: FlowEngine, projectId?: string): Records {
+  const pools = new Map<string, (item: Item) => string>();
   return {
+    why(item) {
+      const known = pools.get(item.project_id) ?? whyWaiting(e.ctx, item.project_id);
+      pools.set(item.project_id, known);
+      return known(item);
+    },
     cards: e.db.listNeedsYou({ status: 'pending' }), prs: e.store.listPullRequests({ projectId }),
     tasks: new Map(e.db.listTasks({ projectId }).map((x) => [x.id, x])), trains: new Map(e.db.listTrains(projectId).map((x) => [x.id, x])),
   };
@@ -79,5 +90,6 @@ export function itemDetail(e: FlowEngine, item: Item): ItemDetail {
     runs: [...runs.values()].sort((a, b) => a.started_at - b.started_at), pull_requests: prs,
     artifacts: task ? e.db.listArtifactsByTask(task.id) : [], usage: e.usage(item.task_id ?? ''),
     stops: task ? e.db.listNeedsYou({ status: 'resolved' }).filter((x) => x.task_id === task.id && x.payload.reason === 'lane_blocked') : [],
+    pipeline: task?.block_index != null ? e.pipelineOf(task).name : null,
   };
 }

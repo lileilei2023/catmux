@@ -210,7 +210,8 @@ export function buildRemoteAgentCliCommand(
       args.push('--model', shellQuote(model));
     }
     if (effort) {
-      const codexEffort = effort === 'max' ? 'xhigh' : effort;
+      // Not every model takes max; unless this one is known to, stay below it.
+      const codexEffort = effort === 'max' && !input.effortChecked ? 'xhigh' : effort;
       args.push('-c', shellQuote(`model_reasoning_effort=${codexEffort}`));
     }
     if (input.fastMode === true) {
@@ -321,6 +322,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
   private readonly sessions = new Map<string, ManagedRemoteSession>();
   private readonly hostLeaseGenerations = new Map<string, number>();
   readonly needsCli = true;
+  fit?: RunnerAdapter['fit'];
   readonly persistent: boolean;
   /** CLIs that could not be ended because the executor was out of reach. */
   private readonly toEnd = new Map<string, NodeJS.Timeout>();
@@ -334,6 +336,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     input: StartSessionInput,
     cb: RunnerCallbacks,
   ): Promise<{ claudeSessionId: string }> {
+    if (this.fit) input = await this.fit(input);
     if (this.sessions.has(input.sessionId)) {
       await this.dispose(input.sessionId);
     }
