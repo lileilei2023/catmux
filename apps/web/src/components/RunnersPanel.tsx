@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import type { AgentCli, CreateRemoteHostRequest, RemoteHost, ToolStatus } from '@relay/shared';
+import type { AgentCli, AgentModels, CreateRemoteHostRequest, RemoteHost, ToolStatus } from '@relay/shared';
 import { getTools } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
+import { useDeviceModels } from '../store/useDeviceModels';
 import { copyToClipboard, formatWhen } from '../utils/format';
 import { Icon } from './Icon';
-import { AGENT_META, AGENT_ORDER, AgentIcon } from './ModelEffortPicker';
+import { AGENT_META, AGENT_ORDER, AgentIcon, getModelDisplayLabel, modelsOn, optionLabel } from './ModelEffortPicker';
 import { RemotePathField } from './RemotePathField';
 
 /** What goes missing without each tool. */
@@ -34,6 +35,14 @@ function ToolRow({ tool }: { tool: ToolStatus }) {
   </li>;
 }
 
+/** What Codex can run there, as the device says itself. */
+function CodexModels({ list }: { list: AgentModels }) {
+  if (!list.detected) return list.note ? <p className="small">{list.note.replace('，这是内置列表', '，选模型时显示内置列表')}。</p> : null;
+  return <p className="small machine-models"><b>Codex 模型</b>{list.models.map(m => <span key={m.id} className="tag" title={m.id}>
+    {optionLabel(m)}{m.id === list.current ? ' · 当前' : ''}</span>)}
+    {list.current && !list.models.some(m => m.id === list.current) && <span className="tag">{getModelDisplayLabel('codex', list.current)} · 当前</span>}</p>;
+}
+
 function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => void }) {
   const { removeRemoteHost, openPromptDialog, showToast, health, projects } = useRelay();
   const [tools, setTools] = useState<ToolStatus[] | null>(null);
@@ -41,6 +50,7 @@ function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => voi
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
   const hostId = host?.id ?? null;
+  const { device, reload } = useDeviceModels(hostId);
 
   const check = useCallback(async (refresh: boolean) => {
     setBusy(true);
@@ -77,9 +87,10 @@ function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => voi
     </header>
     {error && <div className="notice err">{error}</div>}
     {tools && !error && <ul className="tool-list">{tools.map(tool => <ToolRow key={tool.name} tool={tool} />)}</ul>}
+    {tools?.some(t => t.name === 'codex' && t.found) && !error && <CodexModels list={modelsOn(device, 'codex')} />}
     {unattended && <p className="small">{unattended.available ? '已配置 API Key，自动化可以无人值守运行。' : '没有配置 API Key，自动化不会自己运行；手动开的对话不受影响。'}</p>}
     <footer className="row wrap">
-      <button type="button" className="btn tiny" disabled={busy} onClick={() => void check(true)}>
+      <button type="button" className="btn tiny" disabled={busy} onClick={() => { void check(true); void reload(true); }}>
         <Icon name={busy ? 'LoaderCircle' : 'RotateCcw'} size={13} className={busy ? 'spin' : ''} />{busy ? '检查中…' : '重新检查'}</button>
       {host && ssh && <>
         <button type="button" className="btn tiny" onClick={async () => showToast(await copyToClipboard(ssh) ? `已复制：${ssh}` : '复制失败')}>复制 SSH 命令</button>

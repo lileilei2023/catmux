@@ -2,6 +2,8 @@ import { TerminalScreen } from './terminal-screen.js';
 import { messageKey, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
 import type {
+  AgentCli,
+  EffortLevel,
   GateReport,
   NeedsYouItem,
   NeedsYouResolution,
@@ -127,6 +129,9 @@ export class RouteContext {
     this.gitRunner = params.gitRunner;
     this.claudeProjectsRoot = params.claudeProjectsRoot;
     this.tools = new ToolChecker(params.remoteSshOpts);
+    for (const runner of [params.registry.get('native'), params.remoteRunner]) {
+      if (runner?.needsCli) runner.fit = (input) => this.fitInput(input);
+    }
     this.limits = new LimitsTracker(this);
     this.git = new GitStates(this);
   }
@@ -339,6 +344,39 @@ export class RouteContext {
       || (agentCli === 'custom' ? 'claude' : agentCli);
     if (!(await this.tools.isMissing(host, bin))) return null;
     return `${host ? `执行机「${host.name}」` : '这台机器'}上找不到 ${bin} 命令，开不了对话。请先装好它${host ? '，或在执行机设置里填写完整路径' : ''}。`;
+  }
+
+  /** Model and effort as the device knows them; `error` when it has no such model. */
+  public async fitModel(
+    session: Pick<Session, 'runner_mode' | 'remote_host_id'>, agentCli: AgentCli, model: string | null, effort: EffortLevel,
+  ): Promise<{ model: string | null; effort: EffortLevel; error?: string }> {
+    if (agentCli !== 'codex' || (!model && effort === 'default') || !this.getRunnerForSession(session)?.needsCli) return { model, effort };
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    const fitted = await this.tools.fitCodex(host, model, effort);
+    if (!fitted) return { model, effort };
+    if (fitted.missing) return { model, effort, error: `${host ? `「${host.name}」` : '本机'}上的 Codex 没有模型 ${model}，请换一个` };
+    return { model: fitted.model, effort: fitted.effort };
+  }
+
+  /** The last check before a CLI starts: a chat may name a model that its device no longer has. */
+  private async fitInput(input: StartSessionInput): Promise<StartSessionInput> {
+    const model = input.model?.trim() || null;
+    const effort = input.effort ?? 'default';
+    if ((input.agentCli ?? input.remoteHost?.default_agent) !== 'codex' || (!model && effort === 'default')) return input;
+    const fitted = await this.tools.fitCodex(input.remoteHost ?? null, model, effort);
+    if (!fitted) return input;
+    const chat = this.db.getSession(input.sessionId);
+    if (chat && ((chat.model ?? null) !== fitted.model || (chat.effort ?? 'default') !== fitted.effort)) {
+      const data = this.db.updateSession(chat.id, { model: fitted.model, effort: fitted.effort });
+      if (data) this.sse.broadcast({ type: 'session', data });
+    }
+    if (chat && fitted.missing) {
+      const data = this.db.appendEvent({ session_id: chat.id, kind: 'system', payload: {
+        level: 'warn', code: 'MODEL_NOT_ON_DEVICE', message: `这台设备上的 Codex 没有模型 ${model}，改用它自己设置的模型`,
+      } });
+      this.sse.broadcast({ type: 'event', data });
+    }
+    return { ...input, model: fitted.model, effort: fitted.effort, effortChecked: fitted.effortKnown };
   }
 
   /** What Claude did next tells whether a question was answered in the terminal. */

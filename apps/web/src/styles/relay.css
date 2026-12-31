@@ -2961,3 +2961,11 @@ label.field > * {
   .train-card .train-head .push { flex: 1 0 100%; max-width: 100%; margin-left: 25px; }
   .train-card .train-head > svg:last-child { display: none; }
 }
+
+/* Models as the device lists them */
+.mep-source { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 13px; border-top: 1px solid #f3f1ec; font-size: 11.5px; line-height: 1.45; color: #96938a; }
+.mep-source span { min-width: 0; overflow-wrap: anywhere; }
+.mep-source .icon { flex: none; width: 24px; height: 24px; }
+.machine-models { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.machine-models b { font-weight: 550; margin-right: 3px; }
+.machine-models .tag { overflow-wrap: anywhere; }

@@ -15,10 +15,13 @@ import { FilePreview } from './FilePreview';
 import {
   AGENT_META,
   ModelEffortPicker,
+  choiceOf,
   getDefaultModelForAgent,
+  onDevice,
   type ModelEffortValue,
 } from './ModelEffortPicker';
 import { PermissionPicker } from './PermissionPicker';
+import { useDeviceModels } from '../store/useDeviceModels';
 import { useRelay } from '../store/RelayContext';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 
@@ -354,6 +357,9 @@ function NewSessionModal({
     };
   });
 
+  const { device } = useDeviceModels(resolvedRemoteHostId);
+  const picked = onDevice(pickerValue, device);
+
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask');
 
   const apiSdkDisabled =
@@ -414,8 +420,8 @@ function NewSessionModal({
         cwd: isDeviceOverridden && overrideCwd.trim() ? overrideCwd.trim() : undefined,
         runner_mode: apiSdkDisabled ? 'native' : runnerMode,
         agent_cli: pickerValue.agentCli,
-        model: pickerValue.model || null,
-        effort: pickerValue.effort,
+        model: picked.model || null,
+        effort: picked.effort,
         fast_mode: pickerValue.fastMode,
         permission_mode: normalizePermissionModeForAgent(pickerValue.agentCli, permissionMode),
         group_name: groupName.trim() || null,
@@ -542,8 +548,9 @@ function NewSessionModal({
               )}
             </div>
             <ModelEffortPicker
-              value={pickerValue}
-              onChange={setPickerValue}
+              value={picked}
+              hostId={resolvedRemoteHostId}
+              onChange={(next) => setPickerValue(choiceOf(next, device))}
               align="down"
               fullWidth
             />
