@@ -68,6 +68,11 @@ function toolOf(name: string, input: Json): { name: string; input: Json } {
  */
 export class CodexTranscriptParser {
   private readonly seen = new Set<string>();
+  /** Codex's own agents by name, and the call that made each. */
+  private readonly agents = new Map<string, string>();
+  /** Calls shown under an agent, and calls not shown at all. */
+  private readonly under = new Map<string, string>();
+  private readonly hidden = new Set<string>();
   private active: boolean | null = null;
   private failed = false;
   /** Reads lines without reporting them: an existing record that only tells the state. */
@@ -175,6 +180,7 @@ export class CodexTranscriptParser {
           }
         } else if (p.type === 'custom_tool_call') input = { input: str(p.input) };
         else if (isRecord(p.action)) input = p.action;
+        if (p.type === 'function_call' && isCollabTool(str(p.name), p.namespace)) return this.collab(id, str(p.name), input, at);
         const fallback = p.type === 'local_shell_call' ? 'local_shell' : p.type === 'web_search_call' ? 'web_search' : 'tool_search';
         const tool = toolOf(str(p.name) || fallback, input);
         const payload: ToolUseEventPayload = { toolUseId: id, name: tool.name, input: tool.input };
@@ -187,15 +193,67 @@ export class CodexTranscriptParser {
       case 'tool_search_output': {
         const id = str(p.call_id) || str(p.id);
         if (!this.once(`result:${id}`)) return;
+        if (this.hidden.has(id)) return;
+        const parent = this.under.get(id);
         const out = isRecord(p.output) && 'success' in p.output ? p.output : null;
         const payload: ToolResultEventPayload = {
           toolUseId: id, content: outputOf(p.output), ...(out?.success === false ? { isError: true } : {}),
         };
-        this.emit({ kind: 'tool_result', payload: payload as unknown as Json, createdAt: at });
+        this.emit({ kind: 'tool_result', payload: payload as unknown as Json, createdAt: at, ...(parent ? { parentToolUseId: parent } : {}) });
         return;
       }
     }
   }
+
+  /**
+   * Codex's own team of agents. A new agent looks like Claude's Agent tool, so
+   * it becomes a subtask; what is sent to one, or asked of it, is shown under
+   * it. The task itself is encrypted and never shown.
+   */
+  private collab(id: string, name: string, args: Json, at: number): void {
+    if (name === 'spawn_agent') {
+      const task = agentName(args.task_name ?? args.agent_type) ?? '子代理';
+      const said = plainMessage(args.message);
+      this.agents.set(task, id);
+      const input: Json = { description: task, task_name: task, subagent_type: 'codex', ...(said ? { prompt: said } : {}) };
+      for (const key of ['model', 'reasoning_effort', 'fork_turns'] as const) if (args[key] !== undefined) input[key] = args[key];
+      this.emit({ kind: 'tool_use', payload: { toolUseId: id, name: 'Agent', input }, createdAt: at });
+      return;
+    }
+    const targets = [args.target, args.to, args.id, args.agent, ...(Array.isArray(args.targets) ? args.targets : []), ...(Array.isArray(args.ids) ? args.ids : [])]
+      .map(agentName).filter((t): t is string => Boolean(t));
+    const parent = targets.map((t) => this.agents.get(t)).find(Boolean);
+    const message = /^(?:send_message|send_input|followup_task)$/.test(name);
+    // Waiting for or listing agents is no step of its own when it cannot be put under one.
+    if (!parent && !message) { this.hidden.add(id); return; }
+    if (parent) this.under.set(id, parent);
+    const said = plainMessage(args.message);
+    const input: Json = { ...(targets[0] ? { to: targets[0] } : {}), ...(said ? { message: said } : {}), kind: name };
+    this.emit({
+      kind: 'tool_use', payload: { toolUseId: id, name: message ? 'SendMessage' : name, input }, createdAt: at,
+      ...(parent ? { parentToolUseId: parent } : {}),
+    });
+  }
+}
+
+const COLLAB_TOOLS = new Set(['spawn_agent', 'send_message', 'send_input', 'followup_task', 'wait_agent', 'interrupt_agent', 'list_agents', 'close_agent', 'resume_agent']);
+
+/** "wait" is also the code cell's own, so only with the namespace. */
+function isCollabTool(name: string, namespace: unknown): boolean {
+  return namespace === 'collaboration' ? COLLAB_TOOLS.has(name) || name === 'wait' : COLLAB_TOOLS.has(name);
+}
+
+/** "/root/pass" and "pass" are the same agent. */
+export function agentName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const name = value.replace(/\/+$/, '').split('/').at(-1)?.trim();
+  return name || null;
+}
+
+/** What Codex encrypts ("gAAAA…") is no text. */
+function plainMessage(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim() || /^gAAAA[\w=-]{20,}$/.test(value.trim())) return null;
+  return value;
 }
 
 // ---- Finding the record ----
@@ -553,4 +611,101 @@ export function codexStatusCallbacks(cb: RunnerCallbacks, live: () => boolean, a
     // Only a chat Relay joins again takes its state from there; a new start has said it already.
     onCaughtUp: (active) => { if (again && live()) cb.onStatus(active ? 'running' : 'idle'); },
   };
+}
+
+// ---- Codex's own subagents ----
+
+/**
+ * The first line of a subagent's record, as the fields grep found there:
+ * `"agent_path":"/root/pass" "agent_nickname":"Planck" …`.
+ */
+export interface CodexAgentMeta {
+  id: string | null;
+  parent: string | null;
+  path: string | null;
+  nickname: string | null;
+  /** Lines before this ordinal are the parent's history, copied over. */
+  start: number;
+}
+
+export function parseCodexAgentMeta(text: string): CodexAgentMeta {
+  const field = (key: string) => new RegExp(`"${key}": *"([^"]*)"`).exec(text)?.[1] ?? null;
+  const start = Number(/"subagent_history_start_ordinal": *(\d+)/.exec(text)?.[1] ?? 0);
+  return { id: field('id'), parent: field('parent_thread_id'), path: field('agent_path'), nickname: field('agent_nickname'), start };
+}
+
+/** The keys parseCodexAgentMeta reads, for `grep -oE` on the executor. */
+export const CODEX_META_GREP = `"(id|parent_thread_id|agent_path|agent_nickname|subagent_history_start_ordinal)": *("[^"]*"|[0-9]+)`;
+
+/** Lines of a record that tell a subagent's state, words and usage; the rest stays on the executor. */
+export const CODEX_AGENT_TYPES = ['task_started', 'task_complete', 'turn_aborted', 'token_count', 'turn_context', 'user_message', 'agent_message'];
+export const CODEX_AGENT_ALSO = ['"role": *"(assistant|user)"'];
+
+/** "Message Type: NEW_TASK\nTask name: …\nPayload:\n" is Codex's own envelope. */
+export function withoutEnvelope(text: string): string {
+  return text.replace(/^Message Type:[^\n]*\n(?:[A-Z][\w ]*:[^\n]*\n)*?Payload:\n?/, '').trim();
+}
+
+export interface CodexAgentTotals {
+  model: string | null; requests: number; input: number; cacheRead: number; cacheWrite: number; output: number;
+}
+
+/**
+ * Running totals of one subagent record, always from its first byte. Codex
+ * writes the end of each turn, so the state needs no guessing.
+ */
+export class CodexAgentLog {
+  start = 0;
+  startedAt: number | null = null;
+  lastAt: number | null = null;
+  lastText: string | null = null;
+  /** What it was asked, when Codex wrote it in plain text. */
+  task: string | null = null;
+  /** Its first words of its own, for when the task is encrypted. */
+  firstText: string | null = null;
+  state: 'waiting' | 'running' | 'complete' | 'aborted' = 'waiting';
+  readonly totals: CodexAgentTotals = { model: null, requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+  private lastTotal = -1;
+
+  read(record: Json): void {
+    const p = record.payload;
+    if (!isRecord(p)) return;
+    if (record.type === 'turn_context') { if (typeof p.model === 'string' && p.model) this.totals.model = p.model; return; }
+    if (typeof record.ordinal === 'number' && record.ordinal < this.start) return;
+    const at = Date.parse(str(record.timestamp)) || Date.now();
+    const said = (text: string) => { this.lastText = text; this.firstText ??= text; };
+    if (record.type === 'event_msg') {
+      switch (p.type) {
+        case 'task_started': this.state = 'running'; break;
+        case 'task_complete': this.state = 'complete'; if (str(p.last_agent_message).trim()) said(str(p.last_agent_message)); break;
+        case 'turn_aborted': this.state = 'aborted'; break;
+        case 'user_message': if (str(p.message).trim()) this.task ??= str(p.message).trim(); break;
+        case 'token_count': {
+          const total = isRecord(p.info) && isRecord(p.info.total_token_usage) ? p.info.total_token_usage : null;
+          if (!total) return;
+          const n = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 0);
+          const read = n(total.cached_input_tokens);
+          const write = n(total.cache_write_input_tokens);
+          const sum = n(total.total_tokens) || n(total.input_tokens) + n(total.output_tokens);
+          if (sum === this.lastTotal) return;
+          this.lastTotal = sum;
+          this.totals.requests += 1;
+          // Codex counts cached and newly cached tokens as part of its input.
+          Object.assign(this.totals, { input: Math.max(0, n(total.input_tokens) - read - write), cacheRead: read, cacheWrite: write, output: n(total.output_tokens) });
+          break;
+        }
+        default: return;
+      }
+    } else if (record.type === 'response_item') {
+      if (p.type === 'agent_message' || (p.type === 'message' && p.role === 'user')) {
+        const text = withoutEnvelope(textOf(p.content));
+        if (text && !/^#\s*AGENTS\.md|^<(?:environment_context|user_instructions|INSTRUCTIONS)/.test(text)) this.task ??= text;
+      } else if (p.type === 'message' && p.role === 'assistant') {
+        const text = textOf(p.content);
+        if (text.trim()) said(text);
+      } else return;
+    } else return;
+    this.startedAt ??= at;
+    this.lastAt = at;
+  }
 }
