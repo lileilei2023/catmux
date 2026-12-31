@@ -49,6 +49,7 @@ import type { CodexRunner, Outcome } from './blocks/types.js';
 import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { finishTrain, noticeMerged, pollPullRequests } from './finish.js';
+import { aboutLane } from './lane-name.js';
 
 /** Lanes the engine keeps moving; any other status waits for a person or is over. */
 const LIVE: ReadonlySet<TaskStatus> = new Set(['ready', 'running', 'verifying', 'repairing']);
@@ -336,7 +337,7 @@ export class FlowEngine {
   }
 
   saveReport(sessionId: string, taskId: string | null, ref: string, summary: string, report: GateReport): void {
-    const artifact = this.db.createArtifact({ session_id: sessionId, task_id: taskId, kind: 'gate_report', path_or_ref: ref, summary, meta: { report } });
+    const artifact = this.db.createArtifact({ session_id: sessionId, task_id: taskId, kind: 'gate_report', path_or_ref: ref, summary, meta: { report, about: aboutLane(this.db, taskId) } });
     this.ctx.sse.broadcast({ type: 'artifact', data: artifact });
     if (!taskId || !this.db.getSession(sessionId)) return;
     const event = this.db.appendEvent({ session_id: sessionId, kind: 'gate', payload: { taskId, report } });

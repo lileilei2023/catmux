@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
@@ -13,6 +14,7 @@ import {
 import { RelayDatabase, type ReconcileResult } from './db/database.js';
 import type { VerificationGateInput } from './gate/index.js';
 import type { CommandRunner, GhExecFn } from './git/index.js';
+import { PREVIEW_HEADER, Previews } from './preview.js';
 import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerDepartureRoutes } from './routes/departures.js';
@@ -28,6 +30,8 @@ import { registerRemoteHostRoutes } from './routes/remote-hosts.js';
 import { registerRunRoutes } from './routes/runs.js';
 import { registerScheduleRoutes } from './routes/schedules.js';
 import { registerSessionRoutes } from './routes/sessions.js';
+import { registerSettingsRoutes } from './routes/settings.js';
+import { registerTabRoutes } from './routes/tabs.js';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTrainRoutes } from './routes/trains.js';
@@ -86,6 +90,16 @@ function isPreviewAsset(req: { method: string; url: string; headers: Record<stri
   return req.method === 'GET' && req.headers.origin === 'null' && /^\/api\/(?:sessions|projects)\/[^/?]+\/raw\//.test(req.url)
     && ['script', 'style', 'font'].includes(String(req.headers['sec-fetch-dest']));
 }
+
+/** A picture, script or the like that another site's page asks for. Pages of this server and of its dev server do so as well. */
+function isForeignLoad(req: { url: string; headers: Record<string, string | string[] | undefined> }): boolean {
+  const { 'sec-fetch-site': site, 'sec-fetch-mode': mode, referer } = req.headers;
+  if (mode !== 'no-cors' || (site !== 'cross-site' && site !== 'same-site') || /^\/api\/(?:sessions|projects)\/[^/?]+\/raw\//.test(req.url)) return false;
+  return !isAllowedOrigin(/^[a-z]+:\/\/[^/]+/i.exec(String(referer ?? ''))?.[0] ?? 'null');
+}
+
+/** What Relay's own page may show in a frame, and who may frame it. Previews live under *.localhost. */
+const PAGE_POLICY = "frame-ancestors 'self'; frame-src 'self' https: blob: data: http://*.localhost:*";
 
 function resolveWebDistDir(): string | null {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -211,6 +225,7 @@ export async function createRelayApp(
     ghExec: options.ghExec,
     gitRunner: options.gitRunner,
     claudeProjectsRoot: options.claudeProjectsRoot,
+    tmux: tmuxOptionsFromEnv(env),
   });
 
   const engine = new FlowEngine(ctx, options.engine);
@@ -232,6 +247,7 @@ export async function createRelayApp(
 
   ctx.attachScheduler(orchestrator, cronScheduler, engine);
   ctx.subagents.resume();
+  ctx.tabs.resume();
   await ctx.reattachUnfinished();
   engine.start();
 
@@ -245,6 +261,31 @@ export async function createRelayApp(
 
   const app = Fastify({
     logger: options.logger ?? false,
+    // Previews come in on the same port under names of their own, and never get to the routes.
+    serverFactory: (handler) => {
+      const { previews } = ctx.tabs;
+      const server = http.createServer((req, res) => {
+        const tab = Previews.tabOf(req.headers.host);
+        if (tab) void previews.handle(tab, req, res);
+        else handler(req, res);
+      });
+      server.keepAliveTimeout = 72_000;
+      server.requestTimeout = 0;
+      server.on('upgrade', (req, socket, head) => {
+        const tab = Previews.tabOf(req.headers.host);
+        if (tab) void previews.upgrade(tab, req, socket, head);
+        else socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      });
+      return server;
+    },
+  });
+
+  // A previewed page is refused like any foreign one: its origin is not an allowed one, and what
+  // carries no origin, such as a picture or a script, is told by where the browser says it comes from.
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.headers[PREVIEW_HEADER] !== undefined || isForeignLoad(req)) {
+      return reply.code(403).send({ error: 'Relay is not available to previewed pages' });
+    }
   });
 
   // Security guard: strictly enforce Host (127.0.0.1 / localhost) and Origin (http://127.0.0.1:* / http://localhost:*)
@@ -286,12 +327,14 @@ export async function createRelayApp(
   registerHookRoutes(app, ctx);
   registerNeedsYouRoutes(app, ctx);
   registerInsightsRoutes(app, ctx);
+  registerTabRoutes(app, ctx);
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
   registerFlowRoutes(app, ctx);
   registerDepartureRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerRunRoutes(app, ctx);
+  registerSettingsRoutes(app, ctx);
   registerToolRoutes(app, ctx);
   registerLimitsRoutes(app, ctx);
   registerGitRoutes(app, ctx);
@@ -325,6 +368,7 @@ export async function createRelayApp(
     const ext = path.extname(filePath).toLowerCase();
     const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
     reply.header('Content-Type', mime);
+    if (ext === '.html') reply.header('Content-Security-Policy', PAGE_POLICY);
     return reply.send(fs.readFileSync(filePath));
   });
 
@@ -338,6 +382,7 @@ export async function createRelayApp(
     await Promise.race([automation.stop(), new Promise((r) => setTimeout(r, 3_000).unref())]);
     ctx.subagents.close();
     ctx.menus.close();
+    ctx.suggestions.close();
     ctx.limits.close();
     ctx.git.close();
     ctx.cancelAllPendingNeedsYou();
@@ -353,6 +398,7 @@ export async function createRelayApp(
         await remoteRunner.dispose(sid).catch(() => {});
       }
     }
+    await ctx.tabs.shutdown();
     ctx.disposeTerminals();
     sse.closeAll();
     db.close();
@@ -360,7 +406,7 @@ export async function createRelayApp(
 
   // An open browser tab holds its event stream forever; end those first or the
   // server waits on them and never reaches the cleanup below.
-  app.addHook('preClose', async () => { sse.closeAll(); });
+  app.addHook('preClose', async () => { sse.closeAll(); await ctx.tabs.previews.closeAll(); });
   app.addHook('onClose', async () => {
     await cleanupResources();
   });

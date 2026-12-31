@@ -15,8 +15,10 @@ import type {
   PoolState,
   Priority,
   PullRequest,
+  RelaySettings,
   Run,
   RunLogResponse,
+  SuggestionsResponse,
   Task,
   ToolStatus,
   Train,
@@ -28,6 +30,12 @@ import { requestJson } from './request';
 const id = encodeURIComponent;
 const send = <T,>(method: string, url: string, body: unknown = {}) =>
   requestJson<T>(url, { method, body: JSON.stringify(body) });
+
+// ---- Settings ----
+
+export const getSettings = () => requestJson<RelaySettings>('/api/settings');
+export const updateSettings = (patch: Partial<RelaySettings>) => send<RelaySettings>('PATCH', '/api/settings', patch);
+export const getSuggestions = () => requestJson<SuggestionsResponse>('/api/suggestions').then(r => r.suggestions);
 
 // ---- Requirements ----
 

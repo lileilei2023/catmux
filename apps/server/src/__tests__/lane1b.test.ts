@@ -533,6 +533,9 @@ describe('Lane 1B — Test 3: Official Claude Hooks Bridge', () => {
     );
     expect(subagentCounts).toEqual([1, 2, 1, 0]);
     expect(state.activeSubagents).toBe(0);
+    // The helper behind Claude's suggestion for the next message is not a subtask.
+    handleClaudeHookEvent('sess-hook-1', { hook_event_name: 'SubagentStop', agent_id: 'helper' }, callbacks, state);
+    expect(subagentCounts).toHaveLength(4);
     expect(events.filter((e) => e.kind === 'subagent')).toHaveLength(4);
 
     // 5. Stop

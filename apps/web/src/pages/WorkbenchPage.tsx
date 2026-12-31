@@ -13,7 +13,9 @@ import {
 } from '@relay/shared';
 import { Icon } from '../components/Icon';
 import { ChatFeed } from '../components/ChatFeed';
+import { ChatTabs } from '../components/ChatTabs';
 import { TerminalDrawer } from '../components/TerminalDrawer';
+import { MessageModePicker } from '../components/MessageModePicker';
 import { DeviceChip } from '../components/DeviceChip';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
@@ -33,6 +35,7 @@ import {
 } from '../components/ModelEffortPicker';
 import { PermissionPicker, getPermissionLabel } from '../components/PermissionPicker';
 import { useRelay } from '../store/RelayContext';
+import { flowOf, loadMessageMode, messageModes, saveMessageMode, type MessageMode } from '../utils/messageMode';
 import { useDeviceModels } from '../store/useDeviceModels';
 
 type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
@@ -64,6 +67,7 @@ export function WorkbenchPage() {
     sendMessage,
     abortSession,
     composerDraftSeed,
+    suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
     loading,
@@ -83,10 +87,19 @@ export function WorkbenchPage() {
   const [switchingSession, setSwitchingSession] = useState(false);
   const busy = sending || switchingSession;
   const attachments = useAttachments(draftKey, busy, setDraft);
-  /** For this message only: as the project does it, surely as requirements, or just talk. */
-  const [template, setTemplate] = useState<'' | 'train' | 'plain'>('');
+  /** Kept per chat, also over a reload. */
+  const [modes, setModes] = useState<Record<string, MessageMode>>({});
+  const mode = modes[draftKey] ?? loadMessageMode(draftKey);
+  function setMode(chat: string, value: MessageMode) {
+    saveMessageMode(chat, value);
+    setModes(prev => ({ ...prev, [chat]: value }));
+  }
+  /** What was picked before the chat existed goes with it. */
+  function startedWith(chat: Session) {
+    setMode(chat.id, mode);
+    if (!activeSession) setMode(draftKey, '');
+  }
   const [linked, setLinked] = useState<Task>();
-  useEffect(() => { setTemplate(''); }, [draftKey]);
   useEffect(() => {
     let stale = false;
     setLinked(prev => prev?.id === activeSession?.task_id ? prev : undefined);
@@ -105,7 +118,6 @@ export function WorkbenchPage() {
   function clearSent() {
     attachments.clear();
     setDraft(current => current === draft ? '' : current);
-    setTemplate('');
   }
   /** The first line is the title, the others say when it is done. */
   async function saveAsItem() {
@@ -120,6 +132,23 @@ export function WorkbenchPage() {
     } catch (err) { showToast(`没有登记上：${String(err)}`); } finally { setSending(false); }
   }
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** Suggestions that were typed over, by chat. The same one does not come back. */
+  const [typedOver, setTypedOver] = useState<Record<string, string>>({});
+  const offered = activeSession ? suggestions[activeSession.id] : undefined;
+  useEffect(() => {
+    if (activeSession && offered && draft) setTypedOver(prev => ({ ...prev, [activeSession.id]: offered }));
+  }, [activeSession?.id, offered, draft]);
+  // The next turn may end in the same suggestion, and then it is a new one.
+  useEffect(() => {
+    if (activeSession && !offered) setTypedOver(({ [activeSession.id]: _, ...rest }) => rest);
+  }, [activeSession?.id, offered]);
+  const suggestion = activeSession && offered && !draft && !busy && !attachments.hasFiles && activeSession.status === 'idle'
+    && typedOver[activeSession.id] !== offered ? offered : null;
+  function takeSuggestion() {
+    if (!suggestion) return;
+    setDraft(suggestion);
+    textareaRef.current?.focus();
+  }
   const lastSeedNonceRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -212,23 +241,18 @@ export function WorkbenchPage() {
   /** Only work that ends in a pull request is split by itself. */
   const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge')));
   const autoFlow = inChat && ships;
-  const flow: FlowMode | undefined = !inChat ? undefined
-    : template === 'train' ? 'train' : template === '' && autoFlow ? 'auto' : undefined;
+  const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
+  const modeOptions = messageModes(autoFlow);
   const actions = <>
     {attachments.picker}
-    {inChat && <select className="template-select" aria-label="这条消息怎么处理" disabled={busy} value={template}
-      onChange={e => setTemplate(e.target.value as typeof template)}>
-      <option value="">{autoFlow ? '自动拆需求' : '普通对话'}</option>
-      <option value="train">按需求做完并发布</option>
-      {autoFlow && <option value="plain">只聊天</option>}
-    </select>}
+    {inChat && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
     {target && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
       title="先记下来，不开始做；之后在主页勾选开始" onClick={() => void saveAsItem()}>存为需求</button>}
     <span className="push" />
   </>;
   const preview = <>
     {attachments.preview}
-    {flow === 'train' && <div className="small flow-hint">Claude 会把这条消息拆成需求，逐项做完、检查，再按流水线合并和发布。</div>}
+    {inChat && mode && modeOptions.filter(o => o.mode === mode).map(o => <div key={mode} className="small flow-hint">{o.label}：{o.hint}。</div>)}
   </>;
 
   if (loading && !activeSession) {
@@ -285,6 +309,7 @@ export function WorkbenchPage() {
           flow,
         });
         if (created) {
+          startedWith(created);
           clearSent();
         }
       } catch (err) { showToast(String(err)); } finally {
@@ -419,7 +444,13 @@ export function WorkbenchPage() {
     }
   };
 
+  const next = pendingSwitch ? null : suggestion;
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Tab' && next && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      takeSuggestion();
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
@@ -539,6 +570,7 @@ export function WorkbenchPage() {
         flow,
       });
       if (created) {
+        startedWith(created);
         if (initialPrompt) clearSent();
         setPendingSwitch(null);
         setPendingPermission(null);
@@ -551,6 +583,7 @@ export function WorkbenchPage() {
   return (
     <div className={`work ${inspectorHidden ? 'noright' : ''}`}>
       <section className="chat">
+        <ChatTabs session={activeSession}>
         <div className="flow-dock"><ChatProgress session={activeSession} /></div>
         <ChatFeed
           session={activeSession}
@@ -619,13 +652,14 @@ export function WorkbenchPage() {
               </div>
             )}
 
+            <div className="composer-input">
             <textarea
               ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder={
-                pendingSwitch
+                next ? '' : pendingSwitch
                   ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${getModelDisplayLabel(pendingSwitch.agentCli, pendingSwitch.model)}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`
                   : isRunning
                     ? '补充要求…（回车发送，Shift+回车换行）'
@@ -633,6 +667,10 @@ export function WorkbenchPage() {
               }
               aria-label={pendingSwitch ? '新建对话并发送' : '发送消息'}
             />
+            {next && <button type="button" className="suggestion" tabIndex={-1} aria-label={`填入 Claude 推荐的下一句：${next}`}
+              title="Claude 推荐的下一句，按 Tab 或点击填入，不会自动发送" onClick={takeSuggestion}>
+              <span>{next}</span><kbd>Tab</kbd></button>}
+            </div>
             <div className="row bottom">
               {actions}
               <ModelEffortPicker
@@ -693,6 +731,7 @@ export function WorkbenchPage() {
           )}
           <StatusBar session={activeSession} branch={diff?.branch} />
         </div>
+        </ChatTabs>
       </section>
 
       <Inspector

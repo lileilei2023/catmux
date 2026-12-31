@@ -373,7 +373,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
 
   private cliCommand(input: StartSessionInput, managed: ManagedRemoteSession): string {
     const { host, cwd, agentCli, claudeSessionId } = managed;
-    const json = agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode }) : null;
+    const json = agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode, promptSuggestions: managed.callbacks.promptSuggestions }) : null;
     const settings = json ? ` --settings ${shellQuote(json)}` : '';
     const line = (resume: boolean) => buildRemoteAgentCliCommand(
       host, { ...input, cwd, agentCli, ...(resume ? {} : { claudeSessionId: undefined }) }, claudeSessionId,
@@ -746,9 +746,11 @@ export function createRemoteNativeCliRunner(
 export {
   buildSshBaseArgs,
   closeControlMaster,
+  closeLocalSocket,
   ensureControlDir,
   execRemoteCommand,
   formatSshDestination,
+  openLocalSocket,
   openReversePort,
   probeRemoteHost,
   resolveControlPath,

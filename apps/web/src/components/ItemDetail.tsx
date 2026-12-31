@@ -7,7 +7,8 @@ import { basename, copyToClipboard, formatAgo, formatDuration, formatTokens, for
 import { parseDiff } from '../utils/diff';
 import { buildTimeline, isLive, isSubtask, type TimelineRow } from '../utils/timeline';
 import { ContextMenu, useContextMenu } from './ContextMenu';
-import { DiffBlock, GateCheckCard } from './Inspector';
+import { DiffBlock } from './DiffBlock';
+import { GateCheckCard } from './GateReport';
 import { Icon } from './Icon';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { IssueText } from './Pool';

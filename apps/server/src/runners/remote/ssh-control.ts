@@ -566,6 +566,42 @@ export async function openReversePort(host: RemoteHost, localPort: number, opts:
 }
 
 /**
+ * Makes a port of the executor's own localhost reachable through a socket file here, over
+ * the shared connection. A file instead of a port: no web page can get at it, and it is
+ * readable by this user only. Null when it worked, else what ssh said.
+ */
+export async function openLocalSocket(host: RemoteHost, socketPath: string, port: number, opts: ExecRemoteCommandOptions = {}): Promise<string | null> {
+  // The shared connection may have ended meanwhile; any command brings it back.
+  const up = await execRemoteCommand(host, 'true', { ...opts, timeoutMs: opts.timeoutMs ?? 12_000 });
+  if (up.exitCode !== 0) return up.stderr.trim() || 'ssh failed';
+  fs.rmSync(socketPath, { force: true });
+  const res = await forwardLocalSocket('forward', host, socketPath, port, opts);
+  return res.exitCode === 0 ? null : res.stderr.trim() || 'ssh failed';
+}
+
+export async function closeLocalSocket(host: RemoteHost, socketPath: string, port: number, opts: ExecRemoteCommandOptions = {}): Promise<void> {
+  await forwardLocalSocket('cancel', host, socketPath, port, opts);
+  fs.rmSync(socketPath, { force: true });
+}
+
+async function forwardLocalSocket(
+  action: 'forward' | 'cancel', host: RemoteHost, socketPath: string, port: number, opts: ExecRemoteCommandOptions,
+): Promise<{ exitCode: number; stderr: string }> {
+  const controlPath = opts.controlPath ?? resolveControlPath(host, opts.controlDir);
+  const args = ['-o', `ControlPath=${controlPath}`, '-o', 'BatchMode=yes', '-O', action,
+    '-L', `${socketPath}:localhost:${Math.floor(port)}`, formatSshDestination(host)];
+  try {
+    const res = await (opts.execFileFn ?? defaultExecFileFn)(opts.sshBinary ?? 'ssh', args, {
+      timeout: opts.timeoutMs ?? 8000, maxBuffer: 1024 * 1024, encoding: 'buffer', env: opts.env,
+    });
+    return { exitCode: res.exitCode ?? 0, stderr: toUtf8String(res.stderr) };
+  } catch (err) {
+    const e = err as Error & { stderr?: Buffer | string };
+    return { exitCode: 1, stderr: toUtf8String(e.stderr) || e.message };
+  }
+}
+
+/**
  * Cleanly terminate the multiplexed SSH ControlMaster process using `ssh -O exit`.
  */
 export async function closeControlMaster(

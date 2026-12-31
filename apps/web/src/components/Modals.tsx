@@ -11,7 +11,7 @@ import {
 } from '@relay/shared';
 import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
-import { DiffBlock } from './Inspector';
+import { DiffBlock } from './DiffBlock';
 import { FilePreview } from './FilePreview';
 import {
   AGENT_META,
