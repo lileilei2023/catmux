@@ -1,7 +1,7 @@
 // What a run did, read from its own log on demand. Three formats: a Claude
 // transcript, `codex exec --json`, and the plain output of a command.
 
-import type { Run, RunLogEntry, RunLogResponse } from '@relay/shared';
+import type { Run, RunLogEntry, RunLogResponse, StrayMessage } from '@relay/shared';
 import type { HostExec } from './detached.js';
 import { linesFunction, pathWord } from './transcript-files.js';
 
@@ -66,9 +66,44 @@ function incoming(raw: string, record: Json): RunLogEntry[] {
   return text ? [{ kind: 'task', text: cut(text, TEXT_LIMIT) }] : [];
 }
 
+/** Who wrote a message that came in while the subagent worked, as Claude Code records it (older versions: humanTurn only). */
+const originOf = (value: Json): string => (isRecord(value.origin) ? str(value.origin.kind) : value.humanTurn === true ? 'human' : '');
+
+/**
+ * Text that came in while the subagent worked, without what Claude Code puts
+ * around it: "The user sent a new message while you were working:", the note
+ * after it, and the marks around pasted text.
+ */
+export function arrivedText(raw: string): string {
+  return raw
+    .replace(/^The (?:user|coordinator) sent a (?:new )?message while you were working:\n/, '')
+    .replace(/\n+This is how Claude Code surfaces messages[\s\S]*$/, '')
+    .replace(/<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">/g, '$1')
+    .trim();
+}
+
+/** A message from the person at the terminal, or from the chat, that came in while the subagent worked. */
+function arrived(record: Json, text: string, origin: string): RunLogEntry[] {
+  const at = Date.parse(str(record.timestamp)) || undefined;
+  const said = arrivedText(text);
+  if (!said) return [];
+  if (origin === 'human') return [{ kind: 'task', text: cut(said, TEXT_LIMIT), at, stray: true }];
+  if (origin === 'coordinator') return [{ kind: 'task', text: cut(said, TEXT_LIMIT), at }];
+  return incoming(said, record).map((entry) => ({ ...entry, at }));
+}
+
 export function claudeEntries(record: Json): RunLogEntry[] {
+  const attachment = record.attachment;
+  if (record.type === 'attachment' && isRecord(attachment) && attachment.type === 'queued_command') {
+    return arrived({ ...record, timestamp: record.timestamp ?? attachment.timestamp }, str(attachment.prompt), originOf(attachment));
+  }
   const message = record.message;
-  if (!isRecord(message) || record.isMeta === true || (record.type !== 'assistant' && record.type !== 'user')) return [];
+  if (!isRecord(message) || (record.type !== 'assistant' && record.type !== 'user')) return [];
+  if (record.isMeta === true) {
+    const origin = originOf(record);
+    return record.type === 'user' && (origin === 'human' || origin === 'coordinator') && typeof message.content === 'string'
+      ? arrived(record, message.content, origin) : [];
+  }
   const at = Date.parse(str(record.timestamp)) || undefined;
   const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
   if (!Array.isArray(content)) return [];
@@ -143,32 +178,74 @@ export function wholeBytes(bytes: Buffer, final: boolean): number {
   return bytes.length;
 }
 
-/** null when the file is gone. */
-export async function readRunLog(exec: HostExec, run: Pick<Run, 'log_ref' | 'status'>, after: number): Promise<RunLogResponse | null> {
+/** null when the file is gone. A transcript can be read up to `before`, e.g. the next message of the user's. */
+export async function readRunLog(exec: HostExec, run: Pick<Run, 'log_ref' | 'status'>, after: number, before?: number): Promise<RunLogResponse | null> {
   const over = run.status !== 'running' && run.status !== 'waiting';
   if (!run.log_ref) return { entries: [], next: 0, done: over };
   const file = pathWord(run.log_ref);
   const from = Math.max(0, Math.floor(after) || 0);
   const transcript = run.log_ref.endsWith('.jsonl');
-  const res = await exec(`${linesFunction(['assistant', 'user'], MAX_BYTES)}
+  const end = transcript && before && before > from ? before : null;
+  if (end === null && before && before <= from) return { entries: [], next: from, done: true };
+  const res = await exec(`${linesFunction(['assistant', 'user', 'queued_command'], MAX_BYTES)}
 f=${file}; [ -f "$f" ] || { echo gone; exit 0; }
 echo "size $(($(wc -c < "$f")))"
-${transcript ? `lines "$f" ${from}` : `tail -c +${from + 1} "$f" | head -c ${MAX_BYTES} | base64`}`);
+${transcript ? `lines "$f" ${from}${end ? ` ${end - from}` : ''}` : `tail -c +${from + 1} "$f" | head -c ${MAX_BYTES} | base64`}`);
   if (res.exitCode !== 0) throw new Error(res.stderr.trim() || '读不到执行机上的日志');
   const [head, ...rest] = res.stdout.split('\n');
   if (head === 'gone') return null;
   const size = Number(head.slice(5));
   if (transcript) {
-    const end = rest.find((l) => l.startsWith('@E '));
-    if (!end) throw new Error('读不到执行机上的日志');
-    const next = from + Number(end.slice(3));
-    const entries = rest.flatMap((l) => { const r = parse(l); return r ? claudeEntries(r) : []; });
+    const read = rest.find((l) => l.startsWith('@E '));
+    if (!read) throw new Error('读不到执行机上的日志');
+    const next = from + Number(read.slice(3));
+    const entries = dropRepeats(rest.flatMap((l) => { const r = parse(l); return r ? claudeEntries(r) : []; }));
     // A line cut short by a crash stays unread for good; more than that means there is another page.
-    return { entries, next, done: over && (next >= size || next === from) };
+    return { entries, next, done: (end !== null && next >= end) || (over && (next >= size || next === from)) };
   }
   const bytes = Buffer.from(rest.join(''), 'base64');
   const last = over && from + bytes.length >= size;
   const used = wholeBytes(bytes, last);
   const next = last ? from + bytes.length : from + used;
   return { entries: used > 0 ? plainEntries(bytes.subarray(0, used).toString('utf8')) : [], next, done: over && next >= size };
+}
+
+/** Claude Code can record a message twice: queued while the subagent works, then as it takes it in. */
+function dropRepeats(entries: RunLogEntry[]): RunLogEntry[] {
+  return entries.filter((entry, i) => !entry.stray || !entries.slice(Math.max(0, i - 40), i)
+    .some((e) => e.stray && e.text === entry.text && Math.abs((e.at ?? 0) - (entry.at ?? 0)) < 10 * 60_000));
+}
+
+const STRAY_LINE_LIMIT = 256 * 1024;
+
+/**
+ * Messages for the chat that reached one of its subagents instead: Claude Code
+ * marks what the person at the terminal sent as coming from a human. One
+ * command reads all the transcripts; only those lines leave the executor.
+ */
+export async function findStrays(exec: HostExec, runs: Array<Pick<Run, 'id' | 'log_ref'>>): Promise<StrayMessage[]> {
+  const files = runs.filter((r) => r.log_ref?.endsWith('.jsonl') && /^[\w-]+$/.test(r.id));
+  if (!files.length) return [];
+  const res = await exec(files.map((r) => `f=${pathWord(r.log_ref!)}; [ -f "$f" ] && { echo "@F ${r.id}"; LC_ALL=C awk -v max=${STRAY_LINE_LIMIT} '
+(index($0, "\\"kind\\":\\"human\\"") || index($0, "\\"humanTurn\\":true")) && length($0) < max { print "@O " n; print }
+{ n += length($0) + 1 }' "$f"; }`).join('\n') + '\ntrue');
+  if (res.exitCode !== 0) throw new Error(res.stderr.trim() || '读不到执行机上的子代理记录');
+  const strays: StrayMessage[] = [];
+  for (const part of res.stdout.split(/^@F /m).slice(1)) {
+    const [runId, ...lines] = part.split('\n');
+    const found: StrayMessage[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!lines[i].startsWith('@O ')) continue;
+      const record = parse(lines[i + 1] ?? '');
+      if (!record) continue;
+      const offset = Number(lines[i].slice(3));
+      for (const entry of claudeEntries(record)) {
+        if (!entry.stray) continue;
+        const known = found.some((f) => f.text === entry.text && Math.abs((f.at ?? 0) - (entry.at ?? 0)) < 10 * 60_000);
+        if (!known) found.push({ runId: runId.trim(), text: entry.text, at: entry.at ?? null, offset });
+      }
+    }
+    strays.push(...found);
+  }
+  return strays.sort((a, b) => (a.at ?? 0) - (b.at ?? 0));
 }

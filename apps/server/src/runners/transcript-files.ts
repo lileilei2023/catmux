@@ -25,13 +25,14 @@ export function plainExec(host: RemoteHost | null, ssh?: ExecRemoteCommandOption
 }
 
 /**
- * Shell function `lines FILE OFFSET`: prints the complete JSON lines after
- * OFFSET whose type is wanted, then "@E <bytes read>". Transcripts are mostly
- * request snapshots, which never leave the executor this way. The appended "."
- * marks a line still being written: the last record is always left for later.
+ * Shell function `lines FILE OFFSET [LENGTH]`: prints the complete JSON lines
+ * after OFFSET (and within LENGTH bytes) whose type is wanted, then "@E <bytes
+ * read>". Transcripts are mostly request snapshots, which never leave the
+ * executor this way. The appended "." marks a line still being written: the
+ * last record is always left for later.
  */
 export function linesFunction(types: string[], maxBytes: number): string {
-  return `lines() { tail -c +$(($2+1)) "$1" | { cat; printf .; } | LC_ALL=C awk -v max=${maxBytes} '
+  return `lines() { tail -c +$(($2+1)) "$1" | { if [ -n "$3" ]; then head -c "$3"; else cat; fi; printf .; } | LC_ALL=C awk -v max=${maxBytes} '
 NR > 1 { n += length(line) + 1
   if (line ~ /"type": *"(${types.join('|')})"/) { print line; out += length(line); if (out > max) exit } }
 { line = $0 }
