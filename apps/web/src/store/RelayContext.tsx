@@ -42,6 +42,7 @@ import type {
   UpdateSessionRequest,
   FlowMode,
 } from '@relay/shared';
+import { readTerminalPreference, saveTerminalPreference } from '../utils/terminal-preference';
 import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
@@ -333,8 +334,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     () => typeof window !== 'undefined' && window.innerWidth <= 1060,
   );
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
-  // The terminal stays shut until opened by hand, and only for the chat it was opened in.
-  const [terminalFor, setTerminalFor] = useState<string | null>(null);
+  const [, renderTerminalPreference] = useState(0);
+  const terminalChoices = useRef(new Map<string, boolean>());
 
   // Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -665,17 +666,17 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     };
   }, [activeProjectId]);
 
-  const terminalOpen = !!activeSessionId && terminalFor === activeSessionId;
-  const terminalOpenRef = useRef(terminalOpen);
-  terminalOpenRef.current = terminalOpen;
+  const terminalChoice = useCallback((id: string) => terminalChoices.current.get(id) ??
+    readTerminalPreference(window.localStorage, id), []);
+  const terminalOpen = !!activeSessionId && terminalChoice(activeSessionId);
   const setTerminalOpen = useCallback((v: boolean | ((p: boolean) => boolean), sessionId?: string) => {
-    const open = typeof v === 'function' ? v(terminalOpenRef.current) : v;
-    setTerminalFor(open ? sessionId ?? activeSessionIdRef.current : null);
-  }, []);
-  // Another chat starts with its terminal shut.
-  useEffect(() => {
-    setTerminalFor((f) => (f === activeSessionId ? f : null));
-  }, [activeSessionId]);
+    const id = sessionId ?? activeSessionIdRef.current;
+    if (!id) return;
+    const open = typeof v === 'function' ? v(terminalChoice(id)) : v;
+    terminalChoices.current.set(id, open);
+    saveTerminalPreference(window.localStorage, id, open);
+    renderTerminalPreference(n => n + 1);
+  }, [terminalChoice]);
 
   // Silent resync after SSE disconnect -> reconnect
   const prevSseStatusRef = useRef<SseConnectionState>(sseStatus);
