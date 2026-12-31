@@ -170,7 +170,8 @@ interface RelayContextValue {
   inspectorTab: InspectorTab;
   setInspectorTab: (tab: InspectorTab) => void;
   terminalOpen: boolean;
-  setTerminalOpen: (v: boolean | ((p: boolean) => boolean)) => void;
+  /** Opens or closes the terminal of a chat: the active one unless sessionId names another. */
+  setTerminalOpen: (v: boolean | ((p: boolean) => boolean), sessionId?: string) => void;
 
   // Modals
   projectModalOpen: boolean;
@@ -306,7 +307,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     () => typeof window !== 'undefined' && window.innerWidth <= 1060,
   );
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
-  const [terminalOpen, setTerminalOpen] = useState(false);
+  // The terminal stays shut until opened by hand, and only for the chat it was opened in.
+  const [terminalFor, setTerminalFor] = useState<string | null>(null);
 
   // Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -594,21 +596,17 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     };
   }, [activeProjectId]);
 
-  // Auto-open TerminalDrawer when switching to a native non-Claude agent session
-  const lastAutoOpenedSessionIdRef = useRef<string | null>(null);
+  const terminalOpen = !!activeSessionId && terminalFor === activeSessionId;
+  const terminalOpenRef = useRef(terminalOpen);
+  terminalOpenRef.current = terminalOpen;
+  const setTerminalOpen = useCallback((v: boolean | ((p: boolean) => boolean), sessionId?: string) => {
+    const open = typeof v === 'function' ? v(terminalOpenRef.current) : v;
+    setTerminalFor(open ? sessionId ?? activeSessionIdRef.current : null);
+  }, []);
+  // Another chat starts with its terminal shut.
   useEffect(() => {
-    if (!activeSessionId) {
-      lastAutoOpenedSessionIdRef.current = null;
-      return;
-    }
-    const sess = sessions.find((s) => s.id === activeSessionId);
-    if (!sess) return;
-    if (lastAutoOpenedSessionIdRef.current === sess.id) return;
-    lastAutoOpenedSessionIdRef.current = sess.id;
-    if (sess.runner_mode === 'native' && sess.agent_cli && sess.agent_cli !== 'claude') {
-      setTerminalOpen(true);
-    }
-  }, [activeSessionId, sessions]);
+    setTerminalFor((f) => (f === activeSessionId ? f : null));
+  }, [activeSessionId]);
 
   // Silent resync after SSE disconnect -> reconnect
   const prevSseStatusRef = useRef<SseConnectionState>(sseStatus);
