@@ -9,6 +9,7 @@ import { AgyTranscriptParser, agyIdFromPath, agyLocateScript, agyRecords } from 
 import { parseCodexLocate } from '../runners/codex-transcript.js';
 import { createNativeCliObserverRunner, type NativeCliObserverRunner } from '../runners/native/index.js';
 import { shellExec, type TmuxOptions } from '../runners/tmux.js';
+import { parseMenu } from '../runners/terminal-menu.js';
 
 const FAKE_AGY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'helpers', 'fake-agy.mjs');
 const temps: string[] = [];
@@ -73,6 +74,36 @@ describe('Antigravity record parser', () => {
     expect(run([step({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'ERROR' })]).turns).toEqual(['error']);
     expect(run([step({ step_index: 1, type: 'PLANNER_RESPONSE', thinking: '想' })]).turns).toEqual([]);
     expect(run([step({ step_index: 1, type: 'ERROR_MESSAGE', source: 'SYSTEM', content: 'quota' })]).events[0].payload).toMatchObject({ code: 'agy_error', message: expect.stringContaining('quota') });
+  });
+
+  it('does not use failed or interrupted planner content as a reply or a tool launch', () => {
+    const { events, turns, parser } = run([
+      step({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: asked('改颜色') }),
+      step({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_ERROR', content: 'unfinished reply',
+        error: 'network failure', tool_calls: [{ name: 'run_command' }] }),
+      step({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: asked('再试') }),
+      step({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'INTERRUPTED', content: 'partial reply' }),
+    ]);
+    expect(events.map(e => e.kind)).toEqual(['user', 'user']);
+    expect(turns).toEqual(['start', 'error', 'start', 'aborted']);
+    expect(parser.turnActive).toBe(false);
+  });
+
+  it('does not infer an approval or a completed turn from a waiting record or an unclassified error notice', () => {
+    const { events, turns, parser } = run([
+      step({ step_index: 0, type: 'USER_INPUT', content: asked('改颜色') }),
+      step({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'WAITING' }),
+      step({ step_index: 2, type: 'ERROR_MESSAGE', source: 'SYSTEM', content: 'retrying' }),
+      step({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'UNKNOWN', content: 'still working' }),
+    ]);
+    expect(events.map(e => e.kind)).toEqual(['user', 'system', 'assistant']);
+    expect(events[2].payload).not.toHaveProperty('stopReason');
+    expect(turns).toEqual(['start']);
+    expect(parser.turnActive).toBe(true);
+    // A recognizable terminal menu is a separate signal; a printed list isn't it.
+    const options = ['Allow command?', '› 1. Allow once', '  2. Deny'];
+    expect(parseMenu(options)).toBeNull();
+    expect(parseMenu([...options, 'Enter to select'])?.options.map(o => o.label)).toEqual(['Allow once', 'Deny']);
   });
 });
 
@@ -187,4 +218,27 @@ describe('the native runner with Antigravity', () => {
       try { execFileSync('tmux', ['-L', tmux.socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* gone already */ }
     }
   }, 60_000);
+
+  it('shows recorded failure and interruption without treating them as final answers or a lost CLI', async () => {
+    const home = tempDir('relay-agy-home-');
+    const r = runner(home);
+    const a = chat();
+    await r.start({ sessionId: 'ga', cwd: home, agentCli: 'agy', prompt: 'hello' }, a.cb);
+    await waitFor(() => a.ids.length > 0 && a.statuses.at(-1) === 'idle');
+    const log = path.join(home, 'brain', a.ids[0], '.system_generated', 'logs', 'transcript_full.jsonl');
+    const append = (index: number, status: string) => fs.appendFileSync(log, [
+      step({ step_index: index, type: 'USER_INPUT', content: asked(`turn ${index}`) }),
+      step({ step_index: index + 1, type: 'PLANNER_RESPONSE', status, content: `status ${status}`, tool_calls: [{ name: 'run_command' }] }),
+      '',
+    ].join('\n'));
+    append(20, 'ERROR');
+    await waitFor(() => a.events.some(e => e.payload.code === 'agy_turn_error'));
+    expect(a.statuses.at(-1)).toBe('idle');
+    append(30, 'INTERRUPTED');
+    await waitFor(() => a.events.some(e => e.payload.code === 'agy_turn_aborted'));
+    expect(a.statuses.at(-1)).toBe('idle');
+    expect(a.said('assistant')).toEqual(['done: hello']);
+    await r.sendMessage('ga', 'continue');
+    await waitFor(() => a.said('assistant').includes('done: continue'));
+  }, 30_000);
 });

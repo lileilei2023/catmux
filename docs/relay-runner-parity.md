@@ -24,3 +24,20 @@ npm --workspace=@relay/server test -- agents-flow codex-transcript conversation-
 - `agents-flow` 跨三执行器检查发送参数、plan 去重和 report 上车；Codex 记录回放检查进度 → 中断/错误 → 仍未上车 → 显式回报上车。
 - `codex-transcript` 包含终端菜单样本、伪 CLI 的本机 PTY/tmux 与 SSH、停止回合、进程退出、续接和回显去重。
 - `codex-exec` 与 `codex-lane` 用独立 job、临时 Git worktree 与可控结果检查故障、续跑、用量和回报。
+
+## Antigravity：交互会话
+
+| 场景 | 相对 Claude 的证据与边界 |
+| --- | --- |
+| 发消息 | 同样从终端输入；按已知会话 ID 或与发出消息唯一匹配的 `USER_INPUT` 找记录，无法匹配不猜；PTY 替身覆盖多行发送和 resume |
+| 工具运行 | 完成的 planner 步骤给出调用，随后步骤给出结果；样本中没有关联 ID，结果只能按记录顺序配对，不能承诺并行乱序时正确对应；未完成步骤不等同有结果 |
+| 权限等待 | 与 Claude 的权限 hook 不同，已验证的 transcript 字段没有可靠的审批信号。Relay 只在终端呈现可识别的交互菜单时识别选项；覆盖通用菜单识别，不把等待或一段文本当审批实测 |
+| 完成、失败、中断 | 无独立回合结束标记；用成功状态下非空、无工具的 planner 答复判断结束。`ERROR`/`FAILED` 与 `CANCELED`/`INTERRUPTED` 显式结束当前回合；孤立的 `ERROR_MESSAGE` 只作通知，不能判定无法恢复。CLI 进程退出另由 PTY/tmux 跟踪 |
+| 重连 | 测试真实 tmux detach/reattach 和按会话 ID resume，不重复显示已有答复 |
+| Relay 回报 | 与 Claude 使用同一 plan/report 处理链；替身经过真实 runner 验证 plan 去重，共享流程测试验证 report 上车 |
+
+**确认的 Relay 回归**：带文本的失败步骤曾被标为正常最终答复；带拟调用的失败步骤还会被标为工具开始。失败和中断现在只发对应的结束通知，不把失败内容或拟调用当作结果。未验证的原生权限界面、乱序关联和缺少明确结束信号的场景不推断。
+
+```sh
+npm --workspace=@relay/server test -- agy-transcript agents-flow context-and-permissions
+```
