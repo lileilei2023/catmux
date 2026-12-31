@@ -332,7 +332,7 @@ describe('the native runner with Codex', () => {
       expect(b.events.filter((e) => e.kind === 'assistant' || e.kind === 'user')).toEqual([]);
       expect(b.ids).toEqual(a.ids);
     } finally {
-      try { execFileSync('tmux', ['-L', tmux.socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ }
+      endTmux(tmux.socket);
     }
   }, 60_000);
 
@@ -373,7 +373,7 @@ describe('the native runner with Codex', () => {
       expect(b.statuses).toEqual(['idle']);
       expect(b.events.filter((e) => e.kind !== 'system')).toEqual([]);
     } finally {
-      try { execFileSync('tmux', ['-L', tmux.socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ }
+      endTmux(tmux.socket);
     }
   }, 60_000);
 
@@ -433,7 +433,7 @@ describe('the SSH runner with Codex', () => {
       expect(events.filter((e) => e.kind === 'user').map((e) => e.payload.text)).toEqual(['over ssh']);
       expect(fs.readdirSync(path.join(home, 'sessions/2026/12/30'))).toEqual([expect.stringContaining(ids[0])]);
     } finally {
-      if (tmux) try { execFileSync('tmux', ['-L', tmux.socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ }
+      if (tmux) endTmux(tmux.socket);
     }
   }, 40_000);
 
@@ -462,6 +462,12 @@ describe('the SSH runner with Codex', () => {
     expect(statuses).not.toContain('interrupted');
   }, 40_000);
 });
+
+/** Ends a test's tmux server and removes its socket file. */
+function endTmux(socket: string): void {
+  try { execFileSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ }
+  fs.rmSync(path.join(process.env.TMUX_TMPDIR || '/tmp', `tmux-${process.getuid?.() ?? 0}`, socket), { force: true });
+}
 
 function hasTmux(): boolean {
   try {
