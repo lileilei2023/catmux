@@ -80,6 +80,14 @@ export class DepartError extends Error {
   constructor(public readonly problems: string[]) { super(problems.join('；')); }
 }
 
+/** Whoever is not aboard by now takes the next one. */
+export function leaveBehind(e: FlowEngine, train: Train): void {
+  for (const task of e.pendingLanes(train)) {
+    e.setTask(task.id, { train_id: null });
+    for (const x of e.laneItems(task)) e.setItem(x.id, { train_id: null });
+  }
+}
+
 /** The one click a train waits for; also the answer to every card a train raises. */
 export async function depart(e: FlowEngine, trainId: string, answer?: 'done' | 'again'): Promise<Train> {
   const train = e.db.getTrain(trainId);
@@ -98,11 +106,8 @@ export async function depart(e: FlowEngine, trainId: string, answer?: 'done' | '
   const { problems } = await departure(e, train);
   if (problems.length) throw new DepartError(problems);
 
-  // Whoever is not aboard by now takes the next one.
-  for (const task of e.pendingLanes(train)) {
-    e.setTask(task.id, { train_id: null });
-    for (const x of e.laneItems(task)) e.setItem(x.id, { train_id: null });
-  }
+  leaveBehind(e, train);
+  if (train.due_at) e.setTrain(train.id, { due_at: null });
   if (!train.merged_sha) e.setTrain(train.id, { status: 'verifying' });
   const runs = e.store.listRuns({ trainId: train.id }).filter((x) => x.block === 'confirm');
   const open = runs.find((x) => x.status === 'waiting');

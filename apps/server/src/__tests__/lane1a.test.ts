@@ -78,6 +78,8 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
       expect(tables).toEqual([
         'agent_limits',
         'artifacts',
+        'departure_runs',
+        'departures',
         'events',
         'items',
         'needs_you',

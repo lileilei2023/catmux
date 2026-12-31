@@ -1,8 +1,9 @@
 // What Relay does by the clock, without a model: it looks at the issues of
-// projects that want it, and at what the pool's priorities ask for. What was
-// done is written down, so a restart neither repeats nor forgets it.
+// projects that want it, at what the pool's priorities ask for, and at the
+// times trains leave. What was done is written down, so a restart neither repeats nor forgets it.
 
 import type { RouteContext } from '../routes/context.js';
+import { departOnTime } from './departures.js';
 import { lastSync, syncIssues } from './issues.js';
 import { applyRules, runQueued } from './rules.js';
 
@@ -60,6 +61,8 @@ export class Automation {
 
   private async round(now: number): Promise<void> {
     const e = this.engine;
+    // First, so that a slow look at GitHub does not make a train late.
+    departOnTime(e, now);
     for (const project of e.db.listProjects()) {
       if (e.stopped) return;
       const { issueSync, issueSyncMinutes } = project.config;

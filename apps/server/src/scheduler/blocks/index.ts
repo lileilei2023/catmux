@@ -22,6 +22,8 @@ const confirm: TrainBlock = async (e, { project, train }) => {
       detail: `${held.length ? `P00 没有自动上线：${held.join('；')}。` : ''}${lanes.length} 条 lane${command ? `，会运行：${command}` : ''}`,
     });
   }
+  // The timetable has done its part; from here on it is the user's train again.
+  if (train.due_at) e.setTrain(train.id, { due_at: null });
   return { do: 'wait' };
 };
 

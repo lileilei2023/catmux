@@ -7,6 +7,8 @@ import {
   BUILTIN_PIPELINES,
   DEFAULT_PRIORITY,
   pipelineIdForTemplate,
+  type DepartureRun,
+  type DepartureTime,
   type Item,
   type Pipeline,
   type PipelineDraft,
@@ -123,8 +125,8 @@ export class FlowStore {
     this.patch('tasks', taskId, ['batch_id', 'lane_key', 'block_index'], patch as Row, true);
   }
 
-  setTrain(trainId: string, patch: Partial<Pick<Train, 'block_index' | 'merged_sha' | 'released_at' | 'express'>>): void {
-    this.patch('trains', trainId, ['block_index', 'merged_sha', 'released_at', 'express'], patch as Row, true);
+  setTrain(trainId: string, patch: Partial<Pick<Train, 'block_index' | 'merged_sha' | 'released_at' | 'express' | 'due_at'>>): void {
+    this.patch('trains', trainId, ['block_index', 'merged_sha', 'released_at', 'express', 'due_at'], patch as Row, true);
   }
 
   // ---- Items ----
@@ -231,6 +233,38 @@ export class FlowStore {
     return this.getRun(id);
   }
 
+  // ---- Departure times ----
+
+  listDepartures(projectId?: string): DepartureTime[] {
+    return this.rows<Row>(`SELECT * FROM departures ${projectId ? 'WHERE project_id = ?' : ''} ORDER BY created_at, rowid`, projectId ? [projectId] : [])
+      .map((x) => ({ ...x, enabled: Boolean(x.enabled) }) as unknown as DepartureTime);
+  }
+
+  getDeparture(id: string): DepartureTime | null { return this.listDepartures().find((x) => x.id === id) ?? null; }
+
+  createDeparture(input: Omit<DepartureTime, 'id' | 'created_at'>): DepartureTime {
+    const id = newId('dep');
+    this.db.prepare('INSERT INTO departures (id, project_id, cron_expr, timezone, missed_policy, enabled, next_run_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, input.project_id, input.cron_expr, input.timezone, input.missed_policy, Number(input.enabled), input.next_run_at, Date.now());
+    return this.getDeparture(id)!;
+  }
+
+  updateDeparture(id: string, patch: Partial<DepartureTime>): DepartureTime | null {
+    this.patch('departures', id, ['cron_expr', 'timezone', 'missed_policy', 'enabled', 'next_run_at'], patch as Row, false);
+    return this.getDeparture(id);
+  }
+
+  deleteDeparture(id: string): void { this.db.prepare('DELETE FROM departures WHERE id = ?').run(id); }
+
+  addDepartureRun(x: Omit<DepartureRun, 'id'>): void {
+    this.db.prepare('INSERT INTO departure_runs (departure_id, project_id, due_at, at, outcome, train_id, note) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(x.departure_id, x.project_id, x.due_at, x.at, x.outcome, x.train_id, x.note);
+  }
+
+  listDepartureRuns(projectId: string, limit: number): DepartureRun[] {
+    return this.rows<DepartureRun>('SELECT * FROM departure_runs WHERE project_id = ? ORDER BY id DESC LIMIT ?', [projectId, limit]);
+  }
+
   // ---- What is remembered about a project ----
 
   getState<T>(projectId: string, key: string): T | null {
@@ -280,7 +314,7 @@ export class FlowStore {
   }
 
   deleteProject(projectId: string): void {
-    for (const table of ['items', 'pull_requests', 'runs', 'pipelines', 'project_state']) {
+    for (const table of ['items', 'pull_requests', 'runs', 'pipelines', 'project_state', 'departures', 'departure_runs']) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
     }
   }

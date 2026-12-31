@@ -24,7 +24,7 @@ function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | 
       if (train.status === 'open' && others) return `已上车，还有 ${others} 条 lane 没做完`;
       const block = train.block_index != null ? e.trainBlocks(train)[train.block_index] : undefined;
       if (block?.kind === 'custom') return `正在跑「${blockLabel(block)}」`;
-      return (block?.kind === 'confirm' && train.merged_sha ? '已合进主干，等你确认发布' : block && TRAIN_STEP[block.kind]) || '已上车';
+      return (block?.kind === 'confirm' && train.merged_sha ? '已合进主干，等你确认发布' : block && TRAIN_STEP[block.kind]) || (e.waitsForTime(train) ? '已上车，等发车时间' : '已上车');
     }
     const pr = r.prs.find((x) => x.task_id === item.task_id && x.kind === 'lane');
     return pr?.remote_number ? `等你合并 PR #${pr.remote_number}` : item.note ?? '改好了，等你看';

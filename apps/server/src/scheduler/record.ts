@@ -83,6 +83,7 @@ function phaseOf(e: FlowEngine, train: Train, lanes: TrainLane[], over: boolean,
   const leaving = train.status === 'verifying' || Boolean(train.merged_sha);
   if (building && !leaving) return { phase: 'boarding', step: `还有 ${building} 条 lane 没做完` };
   if (!lanes.some((x) => x.state === 'aboard')) return { phase: lanes.length ? 'stuck' : 'boarding', step: lanes.length ? 'lane 都停下了' : '还没有东西上车' };
+  if (e.waitsForTime(train)) return { phase: 'boarding', step: '做完了，等发车时间' };
   const block = train.block_index != null ? e.trainBlocks(train)[train.block_index] : undefined;
   return { phase: 'moving', step: (block && (block.kind === 'custom' ? `正在跑「${blockLabel(block)}」` : MOVING[block.kind])) ?? '准备发车' };
 }
@@ -111,9 +112,11 @@ export function trainView(e: FlowEngine, train: Train): TrainView {
     if (train.ci_status === 'fail') cautions.push({ level: 'warn', text: '班车 PR 的 CI 没通过' });
     const owed = [e.trainPullRequest(train), ...lanes.map((x) => x.pull_request)].find((x) => x?.sync_error);
     if (owed) cautions.push({ level: 'warn', text: `没同步到 GitHub：${owed.sync_error}`.slice(0, 160) });
-    cautions.push(...pipelineCautions(pipeline, { hasChecks: configuredChecks(project), releaseCmd: project.config.releaseCmd, branch: train.base_branch }));
+    cautions.push(...pipelineCautions(pipeline, { hasChecks: configuredChecks(project), releaseCmd: project.config.releaseCmd, branch: train.base_branch,
+      timed: e.store.listDepartures(project.id).some((x) => x.enabled) }));
   }
-  return { train, ...phaseOf(e, train, lanes, over, card), pipeline: pipeline.name, stages, lanes, cautions, waiting_since: card?.created_at ?? null };
+  return { train, ...phaseOf(e, train, lanes, over, card), pipeline: pipeline.name, stages, lanes, cautions, waiting_since: card?.created_at ?? null,
+    timed: !over && !card && aboard.length > 0 && e.waitsForTime(train) };
 }
 
 /** Which projects a pipeline is chosen for, and how the last lanes and trains that started with it went. */

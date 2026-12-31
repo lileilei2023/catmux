@@ -260,6 +260,27 @@ CREATE TABLE IF NOT EXISTS project_state (
   updated_at          INTEGER NOT NULL,
   PRIMARY KEY (project_id, key)
 );
+-- When trains leave by themselves. Not a kind of schedule: those start work, and need an API key.
+CREATE TABLE IF NOT EXISTS departures (
+  id                  TEXT PRIMARY KEY,
+  project_id          TEXT NOT NULL,
+  cron_expr           TEXT NOT NULL,
+  timezone            TEXT NOT NULL,
+  missed_policy       TEXT NOT NULL DEFAULT 'skip',
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  next_run_at         INTEGER,
+  created_at          INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS departure_runs (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  departure_id        TEXT NOT NULL,
+  project_id          TEXT NOT NULL,
+  due_at              INTEGER NOT NULL,
+  at                  INTEGER NOT NULL,
+  outcome             TEXT NOT NULL,
+  train_id            TEXT,
+  note                TEXT
+);
 -- Newest known limits of the account behind a CLI. host_id is '' for this machine.
 CREATE TABLE IF NOT EXISTS agent_limits (
   host_id             TEXT NOT NULL,

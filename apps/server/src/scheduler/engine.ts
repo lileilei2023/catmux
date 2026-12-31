@@ -393,6 +393,12 @@ export class FlowEngine {
   /** Lanes that will still board this train if nobody lets it go. */
   pendingLanes(train: Train): Task[] { return this.lanesOf(train).filter((x) => x.block_index != null && LIVE.has(x.status)); }
 
+  /** It would leave by itself, but not before the time its project has set. */
+  waitsForTime(train: Train): boolean {
+    return !train.express && !train.due_at && train.status !== 'verifying' && !train.merged_sha && this.store.listDepartures(train.project_id).some((x) => x.enabled)
+      && !this.trainBlocks(train).some((x) => x.kind === 'confirm');
+  }
+
   takesLanes(train: Train): boolean { return (train.status === 'open' || train.status === 'pr_open') && !train.merged_sha; }
 
   lanePullRequest(task: Task): PullRequest | null { return this.store.listPullRequests({ taskId: task.id }).find((x) => x.kind === 'lane') ?? null; }
@@ -512,8 +518,9 @@ export class FlowEngine {
       if (!train || this.trainOver(train)) return;
       const project = this.project(train.project_id);
       const confirmed = this.store.listRuns({ trainId, status: 'passed' }).some((x) => x.block === 'confirm');
-      const leaving = train.status === 'verifying' || Boolean(train.merged_sha) || confirmed;
+      const leaving = train.status === 'verifying' || Boolean(train.merged_sha) || confirmed || Boolean(train.due_at);
       if (!leaving && (!this.aboard(train).length || this.pendingLanes(train).length)) return;
+      if (!leaving && this.waitsForTime(train)) return;
       // A stop card holds the train until someone answers it.
       if (this.cards({ trainId }).some((x) => x.payload.stopped)) return;
       if (train.block_index == null) {
@@ -533,6 +540,11 @@ export class FlowEngine {
         }
         if (train.status !== 'verifying' && train.status !== 'merged') train = this.setTrain(trainId, { status: 'verifying' });
       }
+      if (train.due_at && block.kind === 'review') {
+        this.setTrain(trainId, { due_at: null });
+        this.ask('confirm_departure', `到点了，「${train.name}」等你开始审查`, { train }, { stopped: true, detail: '这条流水线要让 AI 审查整趟车，会花 token，到点不自动做。点「重试」就审查并接着发车。' });
+        return;
+      }
       const run = block.kind === 'release' && releaseCommand(this, project, train)
         ? releaseRuns(this, train).at(-1) ?? nextAttempt(this, train) : this.openRun({ train }, block);
       const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId), run, { train });
@@ -551,7 +563,8 @@ export class FlowEngine {
         continue;
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
-      if (out.do === 'fix' && block.onFail !== 'stop' && this.failures({ train: now }, block) <= MAX_STRIKE_RETRIES &&
+      // Sent off by the timetable: nobody is there, so no agent starts to repair.
+      if (out.do === 'fix' && block.onFail !== 'stop' && !now.due_at && this.failures({ train: now }, block) <= MAX_STRIKE_RETRIES &&
           this.fixTrain(now, `修复「${now.name}」：${out.summary}`.slice(0, 200), out.text)) return;
       const stop = out.do === 'stop' ? out : undefined;
       this.ask(stop?.reason ?? 'confirm_departure', stop?.title ?? `「${now.name}」停下了：${out.summary}`.slice(0, 200), { train: now },
@@ -561,6 +574,7 @@ export class FlowEngine {
         this.withdrawConfirm(now);
         this.setTrain(trainId, { status: 'open' });
       }
+      if (now.due_at) this.setTrain(trainId, { due_at: null });
       return;
     }
   }

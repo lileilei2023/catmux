@@ -163,7 +163,7 @@ export interface Caution {
 /** What this pipeline will do that its owner may not expect. */
 export function pipelineCautions(
   p: Pick<Pipeline, 'lane' | 'train'>,
-  project: { hasChecks: boolean; releaseCmd?: string | null; branch: string },
+  project: { hasChecks: boolean; releaseCmd?: string | null; branch: string; /** Leaves by the timetable. */ timed?: boolean },
 ): Caution[] {
   const lane = p.lane.filter((x) => x.on);
   const train = p.train.filter((x) => x.on);
@@ -179,7 +179,7 @@ export function pipelineCautions(
   if (!has(train, 'confirm') && (has(train, 'merge') || command)) {
     const custom = train.filter((x) => x.kind === 'custom').map((x) => `跑「${blockLabel(x)}」`);
     const what = [...custom, has(train, 'merge') && `合进 ${project.branch}`, command && '运行发布命令'].filter(Boolean).join(' 并');
-    out.push({ level: 'warn', text: `没有「确认」，全部上车后会自动${what}，不会先问你` });
+    out.push({ level: 'warn', text: `没有「确认」，${project.timed ? '到了发车时间' : '全部上车后'}会自动${what}，不会先问你` });
   }
   const confirm = train.findIndex((x) => x.kind === 'confirm');
   const early = train.slice(0, Math.max(0, confirm)).filter((x) => x.kind === 'custom');

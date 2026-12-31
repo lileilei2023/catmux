@@ -3,7 +3,7 @@
 
 import type { BlockKind, Caution } from './pipeline.js';
 import type { ItemSource, Priority } from './pool.js';
-import type { AgentCli, Artifact, NeedsYouItem, Task, Train } from './types.js';
+import type { AgentCli, Artifact, MissedPolicy, NeedsYouItem, Task, Train } from './types.js';
 
 /** ready: merged into the train, or its pull request waits for a person. */
 export type ItemStatus = 'todo' | 'doing' | 'blocked' | 'ready' | 'done' | 'cancelled';
@@ -245,6 +245,8 @@ export interface TrainView {
   cautions: Caution[];
   /** Since when it has been waiting for a person. */
   waiting_since: number | null;
+  /** All aboard, and held until the project's next departure time. */
+  timed?: boolean;
 }
 
 export interface TrainDetail extends TrainView {
@@ -284,6 +286,38 @@ export interface HistoryResponse {
   entries: HistoryEntry[];
   /** How many match, also beyond the ones returned. */
   total: number;
+}
+
+/** When the trains of a project leave by themselves. */
+export interface DepartureTime {
+  id: string;
+  project_id: string;
+  cron_expr: string;
+  timezone: string;
+  /** What to do about a time at which Relay was not running. */
+  missed_policy: MissedPolicy;
+  enabled: boolean;
+  next_run_at: number | null;
+  created_at: number;
+}
+
+/** What became of one departure time. */
+export interface DepartureRun {
+  id: number;
+  departure_id: string;
+  project_id: string;
+  due_at: number;
+  at: number;
+  /** left: sent off. reminded: it waits for the user. skipped: nothing to take. missed: Relay was not running. */
+  outcome: 'left' | 'reminded' | 'skipped' | 'missed';
+  train_id: string | null;
+  note: string | null;
+}
+
+export interface DeparturesResponse {
+  times: DepartureTime[];
+  /** Newest first; `now` is where its train is by now. */
+  runs: Array<DepartureRun & { train_name: string | null; now: { phase: TrainPhase; step: string } | null }>;
 }
 
 /** Shown before a train leaves, so that one click is an informed one. */

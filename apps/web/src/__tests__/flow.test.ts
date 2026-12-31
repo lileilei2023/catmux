@@ -11,6 +11,7 @@ import { groupSteps, joinSubagents } from '../utils/steps';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { buildTimeline, buildTrainTimeline } from '../utils/timeline';
 import { moveTo } from '../utils/batch';
+import { cronText, fromCron, toCron } from '../utils/clock';
 import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
 
@@ -183,6 +184,17 @@ describe('the pool', () => {
     expect(ids(filterPool(list, { priority: 'P0', source: null }))).toEqual(['i4', 'i2']);
     expect(ids(filterPool(list, { priority: 'P0', source: 'chat' }))).toEqual(['i2']);
     expect(ids(filterPool(list, { priority: 'P1', source: null }))).toEqual([]);
+  });
+});
+
+describe('departure times', () => {
+  it('writes a time of day as cron and reads it back', () => {
+    expect(toCron({ days: '1-5', time: '09:05' })).toBe('5 9 * * 1-5');
+    expect(fromCron('5 9 * * 1-5')).toEqual({ days: '1-5', time: '09:05' });
+    expect(cronText('0 18 * * 0')).toBe('每周日 18:00');
+    expect(fromCron('0 */2 * * *')).toBeNull();
+    expect(fromCron('99 9 * * *')).toBeNull();
+    expect(cronText('0 9 1 * *')).toBe('0 9 1 * *');
   });
 });
 

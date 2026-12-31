@@ -15,6 +15,7 @@ import type { VerificationGateInput } from './gate/index.js';
 import type { CommandRunner, GhExecFn } from './git/index.js';
 import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerDepartureRoutes } from './routes/departures.js';
 import { registerFlowRoutes } from './routes/flow.js';
 import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -288,6 +289,7 @@ export async function createRelayApp(
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
   registerFlowRoutes(app, ctx);
+  registerDepartureRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerRunRoutes(app, ctx);
   registerToolRoutes(app, ctx);

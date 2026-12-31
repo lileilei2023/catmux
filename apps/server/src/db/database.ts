@@ -184,6 +184,7 @@ function mapTrain(row: RawRow): Train {
     merged_sha: asNullableString(row.merged_sha),
     released_at: asNullableNumber(row.released_at),
     express: Boolean(row.express),
+    due_at: asNullableNumber(row.due_at),
     id: asString(row.id),
     project_id: asString(row.project_id),
     name: asString(row.name),
@@ -451,6 +452,7 @@ export class RelayDatabase {
     this.ensureColumnExists('trains', 'merged_sha', 'TEXT');
     this.ensureColumnExists('trains', 'released_at', 'INTEGER');
     this.ensureColumnExists('trains', 'express', 'INTEGER');
+    this.ensureColumnExists('trains', 'due_at', 'INTEGER');
     this.ensureColumnExists('projects', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'remote_host_id', 'TEXT');
     this.ensureColumnExists('sessions', 'agent_cli', "TEXT NOT NULL DEFAULT 'claude'");

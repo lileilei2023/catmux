@@ -330,6 +330,8 @@ export interface Train {
   released_at?: number | null;
   /** Carries one P00 lane and nothing else. */
   express?: boolean;
+  /** Set while a timetable is sending it off: nobody is there, so no agent is asked to repair anything. */
+  due_at?: number | null;
   id: string;
   project_id: string;
   name: string;

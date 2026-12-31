@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { TrainDetail as Detail, TrainLane } from '@relay/shared';
-import { getTrain } from '../api/flowApi';
+import { depart, getTrain } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
@@ -58,7 +58,7 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
 
 /** One train from its first lane to its release: where it is, what is on it, and everything that happened. */
 export function TrainDetail({ trainId, back }: { trainId: string; back: string }) {
-  const { closeDetail, flowVersion, mergeRuns, projects, needsYou } = useRelay();
+  const { closeDetail, flowVersion, mergeRuns, openPromptDialog, projects, needsYou, showToast } = useRelay();
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -97,7 +97,9 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
     <header className="detail-head">
       {backlink}
       <h2>{train.name}</h2>
-      <div className="row wrap"><span className="row state"><Icon name={phase.icon} size={16} className={phase.tone} />{detail.step}</span></div>
+      <div className="row wrap"><span className="row state"><Icon name={phase.icon} size={16} className={phase.tone} />{detail.step}</span>
+        {detail.timed && <button type="button" className="btn tiny" onClick={() => openPromptDialog({ mode: 'confirm', title: '现在就发这趟车？', confirmLabel: '发车',
+          description: '不等发车时间，按流水线检查、合并和发布。', onConfirm: async () => { try { await depart(trainId); showToast('已发车'); await load(); } catch (err) { showToast(errorText(err)); } } })}>现在就发</button>}</div>
       <p className="small">{facts}</p>
     </header>
 
