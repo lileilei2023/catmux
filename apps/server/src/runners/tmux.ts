@@ -222,6 +222,43 @@ export function reportEnd(cb: RunnerCallbacks, agentCli: AgentCli, exitCode: num
   cb.onStatus('interrupted', 'tmux session is gone');
 }
 
+/**
+ * Stops Codex's current turn when Relay types into its terminal directly: Esc,
+ * as Codex itself offers. Ctrl-C or a signal would end an idle Codex, and a
+ * second Esc opens its history. False when no turn runs, so nothing is sent.
+ */
+export function stopCodexTurn(pty: PtyProcess, running: boolean | null): boolean {
+  if (running === false) return false;
+  pty.write('\x1b');
+  return true;
+}
+
+/** Says why a Codex process ended and how to go on; the chat waits for the next message. */
+export function reportCodexEnd(cb: RunnerCallbacks, end: { exitCode: number | null; signal?: string | null }, resumable: boolean): void {
+  const goOn = resumable ? '再发消息或点终端上的「重新连接」，会接着原来的对话继续。' : '再发消息会开始一个新的 Codex 对话。';
+  const { exitCode, signal = null } = end;
+  const by = signal ?? (exitCode === 130 ? 'SIGINT' : exitCode === 143 ? 'SIGTERM' : exitCode === 137 ? 'SIGKILL' : exitCode === 129 ? 'SIGHUP' : null);
+  let status: 'done' | 'interrupted' | 'error' = 'interrupted';
+  let why: string;
+  if (exitCode === 0 && !signal) {
+    status = 'done';
+    why = 'Codex 已经退出（例如在终端里输入了 /quit）。';
+  } else if (by === 'SIGINT') {
+    why = 'Codex 进程收到中断信号（Ctrl-C）后退出了。';
+  } else if (by) {
+    why = `Codex 进程被结束了（${by}），可能是在别处被关掉，或执行机回收了它。`;
+  } else if (exitCode === null) {
+    why = 'Codex 进程已经不在了，可能执行机重启过，或在外面被结束。';
+  } else {
+    status = 'error';
+    why = `Codex 意外退出（退出码 ${exitCode}），展开终端可以看到它最后的输出。`;
+  }
+  const message = `${why}${goOn}`;
+  if (status === 'error') return cb.onStatus('error', message);
+  cb.onEvent({ kind: 'system', createdAt: Date.now(), payload: { level: 'warn', code: 'codex_exited', message } });
+  cb.onStatus(status, message);
+}
+
 function keysScript(o: TmuxOptions, sessionId: string, keys: string, onlyInMenu = false): string {
   return `${prelude(o, sessionId)}${READY}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
 ${onlyInMenu ? `ready && exit ${BUSY}\n` : ''}T send-keys -t "=$S:" ${keys}`;
@@ -317,6 +354,8 @@ export class CliLink {
   get closed(): boolean { return this.done; }
   /** Survives this connection. */
   get persistent(): boolean { return this.mode === 'tmux'; }
+  /** Relay types into the CLI's own terminal: no tmux in between. */
+  get isDirect(): boolean { return this.direct !== null; }
   /** The local terminal process, while one runs. */
   get ptyPid(): number | null { return this.pty && !this.pty.exited ? this.pty.pid ?? null : null; }
 

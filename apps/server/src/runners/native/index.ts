@@ -26,7 +26,7 @@ import type { HookRoute } from '../hook-route.js';
 import { shellQuote } from '../remote/ssh-control.js';
 import { installStatusLine, STATUS_LINE_INSTALL } from '../status-line.js';
 import {
-  CliLink, claudeResumeCommand, cliRootScript, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type ShellExec, type TmuxOptions,
+  CliLink, claudeResumeCommand, cliRootScript, endScript, posixCommand, reportCodexEnd, reportEnd, shellExec, stopCodexTurn, type LinkEnd, type ShellExec, type TmuxOptions,
 } from '../tmux.js';
 import { PtyProcess } from './pty-process.js';
 
@@ -412,7 +412,8 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         cols: input.cols,
         rows: input.rows,
         readyAfterMs: this.options.initialPromptDelayMs,
-        interruptDirect: (pty) => pty.sendInterrupt(),
+        // A signal would end Codex itself, not only its turn.
+        interruptDirect: (pty) => (agentCli === 'codex' ? stopCodexTurn(pty, managed.codex?.turnActive ?? null) : pty.sendInterrupt()),
         onConnected: () => { if (agentCli === 'claude') void this.options.hooks?.prepare(null); },
         onEnd: (end) => this.onEnd(managed, end),
       }),
@@ -427,6 +428,10 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     if (observer) void observer.pollNow().finally(() => observer.stop());
     if (codex) void codex.pollNow().finally(() => codex.stop());
     if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
+    const resumable = Boolean(managed.codex?.transcriptPath || managed.claudeSessionId);
+    if (managed.agentCli === 'codex' && (end.kind === 'terminal' || end.exitCode !== null)) {
+      return reportCodexEnd(managed.callbacks, end, resumable);
+    }
     if (end.kind === 'session') return reportEnd(managed.callbacks, managed.agentCli, end.exitCode);
     const detail =
       end.signal !== null
@@ -445,7 +450,17 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   async abort(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId);
     if (!managed) return;
+    const codexTurn = managed.agentCli === 'codex' && managed.link.isDirect ? managed.codex?.turnActive ?? null : undefined;
     await managed.link.interrupt();
+    if (codexTurn !== undefined) {
+      managed.callbacks.onEvent({
+        kind: 'system', createdAt: Date.now(),
+        payload: codexTurn === false
+          ? { level: 'info', code: 'native_abort', message: 'Codex 现在没有在回答，没有发送中断。' }
+          : { level: 'info', code: 'native_abort', message: '已请 Codex 停下当前这一轮。' },
+      });
+      return;
+    }
     const agentLabel = managed.agentCli === 'claude' ? 'Claude' : managed.agentCli;
     const sysPayload: SystemEventPayload = {
       level: 'info',

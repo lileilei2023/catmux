@@ -23,7 +23,7 @@ import { claudeSettingsArg } from '../claude-settings.js';
 import { CodexSessionObserver, codexStatusCallbacks, codexTailCommand } from '../codex-transcript.js';
 import type { HookRoute } from '../hook-route.js';
 import {
-  CliLink, claudeResumeCommand, cliRootScript, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type TmuxOptions,
+  CliLink, claudeResumeCommand, cliRootScript, endScript, reportCodexEnd, stopCodexTurn, posixCommand, reportEnd, shellExec, type LinkEnd, type TmuxOptions,
 } from '../tmux.js';
 import { PtyProcess } from '../native/pty-process.js';
 import { STATUS_LINE_INSTALL } from '../status-line.js';
@@ -532,7 +532,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
         readyAfterMs: this.options.initialPromptDelayMs,
         // Signal the remote CLI through the PTY. Killing the local ssh client
         // would turn an ordinary stop into an exit-255 transport failure.
-        interruptDirect: (pty) => pty.write(agentCli === 'claude' ? '\x1b' : '\x03'),
+        interruptDirect: (pty) => (agentCli === 'codex' ? stopCodexTurn(pty, managed.codex?.turnActive ?? null) : pty.write(agentCli === 'claude' ? '\x1b' : '\x03')),
         onConnected: () => { if (agentCli === 'claude') void this.options.hooks?.prepare(host); },
         onEnd: (end) => this.onEnd(managed, end),
       }),
@@ -547,6 +547,10 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     if (observer) void observer.pollNow().finally(() => observer.stop());
     if (codex) void codex.pollNow().finally(() => codex.stop());
     if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
+    // 255 is ssh itself: the connection, not Codex, ended; that is said below.
+    if (managed.agentCli === 'codex' && (end.kind === 'session' ? end.exitCode !== null : end.exitCode !== 255 && end.signal === null)) {
+      return reportCodexEnd(cb, end, Boolean(managed.codex?.transcriptPath || managed.claudeSessionId));
+    }
     if (end.kind === 'session') return reportEnd(cb, managed.agentCli, end.exitCode);
 
     // Red Line 3: never auto-restart or auto-redispatch a remote session on disconnect.
@@ -597,11 +601,12 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
   async abort(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId);
     if (!managed) return;
+    const codexIdle = managed.agentCli === 'codex' && managed.link.isDirect && managed.codex?.turnActive === false;
     await managed.link.interrupt();
     const agentLabel = managed.agentCli === 'claude' ? 'Claude' : managed.agentCli;
     const sysPayload: SystemEventPayload = {
       level: 'info',
-      message: `已请求停止远端 ${agentLabel} 当前回合`,
+      message: codexIdle ? '远端 Codex 现在没有在回答，没有发送中断。' : `已请求停止远端 ${agentLabel} 当前回合`,
       code: 'remote_native_abort',
       meta: {
         remoteHostId: managed.host.id,

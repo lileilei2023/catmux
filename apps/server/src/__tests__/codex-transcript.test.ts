@@ -436,6 +436,31 @@ describe('the SSH runner with Codex', () => {
       if (tmux) try { execFileSync('tmux', ['-L', tmux.socket, 'kill-server'], { stdio: 'ignore' }); } catch { /* already gone */ }
     }
   }, 40_000);
+
+  it('without tmux, a stop only ends the turn over SSH as well', async () => {
+    const dir = tempDir('relay-codex-ssh-');
+    const home = path.join(dir, 'codex-home');
+    const cwd = tempDir('relay-codex-work-');
+    const r = createRemoteNativeCliRunner({
+      sshBinary: fakeSsh(dir), localSpawnCwd: dir, controlDir: path.join(dir, 'cm'), initialPromptDelayMs: 300,
+      jsonlPollIntervalMs: 100, env: { CODEX_HOME: home },
+    });
+    runners.push(r);
+    const statuses: SessionStatus[] = [];
+    let screen = '';
+    const cb: RunnerCallbacks = {
+      onEvent: () => {}, onUsage: () => {}, onNeedsYou: async () => ({ decision: 'dismiss' }),
+      onStatus: (st) => statuses.push(st), onTerminalData: (d) => { screen += d; },
+    };
+    await r.start({ sessionId: 'rstop', cwd, agentCli: 'codex', remoteHost: host(), prompt: 'slow over ssh' }, cb);
+    await waitFor(() => screen.includes('CODEX_GOT:slow over ssh') && statuses.at(-1) === 'running', 20_000);
+    await new Promise((res) => setTimeout(res, 300));
+    await r.abort('rstop');
+    await waitFor(() => screen.includes('CODEX_INTERRUPTED') && statuses.at(-1) === 'idle', 20_000);
+    await r.sendMessage('rstop', 'next one');
+    await waitFor(() => screen.includes('CODEX_GOT:next one') && statuses.at(-1) === 'idle', 20_000);
+    expect(statuses).not.toContain('interrupted');
+  }, 40_000);
 });
 
 function hasTmux(): boolean {
@@ -487,4 +512,93 @@ describe('Relay with a Codex chat', () => {
       await handle.close();
     }
   });
+});
+
+describe('stopping Codex without tmux', () => {
+  const runners: NativeCliObserverRunner[] = [];
+  afterEach(async () => {
+    for (const r of runners.splice(0)) await r.disposeAll().catch(() => {});
+  });
+
+  it('Esc only while a turn runs', async () => {
+    const { stopCodexTurn } = await import('../runners/tmux.js');
+    const written: string[] = [];
+    const pty = { write: (d: string) => written.push(d) } as unknown as Parameters<typeof stopCodexTurn>[0];
+    expect(stopCodexTurn(pty, false)).toBe(false);
+    expect(stopCodexTurn(pty, true)).toBe(true);
+    expect(stopCodexTurn(pty, null)).toBe(true);
+    expect(written).toEqual(['\x1b', '\x1b']);
+  });
+
+  it('says in words why Codex ended and how to go on', async () => {
+    const { reportCodexEnd } = await import('../runners/tmux.js');
+    const said = (end: { exitCode: number | null; signal?: string | null }, resumable = true) => {
+      const out: string[] = [];
+      reportCodexEnd({
+        onEvent: (e) => out.push(String(e.payload.message)), onUsage: () => {}, onNeedsYou: async () => ({ decision: 'dismiss' }),
+        onStatus: (st, detail) => out.push(`${st}|${detail ?? ''}`),
+      }, end, resumable);
+      return out;
+    };
+    const ctrlC = said({ exitCode: 130 });
+    expect(ctrlC[0]).toContain('中断信号（Ctrl-C）');
+    expect(ctrlC[0]).toContain('接着原来的对话');
+    expect(ctrlC[1]).toMatch(/^interrupted\|/);
+    expect(ctrlC.join()).not.toMatch(/pty exited|code 130/);
+    expect(said({ exitCode: null, signal: 'SIGTERM' })[0]).toContain('SIGTERM');
+    expect(said({ exitCode: 0 })[1]).toMatch(/^done\|.*退出/);
+    expect(said({ exitCode: 2 })).toEqual([expect.stringMatching(/^error\|Codex 意外退出（退出码 2）.*接着原来的对话/)]);
+    expect(said({ exitCode: 130 }, false)[0]).toContain('开始一个新的 Codex 对话');
+  });
+
+  it('stops only the turn; when the process does end, it is explained and the next start resumes', async () => {
+    const home = tempDir('relay-codex-home-');
+    const cwd = tempDir('relay-codex-work-');
+    const argsLog = path.join(home, 'args.txt');
+    const r = createNativeCliObserverRunner({
+      codexBinary: FAKE_CODEX, initialPromptDelayMs: 300, jsonlPollIntervalMs: 50,
+      env: { CODEX_HOME: home, FAKE_CODEX_ARGS: argsLog }, codexHome: home,
+    });
+    runners.push(r);
+    const statuses: SessionStatus[] = [];
+    const notes: string[] = [];
+    const ids: string[] = [];
+    let screen = '';
+    const cb: RunnerCallbacks = {
+      onEvent: (e) => { if (e.kind === 'system') notes.push(String(e.payload.message)); },
+      onUsage: () => {}, onNeedsYou: async () => ({ decision: 'dismiss' }),
+      onStatus: (st) => statuses.push(st), onTerminalData: (d) => { screen += d; }, onCliSessionId: (id) => ids.push(id),
+    };
+    await r.start({ sessionId: 'st', cwd, agentCli: 'codex', prompt: 'a slow job' }, cb);
+    await waitFor(() => ids.length > 0 && screen.includes('CODEX_GOT:a slow job'));
+    await waitFor(() => statuses.at(-1) === 'running');
+
+    await r.abort('st');
+    await waitFor(() => statuses.at(-1) === 'idle');
+    expect(screen).toContain('CODEX_INTERRUPTED');
+    expect(notes).toContain('Codex 这一轮已停下，可以接着发消息。');
+    expect(r.hasSession('st')).toBe(true);
+
+    // Nothing runs: nothing is sent, and the process stays.
+    await r.abort('st');
+    expect(notes.at(-1)).toBe('Codex 现在没有在回答，没有发送中断。');
+    await r.sendMessage('st', 'go on');
+    await waitFor(() => screen.includes('CODEX_GOT:go on') && statuses.at(-1) === 'idle');
+
+    // The process itself ends, as with a Ctrl-C signal.
+    const pid = execFileSync('/bin/sh', ['-c', `ps -A -o pid=,command= | grep -F ${JSON.stringify(`node ${FAKE_CODEX}`)} | grep -v grep | awk '{print $1}'`]).toString().trim();
+    expect(pid).toMatch(/^\d+$/);
+    process.kill(Number(pid), 'SIGINT');
+    await waitFor(() => statuses.at(-1) === 'interrupted');
+    expect(notes.at(-1)).toBe('Codex 进程收到中断信号（Ctrl-C）后退出了。再发消息或点终端上的「重新连接」，会接着原来的对话继续。');
+    expect(notes.join('\n')).not.toContain('pty exited');
+
+    // What Relay keeps (the id) is all the next start needs to go on.
+    const again: SessionStatus[] = [];
+    await r.start({ sessionId: 'st', cwd, agentCli: 'codex', claudeSessionId: ids[0], prompt: 'back again' }, { ...cb, onStatus: (st) => again.push(st) });
+    await waitFor(() => again.at(-1) === 'idle' && again.length > 1);
+    const runs = fs.readFileSync(argsLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+    expect(runs.at(-1)!.slice(0, 2)).toEqual(['resume', ids[0]]);
+    expect(fs.readdirSync(path.join(home, 'sessions/2026/12/30'))).toHaveLength(1);
+  }, 30_000);
 });
