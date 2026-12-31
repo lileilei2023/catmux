@@ -6,7 +6,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
   type ReactNode,
+  type SetStateAction,
 } from 'react';
 import type {
   Artifact,
@@ -130,6 +132,9 @@ interface RelayContextValue {
   /** Shows the process of a run beside the chat. */
   panelRunId: string | null;
   showRun: (id: string | null) => void;
+  /** Requirements and trains opened beside the chat, the last one on top. */
+  panelTrail: Detail[];
+  setPanelTrail: Dispatch<SetStateAction<Detail[]>>;
   limits: AgentLimits[];
   gitBySession: Record<string, GitState>;
   gitByProject: Record<string, GitState>;
@@ -253,6 +258,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const openTrainId = shown?.kind === 'train' ? shown.id : null;
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [panelRunId, setPanelRunId] = useState<string | null>(null);
+  const [panelTrail, setPanelTrail] = useState<Detail[]>([]);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('project');
   const [chatAnchor, setChatAnchor] = useState<ChatAnchor | null>(null);
 
@@ -530,7 +536,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     setInspectorTab('progress');
     setInspectorHidden(false);
   }, []);
-  useEffect(() => setPanelRunId(null), [activeSessionId]);
+  useEffect(() => { setPanelRunId(null); setPanelTrail([]); }, [activeSessionId]);
   const startChat = useCallback((projectId: string) => {
     setActiveProjectId(projectId);
     setActiveSessionId(null);
@@ -1428,6 +1434,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     closeRun,
     panelRunId,
     showRun,
+    panelTrail,
+    setPanelTrail,
     limits,
     gitBySession,
     gitByProject,
@@ -1505,6 +1513,21 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   };
 
   return <RelayContext.Provider value={value}>{children}</RelayContext.Provider>;
+}
+
+/** Requirements, trains and runs opened from inside show up beside the chat instead of replacing the page. */
+export function BesideChat({ children }: { children: ReactNode }) {
+  const relay = useRelay();
+  const { panelTrail, setPanelTrail, showRun } = relay;
+  const open = (next: Detail) => { showRun(null); setPanelTrail(prev => stepTo(prev, next)); };
+  return <RelayContext.Provider value={{
+    ...relay,
+    openItem: id => open({ kind: 'item', id }),
+    openTrain: id => open({ kind: 'train', id }),
+    closeDetail: () => setPanelTrail(prev => prev.slice(0, -1)),
+    detailBehind: panelTrail.at(-2)?.kind ?? null,
+    openRun: showRun,
+  }}>{children}</RelayContext.Provider>;
 }
 
 export function useRelay(): RelayContextValue {

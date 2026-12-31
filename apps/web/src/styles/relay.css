@@ -2977,3 +2977,9 @@ label.field > * {
 .art-row.is-fail .art { border-color: #efc4c7; background: #fff6f6; box-shadow: inset 3px 0 0 var(--red); }
 .art time { margin-left: auto; flex: none; }
 .report-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 2px 0 0; font-size: 14px; }
+
+/* ---- Progress beside the chat: pages opened there use its width ---- */
+.panel-scope { align-self: flex-start; }
+.insbody > .page { padding: 0; overflow: visible; background: none; }
+.insbody > .page > .pageinner { margin: 0; max-width: none; }
+.insbody > .page .home-section { margin-top: 14px; }

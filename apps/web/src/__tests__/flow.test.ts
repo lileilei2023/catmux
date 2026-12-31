@@ -3,7 +3,7 @@ import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
 import { formatAgo, formatDay, formatWan } from '../utils/format';
-import { departs, groupHome, needTasks, splitIntake } from '../utils/home';
+import { departs, groupHome, needsAbout, needTasks, splitIntake, statusGroups } from '../utils/home';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock } from '../utils/pipeline';
 import { contextUse, limitView, limitsOf } from '../utils/limits';
 import { buildProjectTree, projectBadge } from '../utils/projects';
@@ -39,6 +39,23 @@ describe('groups of the home page', () => {
     expect(ids(out.active)).toEqual(['i5']);
     expect(ids(out.todo)).toEqual(['i6']);
     expect(ids(out.done)).toEqual(['i7']);
+  });
+  it('lists the same groups in one column, without empty ones', () => {
+    const elsewhere = need('elsewhere', { reason: 'lane_blocked', taskId: 'Z' });
+    const permission = need('perm', { toolName: 'Bash' }, { kind: 'permission' });
+    const list = [
+      entry(item(1, { task_id: 'A', train_id: 'T', status: 'ready' }), 'needs_you', [asks]),
+      entry(item(3, { task_id: 'L', status: 'blocked' }), 'needs_you', [stuck]),
+      entry(item(5, { status: 'doing' }), 'active'), entry(item(6, { status: 'todo' }), 'active'),
+      entry(item(7, { status: 'done' }), 'done'), entry(item(8, { status: 'cancelled' }), 'done'),
+    ];
+    const shown = (entries: HomeEntry[]) => statusGroups(groupHome(entries, needsAbout(entries, [asks, stuck, elsewhere, permission])))
+      .map(g => [g.title, ids(g.entries), g.trains.map(n => n.id)]);
+    expect(shown(list)).toEqual([
+      ['需要你', ['i3'], ['go']], ['进行中', ['i5'], []], ['等发车', ['i1'], []], ['已计划（还没开始）', ['i6'], []], ['已关闭', ['i8', 'i7'], []],
+    ]);
+    expect(shown(list.slice(2, 3))).toEqual([['进行中', ['i5'], []]]);
+    expect(shown([])).toEqual([]);
   });
   it('keeps every open question that no requirement explains', () => {
     const permission = need('perm', { toolName: 'Bash' }, { kind: 'permission', session_id: 'other' });
