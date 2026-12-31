@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { Departure, HomeEntry, ItemDetail } from '@relay/shared';
 import { execCommand, type CommandRunner } from '../git/index.js';
+import { attachScript, reportCodexEnd, reportEnd } from '../runners/tmux.js';
+import type { CodexState } from '../runners/codex-exec.js';
 import { done, plan, report, world, type World, type WorldOptions } from './flow-world.js';
 
 let w: World;
@@ -51,6 +53,65 @@ it('does not put boarded requirements back into the pool when their task is clos
   expect(deleted.statusCode).toBe(409);
   expect(w.items()[0]).toMatchObject({ number: 1, status: 'ready', train_id: task.train_id });
   expect(w.db.getTask(task.id)?.status).toBe('boarded');
+});
+
+it('distinguishes an external turn stop, an SSH reconnect, and CLI exits from a completed turn', async () => {
+  await open();
+  const chat = await w.begin([item('进行中的事项', 'A')]);
+  const task = w.lane('A');
+  const ctx = w.handle.engine.ctx;
+  const host = w.db.createRemoteHost({ name: 'SSH test', host: 'relay.invalid', username: 'test' });
+  const local = ctx.createRunnerCallbacks(w.db.getSession(chat)!);
+  const ssh = ctx.createRunnerCallbacks({ ...w.db.getSession(chat)!, remote_host_id: host.id });
+  const home = async () => (await w.get(`/api/home?projectId=${w.projectId}`)).entries[0] as HomeEntry;
+  local.onStatus('idle');
+  expect((await home()).group).toBe('active');
+  ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_lost' } });
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_restored' } });
+  local.onEvent({ kind: 'system', payload: { code: 'codex_turn_aborted', message: 'stopped' } });
+  expect((await home()).step).toContain('当前回合已中断');
+  expect(w.db.getTask(task.id)?.status).toBe('interrupted');
+  expect(w.items()[0].task_id).toBe(task.id);
+  await w.handle.engine.retryLane(task.id);
+  await w.wait(() => !w.flow.outbox(task.id));
+  reportEnd(ssh, 'claude', null);
+  expect((await home()).group).toBe('needs_you');
+  expect((await home()).step).toContain('对话进程已中断');
+  await w.handle.engine.retryLane(task.id);
+  await w.wait(() => !w.flow.outbox(task.id));
+  reportCodexEnd(local, { exitCode: 2 }, true);
+  expect((await home()).step).toContain('异常退出');
+});
+
+it('marks an externally stopped detached Codex job as retryable, preserving its lane', async () => {
+  let state: CodexState['state'] = 'running';
+  await open({ app: { engine: { codex: { start: async () => {}, poll: async () => ({
+    state, exitCode: state === 'running' ? null : 143, threadId: null, message: null, error: null, model: null, logRef: 'fake',
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, requests: 0 },
+  }) } } } });
+  // A detached lane does not send a development prompt back to the source chat.
+  const chat = await w.say('做这些');
+  w.chat.say(chat, plan([{ ...item('独立执行', 'A'), agent: 'codex' }]));
+  const task = await w.wait(() => w.lane('A'));
+  await w.wait(() => w.flow.listRuns({ taskId: task.id }).some((run) => run.agent === 'codex' && run.status === 'running'));
+  state = 'exited';
+  await w.wait(() => w.db.getTask(task.id)?.status === 'interrupted');
+  expect(w.items()[0]).toMatchObject({ status: 'blocked', task_id: task.id });
+  expect(w.flow.listRuns({ taskId: task.id }).find((run) => run.kind === 'agent')).toMatchObject({ status: 'interrupted' });
+  expect(w.cards('lane_blocked')[0]?.payload.detail).toContain('独立 Codex 任务已停止，可重试');
+});
+
+it('reports a tmux session gone only on a confirmed executor answer', async () => {
+  await open();
+  const bin = join(w.home, 'bin', 'tmux');
+  const script = attachScript({ socket: 'isolated-test', stateDir: w.home }, 'test');
+  for (const [reason, gone] of [['no server running on /tmp/fake', true], ['cannot read configuration: Permission denied', false]] as const) {
+    writeFileSync(bin, `#!/bin/sh\necho "${reason}" >&2\nexit 1\n`);
+    const result = await execCommand('/bin/sh', ['-lc', script], { cwd: w.cwd });
+    expect(result.stdout.includes('gone;')).toBe(gone);
+    expect(result.exitCode).toBe(gone ? 0 : 1);
+  }
 });
 
 it('takes three requirements on two lanes from one message to main, without any GitHub', async () => {

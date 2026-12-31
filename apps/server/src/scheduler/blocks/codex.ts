@@ -66,14 +66,19 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
   }
   const { usage } = state;
   const over = state.state !== 'running';
+  const interrupted = state.state === 'unknown' || (over && [129, 130, 137, 143].includes(state.exitCode ?? 0));
   const failed = over && (state.state === 'unknown' || state.exitCode !== 0 || !state.message);
   const why = failed ? (state.error ?? (state.state === 'unknown' ? '任务不见了' : `退出码 ${state.exitCode}`)).slice(0, 600) : null;
   run = e.setRun(run.id, {
     log_ref: state.logRef, model: state.model, external_id: state.threadId, input_tokens: usage.input, cache_read_tokens: usage.cacheRead,
     cache_write_tokens: usage.cacheWrite, output_tokens: usage.output, requests: usage.requests,
     cost_usd: requestCostUsd(state.model, { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite5m: usage.cacheWrite, cacheWrite1h: 0 }),
-    ...(over && !run.ended_at ? { status: failed ? 'failed' as const : 'passed' as const, summary: (why ?? resultLine(state.message!)).slice(0, 200) || null } : {}),
+    ...(over && !run.ended_at ? { status: interrupted ? 'interrupted' as const : failed ? 'failed' as const : 'passed' as const, summary: (why ?? resultLine(state.message!)).slice(0, 200) || null } : {}),
   });
+  if (interrupted && task) {
+    e.pauseExecution(task, '独立 Codex 任务已停止，可重试', why ?? undefined);
+    return { do: 'wait' };
+  }
   if (!over) {
     e.later(e.pollJobsMs, () => (task ? e.kickLane(task.id) : e.kickTrain(train!.id)));
     return { do: 'wait' };

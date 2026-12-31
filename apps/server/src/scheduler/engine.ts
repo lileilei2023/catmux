@@ -1021,20 +1021,42 @@ export class FlowEngine {
     this.missingReviews(sessionId);
   }
 
-  sessionStatus(sessionId: string, status: Session['status']): void {
+  sessionStatus(sessionId: string, status: Session['status'], detail?: string): void {
     if (this.stopped || this.ctx.isClosed) return;
     if (status === 'running') this.justSent.delete(sessionId);
     if (status === 'error' || status === 'interrupted' || (status === 'done' && this.db.getSession(sessionId)?.runner_mode === 'native')) {
-      this.chatStopped(sessionId, '对话中断了，这条 lane 还没做完');
+      this.chatStopped(sessionId, status === 'error' ? '对话进程异常退出，可重试'
+        : status === 'done' ? '对话进程已退出，未完成的事项可继续'
+        : '对话进程已中断，未完成的事项可继续', detail);
     }
     if (status === 'running') for (const x of this.developing(sessionId)) if (this.cards({ taskId: x.id }).length) this.settleCards({ taskId: x.id });
   }
 
-  /** One card for all lanes the chat was building; the lanes themselves keep their place. */
-  private chatStopped(sessionId: string, detail: string): void {
-    const lanes = this.developing(sessionId).filter((x) => !this.store.outbox(x.id) && !this.accounted(x) && !this.usesCodex(x));
-    if (!lanes.length || lanes.some((x) => this.cards({ taskId: x.id }).length)) return;
-    this.ask('lane_blocked', `需要你处理：${lanes[0].title}`, { task: lanes[0] }, { detail, taskIds: lanes.map((x) => x.id) });
+  chatStopped(sessionId: string, summary: string, detail?: string, turnOnly = false): void {
+    const now = this.db.getSession(sessionId);
+    if (!now) return;
+    for (const task of this.db.listTasks({ projectId: now.project_id })) {
+      if (task.session_id !== sessionId || !LIVE.has(task.status) || this.usesCodex(task)) continue;
+      const block = this.blockOf(task)?.kind;
+      if (task.block_index != null && block !== 'develop' && block !== 'review') continue;
+      if (block === 'develop' && (this.accounted(task) || (turnOnly && this.store.outbox(task.id)))) continue;
+      this.pauseExecution(task, summary, detail);
+    }
+  }
+
+  pauseExecution(task: Task, summary: string, detail?: string): void {
+    if (!LIVE.has(this.db.getTask(task.id)?.status ?? 'interrupted')) return;
+    const now = this.setTask(task.id, { status: 'interrupted' });
+    this.partial.delete(task.id);
+    if (task.session_id) this.atTurnEnd.get(task.session_id)?.delete(task.id);
+    for (const run of this.store.listRuns({ taskId: task.id })) {
+      if (run.status === 'running' || run.status === 'waiting') this.setRun(run.id, { status: 'interrupted', summary });
+    }
+    for (const item of this.laneItems(now)) {
+      if (item.status !== 'done' && item.status !== 'ready') this.setItem(item.id, { status: 'blocked', note: summary });
+    }
+    this.ask('lane_blocked', `任务已暂停：${now.title}`, { task: now }, { detail: detail ? `${summary}：${detail}` : summary });
+    if (now.train_id) void this.kickTrain(now.train_id);
   }
 
   builtByCodex(task: Task): boolean { return this.blocksOf(task).some((x) => x.kind === 'develop' && x.agent === 'codex'); }
