@@ -320,6 +320,9 @@ export interface MessageAttachment {
 const ATTACHMENT_RE = /^(?:\[((?:图|附件)\d+)\] )?(\/[^\n]*\/(relay-upload[.-][\w-]+)\/([^/\n]+))$/gm;
 
 /** Split a sent message into the visible text and its labelled attachments. */
+export const ATTACHMENT_MAX_COUNT = 9;
+export const ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
+
 export function splitAttachments(text: string): { body: string; files: MessageAttachment[] } {
   const files: MessageAttachment[] = [];
   let images = 0;

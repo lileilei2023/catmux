@@ -1,4 +1,4 @@
-import { splitAttachments, type MessageAttachment } from '@relay/shared';
+import { ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT, splitAttachments, type MessageAttachment } from '@relay/shared';
 import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import { useRelay } from '../store/RelayContext';
 import { requestJson } from '../api/request';
@@ -38,8 +38,8 @@ export function useAttachments(key: string, busy: boolean, edit: (change: (text:
   const files = drafts[key] ?? [];
   function add(incoming: File[], at: number | null) {
     if (busy || !incoming.length) return;
-    if (incoming.length + files.length > 8 || incoming.some(f => f.size > 20 * 1024 * 1024)) {
-      return showToast('一次最多 8 个附件，每个不超过 20 MB');
+    if (incoming.length + files.length > ATTACHMENT_MAX_COUNT || incoming.some(f => f.size > ATTACHMENT_MAX_BYTES)) {
+      return showToast(`一次最多 ${ATTACHMENT_MAX_COUNT} 个附件，每个不超过 ${ATTACHMENT_MAX_BYTES / 1024 ** 2} MB`);
     }
     const next = [...files];
     for (const file of incoming) next.push({ file, label: label(next, file) });
