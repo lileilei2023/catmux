@@ -44,6 +44,7 @@ import {
   type ExecRemoteCommandOptions,
 } from './runners/remote/index.js';
 import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
+import { AutoCompactor } from './runners/auto-compact.js';
 import { Automation } from './scheduler/automation.js';
 import { CronScheduler, FlowEngine, TaskOrchestrator, type FlowEngineOptions } from './scheduler/index.js';
 import { SseHub } from './sse.js';
@@ -152,6 +153,7 @@ export interface RelayAppHandle {
   engine: FlowEngine;
   cronScheduler: CronScheduler;
   automation: Automation;
+  compactor: AutoCompactor;
   hookToken: string;
   reconcileResult: ReconcileResult;
   close: () => Promise<void>;
@@ -258,6 +260,8 @@ export async function createRelayApp(
     void cronScheduler.reconcileMissedWindows().catch(() => {});
     automation.start();
   }
+  const compactor = new AutoCompactor(ctx);
+  if (options.startCron !== false) compactor.start();
 
   const app = Fastify({
     logger: options.logger ?? false,
@@ -378,6 +382,7 @@ export async function createRelayApp(
     closed = true;
     ctx.isClosed = true;
     cronScheduler.stopAll();
+    compactor.close();
     await engine.stop();
     await Promise.race([automation.stop(), new Promise((r) => setTimeout(r, 3_000).unref())]);
     ctx.subagents.close();
@@ -421,6 +426,7 @@ export async function createRelayApp(
     engine,
     cronScheduler,
     automation,
+    compactor,
     hookToken,
     reconcileResult,
     close: async () => {
