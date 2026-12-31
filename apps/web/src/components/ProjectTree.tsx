@@ -1,7 +1,7 @@
-import { memo, useState, type MouseEvent, type ReactNode } from 'react';
+import { memo, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react';
 import type { GitState, Session, SessionStatus } from '@relay/shared';
 import { formatAgo, formatWhen } from '../utils/format';
-import { projectBadge, type MachineNode, type ProjectNode } from '../utils/projects';
+import { laneSummary, projectBadge, type MachineNode, type ProjectNode } from '../utils/projects';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
@@ -18,7 +18,8 @@ const SESSION_ICON: Record<SessionStatus, { icon: IconName; tone: string; label:
 };
 
 export interface TreeActions {
-  toggle: (projectId: string, open: boolean) => void;
+  /** Folds a project, or a chat with lane chats under it; both are remembered by id. */
+  toggle: (id: string, open: boolean) => void;
   pickProject: (projectId: string) => void;
   newChat: (projectId: string) => void;
   pickSession: (sessionId: string) => void;
@@ -48,34 +49,60 @@ function Mark({ waiting, news }: { waiting: boolean; news: boolean }) {
   return <span className={`dot task-mark ${waiting ? 'is-waiting' : ''}`} role="img" aria-label={label} title={label} />;
 }
 
-function Chat({ session: s, now, props }: { session: Session; now: number; props: TreeProps }) {
+type Kids = Map<string, Session[]>;
+const NO_KIDS: Kids = new Map();
+
+/** How many lane chats are at work and how many wait for you, said on a folded row. */
+function LaneCount({ total, running, waiting }: { total: number; running: number; waiting: number }) {
+  const label = [`${total} 条子对话`, running ? `${running} 条在做` : '', waiting ? `${waiting} 条需要你` : ''].filter(Boolean).join('，');
+  return <span className="tree-lanes" role="img" aria-label={label} title={label}>
+    {running > 0 && <span className="is-running"><Icon name="LoaderCircle" size={10} className="spin" />{running}</span>}
+    {waiting > 0 && <span className="is-waiting"><Icon name="ShieldAlert" size={10} />{waiting}</span>}
+    {!running && !waiting && <span>{total}</span>}
+  </span>;
+}
+
+function Chat({ session: s, now, props, kids, depth }: { session: Session; now: number; props: TreeProps; kids: Kids; depth: number }) {
   const meta = SESSION_ICON[s.status] ?? SESSION_ICON.idle;
   const waits = !s.archived && (s.status === 'needs_you' || props.waiting.has(s.id));
   const fresh = props.news.has(s.id);
   const used = s.last_active_at ?? s.created_at;
   const selected = props.activeSessionId === s.id;
-  return <li className={`tree-chat ${selected ? 'sel' : ''} ${s.archived ? 'is-archived' : ''}`} onContextMenu={e => props.actions.sessionMenu(e, s, false)}>
-    <button type="button" className="tree-main" aria-current={selected || undefined} title={`${s.title}\n${waits ? '需要你' : meta.label}，${formatWhen(used, now)}`}
-      onClick={() => props.actions.pickSession(s.id)}>
-      <Icon name={meta.icon} size={13} className={meta.tone} />
-      {s.pinned && <Icon name="Pin" size={10} className="blue" />}
-      <span className={`cut grow ${waits || fresh ? 'has-news' : ''}`}>{s.title}</span>
-      <Mark waiting={waits} news={fresh} />
-      <time>{formatAgo(used, now)}</time>
-    </button>
-    <span className="tree-tools"><button type="button" className="icon" aria-label={`「${s.title}」的更多操作`} onClick={e => props.actions.sessionMenu(e, s, true)}>
-      <Icon name="MoreHorizontal" size={14} /></button></span>
-  </li>;
+  const under = kids.get(s.id) ?? [];
+  const lanes = under.length ? laneSummary(s.id, kids, props.waiting) : null;
+  const inside = Boolean(lanes && props.activeSessionId && lanes.ids.has(props.activeSessionId));
+  // Unfolded by hand or folded by hand stays so; otherwise open while something under it is open or waits.
+  const open = Boolean(lanes) && (props.open[s.id] ?? (inside || lanes!.waiting > 0));
+  return <>
+    <li className={['tree-chat', selected && 'sel', s.archived && 'is-archived', depth > 0 && 'is-lane', inside && !open && 'has-sel'].filter(Boolean).join(' ')}
+      style={depth ? { '--depth': depth } as CSSProperties : undefined} onContextMenu={e => props.actions.sessionMenu(e, s, false)}>
+      {lanes && <button type="button" className="tree-chev tree-fold" aria-expanded={open} aria-label={`${open ? '收起' : '展开'}「${s.title}」的子对话`}
+        onClick={() => props.actions.toggle(s.id, !open)}><Icon name={open ? 'ChevronDown' : 'ChevronRight'} size={11} /></button>}
+      <button type="button" className="tree-main" aria-current={selected || undefined} title={`${s.title}\n${waits ? '需要你' : meta.label}，${formatWhen(used, now)}`}
+        onClick={() => props.actions.pickSession(s.id)}>
+        <Icon name={meta.icon} size={13} className={meta.tone} />
+        {s.pinned && <Icon name="Pin" size={10} className="blue" />}
+        <span className={`cut grow ${waits || fresh ? 'has-news' : ''}`}>{s.title}</span>
+        {lanes && !open && <LaneCount {...lanes} />}
+        <Mark waiting={waits} news={fresh} />
+        <time>{formatAgo(used, now)}</time>
+      </button>
+      <span className="tree-tools"><button type="button" className="icon" aria-label={`「${s.title}」的更多操作`} onClick={e => props.actions.sessionMenu(e, s, true)}>
+        <Icon name="MoreHorizontal" size={14} /></button></span>
+    </li>
+    {open && under.map(k => <Chat key={k.id} session={k} now={now} props={props} kids={kids} depth={depth + 1} />)}
+  </>;
 }
 
-/** The newest few, the open one always among them, and a button for the rest. */
-function Chats({ list, now, props }: { list: Session[]; now: number; props: TreeProps }) {
+/** The newest few, the open one always among them, and a button for the rest. Lane chats come along under theirs. */
+function Chats({ list, now, props, kids = NO_KIDS }: { list: Session[]; now: number; props: TreeProps; kids?: Kids }) {
   const [all, setAll] = useState(false);
   const first = list.slice(0, CHATS_SHOWN);
-  const open = list.find(s => s.id === props.activeSessionId);
+  const active = props.activeSessionId;
+  const open = active ? list.find(s => s.id === active || (kids.has(s.id) && laneSummary(s.id, kids, props.waiting).ids.has(active))) : undefined;
   const shown = all || props.searching ? list : open && !first.includes(open) ? [...first, open] : first;
   return <>
-    {shown.map(s => <Chat key={s.id} session={s} now={now} props={props} />)}
+    {shown.map(s => <Chat key={s.id} session={s} now={now} props={props} kids={kids} depth={0} />)}
     {!props.searching && list.length > first.length && (all || list.length > shown.length) && <li><button type="button" className="tree-more" aria-expanded={all} onClick={() => setAll(!all)}>
       {all ? '收起' : `再显示 ${list.length - shown.length} 条`}</button></li>}
   </>;
@@ -105,7 +132,8 @@ function ProjectRow({ node, now, props }: { node: ProjectNode; now: number; prop
   const badge = projectBadge(project.name);
   const git = props.git[project.id];
   const branch = git && !git.error ? (git.detached ? git.sha?.slice(0, 7) : git.branch) : null;
-  const live = (list: Session[]) => list.some(s => s.id === props.activeSessionId || props.waiting.has(s.id) || props.news.has(s.id));
+  const hot = (id: string) => id === props.activeSessionId || props.waiting.has(id) || props.news.has(id);
+  const live = (list: Session[]) => list.some(s => hot(s.id) || [...laneSummary(s.id, node.kids, props.waiting).ids].some(hot));
   const empty = !node.chats.length && !node.groups.length && !node.archived.length;
   return <li className="tree-project">
     <div className={`tree-head ${active ? 'is-active' : ''}`} onContextMenu={e => props.actions.projectMenu(e, node, false)}>
@@ -126,11 +154,11 @@ function ProjectRow({ node, now, props }: { node: ProjectNode; now: number; prop
       </span>
     </div>
     {open && <ul className="tree-chats">
-      <Chats list={node.chats} now={now} props={props} />
+      <Chats list={node.chats} now={now} props={props} kids={node.kids} />
       {node.groups.map(([name, list]) => <Folder key={name} icon="Folder" name={name} count={list.length} startOpen={props.searching || live(list)}
-        onMenu={(e, atButton) => props.actions.groupMenu(e, project.id, name, atButton)}><Chats list={list} now={now} props={props} /></Folder>)}
+        onMenu={(e, atButton) => props.actions.groupMenu(e, project.id, name, atButton)}><Chats list={list} now={now} props={props} kids={node.kids} /></Folder>)}
       {node.archived.length > 0 && <Folder icon="Archive" name="已归档" count={node.archived.length} startOpen={props.searching}>
-        <Chats list={node.archived} now={now} props={props} /></Folder>}
+        <Chats list={node.archived} now={now} props={props} kids={node.kids} /></Folder>}
       {empty && <li><button type="button" className="tree-more" onClick={() => props.actions.newChat(project.id)}>还没有对话，新建一个</button></li>}
     </ul>}
   </li>;

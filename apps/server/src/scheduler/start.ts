@@ -1,7 +1,7 @@
 // Takes requirements out of the pool and has them built: in the chat they came
 // from, in one the user chose, or in a new one.
 
-import { PRIORITIES, groupItems, type BatchPlan, type Item, type PlannedItem, type Project, type Session, type Task, type TaskContext } from '@relay/shared';
+import { PRIORITIES, groupItems, originProblem, type BatchPlan, type Item, type PlannedItem, type Project, type Session, type Task, type TaskContext } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { inPool } from './issues.js';
 import { TaskAdmissionError } from './queue.js';
@@ -44,10 +44,11 @@ export function takeable(ctx: RouteContext, ids: string[]): Item[] {
 }
 
 /** Started together means built together: one chat, one lane, no extra agents. */
-async function startOne(ctx: RouteContext, chosen: Item[], wanted: Session | null, express: boolean): Promise<Started> {
+async function startOne(ctx: RouteContext, chosen: Item[], wanted: Session | null, express: boolean, from: string | null): Promise<Started> {
   const { db, engine } = ctx;
   const { old, issueNumbers, detail, absorb } = origin(ctx, chosen);
   const own = new Set(chosen.map((x) => x.session_id));
+  if (wanted) adoptLaneChat(ctx, wanted, chosen, from);
   let session = wanted ?? db.getSession(own.size === 1 ? [...own][0] ?? '' : '');
   if (session && !wanted && (session.archived || ctx.flow.blocker(session))) session = null;
   // P00 does not queue behind what that chat is doing.
@@ -62,7 +63,7 @@ async function startOne(ctx: RouteContext, chosen: Item[], wanted: Session | nul
   const only = old.length === 1 && engine.laneItems(old[0]).length === chosen.length ? old[0] : null;
   if (only) {
     if (express) engine.setTask(only.id, { context: { ...(only.context ?? contextOf(project, [], {})), express } });
-    const started = await ctx.orchestrator.startTask(only.id);
+    const started = await ctx.orchestrator.startTask(only.id, { originSessionId: from });
     return { tasks: [started.task], session: started.session };
   }
   const task = db.createTask({
@@ -72,8 +73,22 @@ async function startOne(ctx: RouteContext, chosen: Item[], wanted: Session | nul
   ctx.sse.broadcast({ type: 'task', data: task });
   for (const x of chosen) engine.setItem(x.id, { task_id: task.id });
   absorb();
-  const started = await ctx.orchestrator.startTask(task.id);
+  const started = await ctx.orchestrator.startTask(task.id, { originSessionId: from });
   return { tasks: [started.task], session: started.session };
+}
+
+/**
+ * A chat opened to build requirements of another chat is that chat's lane: it goes under it in the side bar.
+ * Only a chat that is newer than the requirements and not yet under anything; one in use before stays where it is.
+ */
+function adoptLaneChat(ctx: RouteContext, chat: Session, chosen: Item[], from: string | null): void {
+  if (chat.origin_session_id) return;
+  const own = [...new Set(chosen.map((x) => x.session_id))];
+  const source = from ?? (own.length === 1 ? own[0] : null);
+  if (!source || source === chat.id || chat.created_at < Math.min(...chosen.map((x) => x.created_at))) return;
+  if (originProblem(ctx.db.listSessions({ projectId: chat.project_id }), chat.id, source)) return;
+  const moved = ctx.db.setSessionOrigin(chat.id, source);
+  if (moved) ctx.sse.broadcast({ type: 'session', data: moved });
 }
 
 /** Who would be built together. P00 always goes alone; the most urgent and oldest are taken first. */
@@ -87,12 +102,12 @@ export function planBatch(ctx: RouteContext, chosen: Item[]): BatchPlan {
 }
 
 /** P00 requirements never share a lane, not even with each other: none of them waits for another. */
-export async function startItems(ctx: RouteContext, chosen: Item[], wanted: Session | null = null): Promise<Started> {
+export async function startItems(ctx: RouteContext, chosen: Item[], wanted: Session | null = null, from: string | null = null): Promise<Started> {
   const urgent = chosen.filter((x) => x.priority === 'P00');
   const rest = chosen.filter((x) => x.priority !== 'P00');
   const out: Started = { tasks: [] };
   for (const group of [...urgent.map((x) => [x]), ...(rest.length ? [rest] : [])]) {
-    const started = await startOne(ctx, group, wanted, group[0].priority === 'P00');
+    const started = await startOne(ctx, group, wanted, group[0].priority === 'P00', from);
     out.tasks.push(...started.tasks);
     if (started.session) out.session ??= started.session;
   }
