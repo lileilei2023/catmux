@@ -721,6 +721,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
           model,
           effort,
           fastMode,
+          requireSelectedModel: body.require_selected_model === true,
           permissionMode:
             body.permission_mode !== undefined ? normalizedPermissionMode : undefined,
           claudeSessionId: session.claude_session_id ?? undefined,

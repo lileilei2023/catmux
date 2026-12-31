@@ -149,6 +149,8 @@ export interface CreateSessionRequest {
   runner_mode?: RunnerMode;
   agent_cli?: AgentCli;
   model?: string | null;
+  /** Don't start with a CLI's fallback if this model is no longer available. */
+  require_selected_model?: boolean;
   effort?: EffortLevel;
   fast_mode?: boolean;
   permission_mode?: PermissionMode;

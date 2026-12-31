@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { AgentModelOption, AgentModels, DeviceModels, EffortLevel, RemoteHost } from '@relay/shared';
 import { deviceState } from '../components/DeviceChip';
 import {
-  choiceOf, effortSteps, getDefaultModelForAgent, getEffortLabel, getModelDisplayLabel, modelsOn, onDevice, type ModelEffortValue,
+  effortSteps, getDefaultModelForAgent, getEffortLabel, getModelDisplayLabel, modelsOn, modelUnavailable, onDevice, type ModelEffortValue,
 } from '../components/ModelEffortPicker';
+import { readChatModel, writeChatModel } from '../store/useChatDefaults';
 
 const model = (id: string, efforts: EffortLevel[]): AgentModelOption => ({ id, label: id, agent: 'codex', efforts });
 const device = (codex: Partial<AgentModels>): DeviceModels => ({
@@ -21,13 +22,16 @@ describe('models of a device', () => {
     expect(onDevice(fresh, mini).model).toBe('ark/gpt-6.2-sol');
     expect(onDevice(fresh, air).model).toBe('gpt-6.3-astra');
     // Changing only the effort does not pin the model of this device.
-    const kept = choiceOf({ ...onDevice(fresh, mini), effort: 'max' }, mini);
+    const kept = { ...fresh, effort: 'max' as const };
     expect(onDevice(kept, mini)).toMatchObject({ model: 'ark/gpt-6.2-sol', effort: 'max' });
     expect(onDevice(kept, air)).toMatchObject({ model: 'gpt-6.3-astra', effort: 'xhigh' });
   });
 
-  it('never leaves a model that the device does not have', () => {
-    expect(onDevice(pick('gpt-6.3-astra'), mini).model).toBe('ark/gpt-6.2-sol');
+  it('retains and flags an unavailable model instead of silently using another one', () => {
+    expect(onDevice(pick('gpt-6.3-astra'), mini).model).toBe('gpt-6.3-astra');
+    expect(modelUnavailable(pick('gpt-6.3-astra'), mini)).toBe(true);
+    expect(modelUnavailable(pick('gpt-6.1-sol'), mini)).toBe(false);
+    expect(modelUnavailable(pick('my-model'), old)).toBe(false);
     expect(onDevice(pick('gpt-6.1-sol'), mini).model).toBe('ark/gpt-6.1-sol');
     expect(onDevice(pick('ark/gpt-6.2-sol'), air).model).toBe('gpt-6.2-sol');
     expect(onDevice(pick('', 'high'), device({ models: [model('a', ['low'])] }))).toMatchObject({ model: 'a', effort: 'low' });
@@ -58,6 +62,18 @@ describe('models of a device', () => {
     expect(getModelDisplayLabel('codex', 'gpt-5.6-luna')).toBe('GPT-5.6 Luna');
     expect(getModelDisplayLabel('codex', 'gpt-6.3-astra')).toBe('GPT-6.3 Astra');
   });
+});
+
+it('remembers an explicitly selected model even when it was the device default', () => {
+  const memory = new Map<string, string>();
+  const storage = { getItem: (key: string) => memory.get(key) ?? null, setItem: (key: string, value: string) => { memory.set(key, value); } };
+  expect(readChatModel(storage)).toBeNull();
+  const selected = onDevice(pick(''), mini);
+  writeChatModel(selected, storage);
+  const restored = readChatModel(storage)!;
+  expect(restored).toEqual(selected);
+  expect(onDevice(restored, air).model).toBe('gpt-6.2-sol');
+  expect(modelUnavailable(restored, device({ models: [model('a', ['low'])] }))).toBe(true);
 });
 
 it('says how a device is, and warns only when it does not answer', () => {

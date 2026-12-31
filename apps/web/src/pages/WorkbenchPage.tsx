@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   normalizePermissionModeForAgent,
   BUILTIN_PIPELINES,
+  FLOW_AGENTS,
   canPlan,
   pipelineIdForTemplate,
   type AgentCli,
@@ -26,10 +27,10 @@ import {
   AGENT_META,
   AgentBadge,
   ModelEffortPicker,
-  choiceOf,
   getDefaultModelForAgent,
   getEffortLabel,
   getModelDisplayLabel,
+  modelUnavailable,
   modelsOn,
   normalizeEffort,
   onDevice,
@@ -39,6 +40,7 @@ import { PermissionPicker, getPermissionLabel } from '../components/PermissionPi
 import { useRelay } from '../store/RelayContext';
 import { flowOf, loadMessageMode, messageModes, saveMessageMode, type MessageMode } from '../utils/messageMode';
 import { useDeviceModels } from '../store/useDeviceModels';
+import { useChatDefaults } from '../store/useChatDefaults';
 
 type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
 
@@ -186,33 +188,23 @@ export function WorkbenchPage() {
     return host?.default_agent ?? 'claude';
   }, [activeProject, remoteHosts]);
 
-  const { device } = useDeviceModels(hostId);
-  const [quickChoice, setQuickPicker] = useState<ModelEffortValue>(() => ({
-    agentCli: projectDefaultAgent,
-    model: getDefaultModelForAgent(projectDefaultAgent),
-    effort: 'default',
-    fastMode: false,
-  }));
+  const { device, busy: readingModels } = useDeviceModels(hostId);
+  const { model: quickChoice, setModel: saveQuickModel } = useChatDefaults(projectDefaultAgent);
 
   const quickPicker = onDevice(quickChoice, device);
+  const quickModelMissing = modelUnavailable(quickPicker, device);
+  const quickModelError = quickModelMissing
+    ? `这台设备上的 ${AGENT_META[quickPicker.agentCli].label} 没有模型 ${quickPicker.model}，请重新选择。`
+    : null;
 
   const [quickPerm, setQuickPerm] = useState<PermissionMode>('ask');
 
   useEffect(() => {
-    setQuickPicker((prev) =>
-      prev.agentCli === projectDefaultAgent
-        ? prev
-        : {
-            ...prev,
-            agentCli: projectDefaultAgent,
-            model: getDefaultModelForAgent(projectDefaultAgent),
-          },
-    );
     setQuickPerm((prev) => normalizePermissionModeForAgent(projectDefaultAgent, prev));
   }, [projectDefaultAgent]);
 
-  const handleQuickPickerChange = (next: ModelEffortValue) => {
-    setQuickPicker(choiceOf(next, device));
+  const handleQuickPickerChange = (next: ModelEffortValue, explicitModel?: boolean) => {
+    saveQuickModel(explicitModel ? next : { ...next, model: quickChoice.model });
     if (next.agentCli !== quickPicker.agentCli) {
       setQuickPerm((prev) => normalizePermissionModeForAgent(next.agentCli, prev));
     }
@@ -304,6 +296,8 @@ export function WorkbenchPage() {
   if (!activeSession) {
     const handleQuickStart = async () => {
       if (!activeProject || sending) return;
+      if (quickModelError) { showToast(quickModelError); return; }
+      if (readingModels && quickChoice.agentCli === 'codex' && quickChoice.model) return;
       if (!poolDraft && !draft.trim() && !attachments.hasFiles) return;
       setSending(true);
       try {
@@ -343,6 +337,7 @@ export function WorkbenchPage() {
           model: quickPicker.model || null,
           effort: quickPicker.effort,
           fast_mode: quickPicker.fastMode,
+          require_selected_model: true,
           permission_mode: normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm),
           prompt: text,
           flow,
@@ -404,6 +399,7 @@ export function WorkbenchPage() {
 
           <div className="composer quick-composer" {...(poolDraft ? {} : attachments.handlers)}>
             {!poolDraft && preview}
+            {quickModelError && <div className="notice err" role="alert">{quickModelError}</div>}
             {poolDraft && <div className="row wrap">
               {poolDraft.groups.map((group, index) => <button type="button" className="btn tiny"
                 key={group.key} aria-pressed={currentPoolGroup?.key === group.key} disabled={busy}
@@ -431,6 +427,8 @@ export function WorkbenchPage() {
                 value={quickPicker}
                 hostId={hostId}
                 onChange={handleQuickPickerChange}
+                agents={poolDraft ? FLOW_AGENTS : undefined}
+                disabled={busy}
                 align="up"
                 compact
               />
@@ -455,7 +453,7 @@ export function WorkbenchPage() {
                 className="icon send"
                 aria-label={poolDraft ? '发送全部草稿组' : '创建并发送'}
                 title={poolDraft ? '发送全部草稿组 (Enter)' : '创建并发送 (Enter)'}
-                disabled={(!poolDraft && !draft.trim() && !attachments.hasFiles) || busy}
+                disabled={(!poolDraft && !draft.trim() && !attachments.hasFiles) || busy || quickModelMissing || (readingModels && quickChoice.agentCli === 'codex' && !!quickChoice.model)}
                 onClick={() => void handleQuickStart()}
               >
                 <Icon name="ArrowUp" size={17} />
