@@ -126,8 +126,11 @@ export function parseMenu(screen: string[]): TerminalMenu | null {
     if (sections.length === 1 && sections[0].length >= 12) break;
   }
   const last = sections.at(-1)!.map((r) => r.trim());
-  const asks = last.map((r) => /[?？:：]$/.test(r)).lastIndexOf(true);
-  const title = last.at(asks) ?? '';
+  // Codex puts its reason, often a question too and over several rows, under the question itself.
+  const reason = last.findIndex((r) => /^Reason:/.test(r));
+  const asking = reason > 0 ? last.slice(0, reason) : last;
+  const asks = asking.map((r) => /[?？:：]$/.test(r)).lastIndexOf(true);
+  const title = (asks >= 0 ? asking[asks] : last.at(-1)) ?? '';
   const body = sections.length > 1 ? sections.at(-2)! : [];
   const head = sections.length > 2 ? sections[0].map((r) => r.trim()) : [];
   const hidden = rows.some((r) => MORE_LINES.test(r));

@@ -21,11 +21,12 @@ import {
   resolveClaudeTranscriptPath,
 } from './jsonl-observer.js';
 import { claudeSettingsArg } from '../claude-settings.js';
+import { CodexSessionObserver, codexStatusCallbacks, localCodexRead } from '../codex-transcript.js';
 import type { HookRoute } from '../hook-route.js';
 import { shellQuote } from '../remote/ssh-control.js';
 import { installStatusLine, STATUS_LINE_INSTALL } from '../status-line.js';
 import {
-  CliLink, claudeResumeCommand, endScript, posixCommand, reportEnd, shellExec, type LinkEnd, type ShellExec, type TmuxOptions,
+  CliLink, claudeResumeCommand, cliRootScript, endScript, posixCommand, reportCodexEnd, reportEnd, shellExec, stopCodexTurn, type LinkEnd, type ShellExec, type TmuxOptions,
 } from '../tmux.js';
 import { PtyProcess } from './pty-process.js';
 
@@ -63,6 +64,8 @@ export interface NativeCliObserverRunnerOptions extends NativeAgentBinaries {
   statusLine?: boolean;
   /** Extra environment variables passed to spawned CLI (never alters OAuth or systemPrompt). */
   env?: NodeJS.ProcessEnv;
+  /** Override Codex's home folder, where its session records are (default: $CODEX_HOME or ~/.codex). */
+  codexHome?: string;
 }
 
 interface ManagedNativeSession {
@@ -72,6 +75,10 @@ interface ManagedNativeSession {
   cwd: string;
   link: CliLink;
   observer: JsonlSessionObserver | null;
+  /** Codex's own record of the conversation. */
+  codex: CodexSessionObserver | null;
+  /** What Relay typed into this CLI. */
+  sent: string[];
   callbacks: RunnerCallbacks;
   hookState: HookBridgeState;
 }
@@ -283,14 +290,16 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       cwd: input.cwd, command: this.shellCommand(input, managed), prepare: statusLine ? STATUS_LINE_INSTALL : undefined,
     }, input.prompt);
     managed.observer?.start();
+    managed.codex?.start();
     cb.onStatus(input.prompt ? 'running' : 'idle');
     return { claudeSessionId: managed.claudeSessionId };
   }
 
   async reattach(input: StartSessionInput, cb: RunnerCallbacks): Promise<'alive' | 'gone' | 'waiting'> {
     if (this.sessions.has(input.sessionId)) return 'alive';
-    const managed = this.manage(input, cb);
+    const managed = this.manage(input, cb, true);
     managed.observer?.start();
+    managed.codex?.start();
     return managed.link.reattach();
   }
 
@@ -316,7 +325,8 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       : line(input);
   }
 
-  private manage(input: StartSessionInput, cb: RunnerCallbacks): ManagedNativeSession {
+  /** `again`: back to a CLI from before, whose record may already say a lot. */
+  private manage(input: StartSessionInput, cb: RunnerCallbacks, again = false): ManagedNativeSession {
     const agentCli: AgentCli = input.agentCli ?? 'claude';
     const claudeSessionId =
       agentCli === 'claude'
@@ -352,12 +362,34 @@ export class NativeCliObserverRunner implements RunnerAdapter {
           )
         : null;
 
+    const knownId = input.forkFromClaudeSessionId ? undefined : input.claudeSessionId || undefined;
+    const codex = agentCli === 'codex'
+      ? new CodexSessionObserver({
+        sessionId: input.sessionId,
+        cwd: input.cwd,
+        hostKey: 'local',
+        io: { locate: async (script) => (await this.exec(script)).stdout, read: localCodexRead() },
+        root: () => {
+          if (this.options.tmux) return { script: cliRootScript(this.options.tmux, input.sessionId) };
+          const pid = managed.link.ptyPid;
+          return pid ? { pid } : null;
+        },
+        knownId,
+        sent: () => managed.sent,
+        catchUp: again || Boolean(knownId),
+        pollIntervalMs: this.options.jsonlPollIntervalMs,
+        codexHome: this.options.codexHome,
+      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again))
+      : null;
+
     const managed: ManagedNativeSession = {
       sessionId: input.sessionId,
       agentCli,
       claudeSessionId,
       cwd: input.cwd,
       observer,
+      codex,
+      sent: [...(input.earlierMessages ?? []), ...(input.prompt ? [input.prompt] : [])],
       callbacks: cb,
       hookState,
       link: new CliLink({
@@ -380,7 +412,8 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         cols: input.cols,
         rows: input.rows,
         readyAfterMs: this.options.initialPromptDelayMs,
-        interruptDirect: (pty) => pty.sendInterrupt(),
+        // A signal would end Codex itself, not only its turn.
+        interruptDirect: (pty) => (agentCli === 'codex' ? stopCodexTurn(pty, managed.codex?.turnActive ?? null) : pty.sendInterrupt()),
         onConnected: () => { if (agentCli === 'claude') void this.options.hooks?.prepare(null); },
         onEnd: (end) => this.onEnd(managed, end),
       }),
@@ -390,10 +423,15 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   }
 
   private onEnd(managed: ManagedNativeSession, end: LinkEnd): void {
-    const { observer } = managed;
+    const { observer, codex } = managed;
     // Perform one final JSONL drain before stopping the observer (Claude only)
     if (observer) void observer.pollNow().finally(() => observer.stop());
+    if (codex) void codex.pollNow().finally(() => codex.stop());
     if (this.sessions.get(managed.sessionId) === managed) this.sessions.delete(managed.sessionId);
+    const resumable = Boolean(managed.codex?.transcriptPath || managed.claudeSessionId);
+    if (managed.agentCli === 'codex' && (end.kind === 'terminal' || end.exitCode !== null)) {
+      return reportCodexEnd(managed.callbacks, end, resumable);
+    }
     if (end.kind === 'session') return reportEnd(managed.callbacks, managed.agentCli, end.exitCode);
     const detail =
       end.signal !== null
@@ -405,13 +443,24 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   async sendMessage(sessionId: string, text: string): Promise<void> {
     const managed = this.requireSession(sessionId);
     managed.link.send(text);
+    managed.sent.push(text);
     managed.callbacks.onStatus('running');
   }
 
   async abort(sessionId: string): Promise<void> {
     const managed = this.sessions.get(sessionId);
     if (!managed) return;
+    const codexTurn = managed.agentCli === 'codex' && managed.link.isDirect ? managed.codex?.turnActive ?? null : undefined;
     await managed.link.interrupt();
+    if (codexTurn !== undefined) {
+      managed.callbacks.onEvent({
+        kind: 'system', createdAt: Date.now(),
+        payload: codexTurn === false
+          ? { level: 'info', code: 'native_abort', message: 'Codex 现在没有在回答，没有发送中断。' }
+          : { level: 'info', code: 'native_abort', message: '已请 Codex 停下当前这一轮。' },
+      });
+      return;
+    }
     const agentLabel = managed.agentCli === 'claude' ? 'Claude' : managed.agentCli;
     const sysPayload: SystemEventPayload = {
       level: 'info',
@@ -443,6 +492,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     const managed = this.sessions.get(sessionId);
     this.sessions.delete(sessionId);
     managed?.observer?.stop();
+    managed?.codex?.stop();
     return managed;
   }
 

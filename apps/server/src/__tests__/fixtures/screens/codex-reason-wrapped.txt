@@ -1,0 +1,16 @@
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Do you want to allow writing the current date to
+  /work/cx-out2.txt?
+
+  $ date > /work/cx-out2.txt
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `date > /work/cx-
+     out2.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

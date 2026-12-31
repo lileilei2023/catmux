@@ -216,6 +216,11 @@ export class RouteContext {
       permissionMode: session.permission_mode ?? undefined,
       claudeSessionId: session.claude_session_id ?? undefined,
       retryFailedStart: Boolean(remoteHost && session.last_active_at === null),
+      // A Codex chat from before its id was kept: what it said finds its record.
+      ...(session.agent_cli === 'codex' && !session.claude_session_id ? {
+        earlierMessages: this.db.listEvents(session.id, { limit: 200 })
+          .filter((e) => e.kind === 'user' && typeof e.payload.text === 'string').map((e) => String(e.payload.text)).slice(-20),
+      } : {}),
     };
   }
 
@@ -584,6 +589,12 @@ export class RouteContext {
       transcriptCursor: session.claude_session_id ? this.db.transcriptCursor(sessionId) : undefined,
       // While Relay closes nothing is taken in: what the next start has not read, it will act on.
       onTranscriptOffset: offset => { if (!this.isClosed) this.db.saveTranscriptOffset(sessionId, offset); },
+      // Codex names its conversation itself; kept so that a later start goes on with it.
+      onCliSessionId: (id) => {
+        if (this.isClosed || this.db.getSession(sessionId)?.claude_session_id === id) return;
+        const data = this.db.updateSession(sessionId, { claude_session_id: id });
+        if (data) this.sse.broadcast({ type: 'session', data });
+      },
       outbox: this.db.outbox(sessionId),
       promptSuggestions: this.settings.get().prompt_suggestions,
       onEvent: (event: NormalizedEvent) => {
