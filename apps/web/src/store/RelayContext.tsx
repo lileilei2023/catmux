@@ -10,6 +10,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react';
+import { SOURCE_LABEL, type Item } from '@relay/shared';
 import type {
   Artifact,
   ChatTab,
@@ -55,6 +56,20 @@ import { getHostStatus } from '../api/statusApi';
 export type PageKey = 'work' | 'home' | 'schedule' | 'settings';
 export type SettingsTab = 'project' | 'pipelines' | 'runners' | 'chat' | 'usage';
 export type InspectorTab = 'progress' | 'files' | 'history' | 'diff' | 'tests' | 'art';
+
+export interface PoolDraft {
+  key: string;
+  groups: { items: Pick<Item, 'id' | 'number'>[]; text: string }[];
+}
+
+export function poolDraftText(items: Item[]): string {
+  return items.flatMap(item => [
+    `- #${item.number} ${item.title}（${item.priority} · ${SOURCE_LABEL[item.source]}${item.issue_number ? ` #${item.issue_number}` : ''}）`,
+    ...(item.issue_url ? [`  Issue: ${item.issue_url}`] : []),
+    ...(item.session_id ? [`  来源对话: ${item.session_id}`] : []),
+    ...item.accept.map(criterion => `  - 验收：${criterion}`),
+  ]).join('\n');
+}
 
 /** The place in a chat to show: a tool call, or whatever was said around a moment. */
 export interface ChatAnchor {
@@ -148,6 +163,9 @@ interface RelayContextValue {
   refreshGit: (scope: 'sessions' | 'projects', id: string) => Promise<void>;
   /** An empty composer in a project; the first message makes the chat. */
   startChat: (projectId: string) => void;
+  poolDraft: PoolDraft | null;
+  draftPoolItems: (groups: string[][]) => boolean;
+  dismissPoolDraft: (projectId: string, key: string) => void;
   settingsTab: SettingsTab;
   openSettings: (tab: SettingsTab) => void;
   /** Chats with something new since they were last open. */
@@ -557,6 +575,39 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     setActivePage('work');
     setMobileMenuOpen(false);
   }, [setActivePage]);
+  // A pool draft is separate from any handwritten first message for this project.
+  const [poolDrafts, setPoolDrafts] = useState<Record<string, PoolDraft>>({});
+  const poolDraftSerial = useRef(0);
+  const draftPoolItems = (groups: string[][]): boolean => {
+    const byId = new Map(home.map(({ item }) => [item.id, item]));
+    const selected = groups.map(group => group.map(id => byId.get(id)));
+    const projectId = selected[0]?.[0]?.project_id;
+    if (!projectId || selected.some(group => !group.length || group.some(item => item?.project_id !== projectId || item.status !== 'todo'))) {
+      showToast('部分需求已不在需求池，请刷新后重选');
+      return false;
+    }
+    if (poolDrafts[projectId]) {
+      showToast('已有一份需求池草稿，已为你打开原草稿');
+      startChat(projectId);
+      return false;
+    }
+    const items = selected as Item[][];
+    const draft = {
+      key: `pool:${projectId}:${++poolDraftSerial.current}`,
+      groups: items.map(group => ({ items: group.map(({ id, number }) => ({ id, number })), text: poolDraftText(group) })),
+    };
+    setPoolDrafts(prev => ({ ...prev, [projectId]: prev[projectId] ?? draft }));
+    startChat(projectId);
+    return true;
+  };
+  const dismissPoolDraft = (projectId: string, key: string) => {
+    setPoolDrafts(prev => {
+      if (prev[projectId]?.key !== key) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  };
   const { limits, gitBySession, gitByProject, refreshGit, onLimits, onGit } = useStatus({
     connected: sseStatus === 'connected', projects, activeProjectId, session: sessions.find(s => s.id === activeSessionId) ?? null,
   });
@@ -1485,6 +1536,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     gitByProject,
     refreshGit,
     startChat,
+    poolDraft: !activeSessionId && activeProjectId ? poolDrafts[activeProjectId] ?? null : null,
+    draftPoolItems,
+    dismissPoolDraft,
     settingsTab,
     openSettings,
     sessionNews,

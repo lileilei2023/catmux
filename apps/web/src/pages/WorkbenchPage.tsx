@@ -1,5 +1,5 @@
 import { useAttachments } from '../components/Attachments';
-import { createItem, listPipelines, listTasks } from '../api/flowApi';
+import { createItem, listPipelines, listTasks, startBatch } from '../api/flowApi';
 import type { FlowMode, Task } from '@relay/shared';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
@@ -68,6 +68,8 @@ export function WorkbenchPage() {
     sendMessage,
     abortSession,
     composerDraftSeed,
+    poolDraft,
+    dismissPoolDraft,
     suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
@@ -79,10 +81,14 @@ export function WorkbenchPage() {
 
   const [drafts, setDrafts] = useState(keptDrafts);
   keptDrafts = drafts;
-  const draftKey = activeSession?.id ?? 'project:' + activeProject?.id;
-  const draft = drafts[draftKey] ?? '';
+  const [poolGroup, setPoolGroup] = useState<{ key: string; index: number }>();
+  const poolIndex = poolDraft && poolGroup?.key === poolDraft.key ? poolGroup.index : 0;
+  const poolKey = (index: number) => `${poolDraft?.key}:${index}`;
+  const draftKey = poolDraft ? poolKey(poolIndex) : activeSession?.id ?? 'project:' + activeProject?.id;
+  const initialDraft = poolDraft?.groups[poolIndex]?.text ?? '';
+  const draft = drafts[draftKey] ?? initialDraft;
   function setDraft(value: string | ((prev: string) => string)) {
-    setDrafts(prev => ({ ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] ?? '') : value }));
+    setDrafts(prev => ({ ...prev, [draftKey]: typeof value === 'function' ? value(prev[draftKey] ?? initialDraft) : value }));
   }
   const [sending, setSending] = useState(false);
   const [switchingSession, setSwitchingSession] = useState(false);
@@ -245,9 +251,9 @@ export function WorkbenchPage() {
   const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
   const modeOptions = messageModes(autoFlow);
   const actions = <>
-    {attachments.picker}
-    {inChat && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
-    {target && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
+    {!poolDraft && attachments.picker}
+    {inChat && !poolDraft && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
+    {target && !poolDraft && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
       title="先记下来，不开始做；之后在主页勾选开始" onClick={() => void saveAsItem()}>存为需求</button>}
     <span className="push" />
   </>;
@@ -296,6 +302,17 @@ export function WorkbenchPage() {
       if (!draft.trim() && !attachments.hasFiles) return;
       setSending(true);
       try {
+        if (poolDraft) {
+          const result = await startBatch(poolDraft.groups.map(group => group.items.map(item => item.id)));
+          if (result.problems?.length) {
+            showToast(`部分没有开始：${result.problems.join('；')}`);
+          } else {
+            dismissPoolDraft(activeProject.id, poolDraft.key);
+            showToast(`已开始 ${poolDraft.groups.flatMap(group => group.items).length} 项`);
+          }
+          void reloadHome();
+          return;
+        }
         const text = await attachments.prepare(draft.trim(), hostId);
         const created = await createSession({
           project_id: activeProject.id,
@@ -357,19 +374,30 @@ export function WorkbenchPage() {
           <div className="empty-workbench-head">
             <h3>{activeProject.name}</h3>
             <p className="small">
-              说说要改什么，发出去就开始。一次说好几条需求也可以。
+              {poolDraft ? '这是需求池草稿。可以修改内容；选好模型和权限后，发送才会开始。' : '说说要改什么，发出去就开始。一次说好几条需求也可以。'}
             </p>
           </div>
 
-          <div className="composer quick-composer" {...attachments.handlers}>
-            {preview}
+          <div className="composer quick-composer" {...(poolDraft ? {} : attachments.handlers)}>
+            {!poolDraft && preview}
+            {poolDraft && <div className="row wrap">
+              {poolDraft.groups.map((group, index) => <button type="button" className="btn tiny"
+                key={index} aria-pressed={poolIndex === index} disabled={busy}
+                onClick={() => { setPoolGroup({ key: poolDraft.key, index }); textareaRef.current?.focus(); }}>
+                {poolDraft.groups.length > 1 ? `对话 ${index + 1} · ` : ''}{group.items.map(item => `#${item.number}`).join('、')}
+              </button>)}
+              <button className="textbtn push" type="button" disabled={busy} onClick={() => dismissPoolDraft(activeProject.id, poolDraft.key)}>
+                取消需求池草稿
+              </button>
+            </div>}
             <textarea
               ref={textareaRef}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleQuickKeyDown}
               placeholder={`给 ${AGENT_META[quickPicker.agentCli].label} 发消息…（回车发送，Shift+回车换行）`}
-              aria-label="输入首条指令创建新对话"
+              aria-label={poolDraft ? '编辑需求池草稿' : '输入首条指令创建新对话'}
+              disabled={Boolean(poolDraft && busy)}
               autoFocus
             />
             <div className="row bottom">
@@ -389,19 +417,19 @@ export function WorkbenchPage() {
                 compact
               />
 
-              <button
+              {!poolDraft && <button
                 type="button"
                 className="btn tiny"
                 onClick={() => setNewSessionModalOpen(true)}
               >
                 <Icon name="SlidersHorizontal" size={12} />
                 高级配置
-              </button>
+              </button>}
               <button
                 type="button"
                 className="icon send"
-                aria-label="创建并发送"
-                title="创建并发送 (Enter)"
+                aria-label={poolDraft ? '发送全部草稿组' : '创建并发送'}
+                title={poolDraft ? '发送全部草稿组 (Enter)' : '创建并发送 (Enter)'}
                 disabled={(!draft.trim() && !attachments.hasFiles) || busy}
                 onClick={() => void handleQuickStart()}
               >

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { BatchPlan, Item, NeedsYouItem, Priority, TidyPlan } from '@relay/shared';
-import { applyTidy, planBatch, startBatch, tidyPool } from '../api/flowApi';
+import { applyTidy, planBatch, tidyPool } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { moveTo, type Target } from '../utils/batch';
@@ -20,18 +20,11 @@ function usePlan(ids: string[]) {
   return { plan, error };
 }
 
-async function start(groups: string[][], showToast: (text: string) => void) {
-  const res = await startBatch(groups);
-  const count = groups.flat().length;
-  showToast(res.problems?.length ? `有一部分没开始：${res.problems[0]}` : `已开始 ${count} 项${groups.length > 1 ? `，分给 ${groups.length} 个对话` : ''}`);
-}
-
 /** Who goes with whom, to look at and change before anything starts. */
-export function BatchDialog({ ids, onClose, onStarted }: { ids: string[]; onClose: () => void; onStarted: () => void }) {
-  const { home, showToast } = useRelay();
+export function BatchDialog({ ids, onClose, onDrafted }: { ids: string[]; onClose: () => void; onDrafted: () => void }) {
+  const { home, draftPoolItems } = useRelay();
   const { plan, error } = usePlan(ids);
   const [groups, setGroups] = useState<string[][] | null>(null);
-  const [busy, setBusy] = useState(false);
   useEffect(() => { if (plan) setGroups(plan.groups.filter(g => !g.express).map(g => g.ids)); }, [plan]);
   const byId = new Map(home.map(e => [e.item.id, e.item]));
   const express = plan?.groups.filter(g => g.express) ?? [];
@@ -50,11 +43,11 @@ export function BatchDialog({ ids, onClose, onStarted }: { ids: string[]; onClos
   };
   const chosen = [...express.map(g => g.ids), ...groups ?? []];
 
-  return <div className="overlay" onClick={e => { if (e.target === e.currentTarget && !busy) onClose(); }} onKeyDown={e => { if (e.key === 'Escape' && !busy) onClose(); }}>
-    <section className="modal wide" role="dialog" aria-modal="true" aria-label="分组后开始">
-      <div className="row spread modalhead"><h2>分组后开始</h2>
+  return <div className="overlay" onClick={e => { if (e.target === e.currentTarget) onClose(); }} onKeyDown={e => { if (e.key === 'Escape') onClose(); }}>
+    <section className="modal wide" role="dialog" aria-modal="true" aria-label="分组后起草">
+      <div className="row spread modalhead"><h2>分组后起草</h2>
         <button type="button" className="icon" aria-label="关闭" autoFocus onClick={onClose}><Icon name="X" size={17} /></button></div>
-      <p className="small">按标签、涉及的文件和标题分的，没有花 token。每组开一个对话，一次做完。</p>
+      <p className="small">按标签、涉及的文件和标题分的，没有花 token。发送前可编辑每组草稿并选择模型和权限。</p>
       {error && <div className="notice err">{error}</div>}
       {!plan && !error && <p className="small row"><Icon name="LoaderCircle" size={14} className="spin" />正在分组…</p>}
       {express.map(g => <section key={g.ids[0]} className="batch-group"><h3>单独一趟班车<span>P00，检查通过就直接上线</span></h3>
@@ -63,11 +56,10 @@ export function BatchDialog({ ids, onClose, onStarted }: { ids: string[]; onClos
         <ul className="plainlist">{group.map(id => row(id, i))}</ul></section>)}
       {stay.length > 0 && <section className="batch-group"><h3>留在需求池<span>{plan?.left.length ? '一批放不下，或你选了先不做' : '这次先不做'}</span></h3>
         <ul className="plainlist">{stay.map(id => row(id, 'later'))}</ul></section>}
-      <div className="actions"><button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>
-        <button type="button" className="btn primary" disabled={busy || !chosen.length} onClick={async () => {
-          setBusy(true);
-          try { await start(chosen, showToast); onStarted(); } catch (err) { showToast(errorText(err)); } finally { setBusy(false); }
-        }}>{busy ? '正在开始…' : `开始 ${chosen.flat().length} 项，开 ${chosen.length} 个对话`}</button></div>
+      <div className="actions"><button type="button" className="btn" onClick={onClose}>取消</button>
+        <button type="button" className="btn primary" disabled={!chosen.length} onClick={() => {
+          if (draftPoolItems(chosen)) onDrafted();
+        }}>{`填入草稿：${chosen.flat().length} 项，分 ${chosen.length} 组`}</button></div>
     </section>
   </div>;
 }
@@ -83,9 +75,9 @@ function useBusy() {
   } };
 }
 
-/** Requirements whose moment has come. One click starts them as shown; nothing starts before. */
+/** Requirements whose moment has come. Prepare a draft before dispatching them. */
 export function BatchCard({ need, onIgnore }: CardProps) {
-  const { home, openItem, showToast } = useRelay();
+  const { home, openItem, draftPoolItems } = useRelay();
   const { busy, run } = useBusy();
   const [arranging, setArranging] = useState(false);
   const ids = Array.isArray(need.payload.itemIds) ? need.payload.itemIds as string[] : [];
@@ -100,12 +92,12 @@ export function BatchCard({ need, onIgnore }: CardProps) {
     {need.payload.priority === 'P00' && <p>每条单独一趟班车，检查通过就直接合并和发布，不会再问你。</p>}
     {error && <p className="red">{error}</p>}
     <div className="row wrap">
-      <button type="button" className="btn primary" disabled={busy || !plan} onClick={() => void run(() => start(plan!.groups.map(g => g.ids), showToast))}>
-        <Icon name={busy ? 'LoaderCircle' : 'Play'} size={13} className={busy ? 'spin' : ''} />{ids.length > 1 ? '开始这一批' : '开始'}</button>
+      <button type="button" className="btn primary" disabled={busy || !plan?.groups.length} onClick={() => { if (plan) draftPoolItems(plan.groups.map(g => g.ids)); }}>
+        <Icon name="Play" size={13} />填入草稿</button>
       {several && <button type="button" className="btn" disabled={busy} onClick={() => setArranging(true)}>调整分组</button>}
       <button type="button" className="btn" disabled={busy} onClick={() => void run(onIgnore)}>先不做</button>
     </div>
-    {arranging && <BatchDialog ids={ids} onClose={() => setArranging(false)} onStarted={() => { setArranging(false); void run(async () => {}); }} />}
+    {arranging && <BatchDialog ids={ids} onClose={() => setArranging(false)} onDrafted={() => setArranging(false)} />}
   </div>;
 }
 
