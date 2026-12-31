@@ -47,6 +47,7 @@ import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns 
 import { errorText } from '../api/request';
 import { listTabs } from '../api/tabsApi';
 import { onceStore } from '../utils/attention';
+import { fromDeletedSession, fromDeletedTask, homeSnapshots, withoutNeeds } from '../utils/home';
 import type { AgentLimits, GitState } from '@relay/shared';
 import { useAttention } from './useAttention';
 import { useStatus } from './useStatus';
@@ -259,6 +260,12 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const [homeState, setHomeState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [homeError, setHomeError] = useState<string | null>(null);
   const [flowVersion, setFlowVersion] = useState(0);
+  const homeRequests = useRef(homeSnapshots()).current;
+  const sessionRequests = useRef(homeSnapshots()).current;
+  const invalidateHome = useCallback(() => {
+    homeRequests.invalidate();
+    setFlowVersion(v => v + 1);
+  }, [homeRequests]);
   const [pipelinesVersion, setPipelinesVersion] = useState(0);
   const [runs, setRuns] = useState<Record<string, Run>>({});
   const [trail, setTrail] = useState<Detail[]>([]);
@@ -458,6 +465,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   }, [activeSessionId, mergeRuns]);
 
   const refreshAll = useCallback(async () => {
+    const sessionsCurrent = sessionRequests.request();
+    const needsCurrent = homeRequests.snapshot();
     setLoading(true);
     setLoadError(null);
     try {
@@ -474,8 +483,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setHealth(healthRes);
       setProjects(projectList);
       setRemoteHosts(remoteHostsRes.items ?? []);
-      setSessions(sessionList);
-      setNeedsYou(needsYouRes.items);
+      if (sessionsCurrent()) setSessions(sessionList);
+      if (needsCurrent()) setNeedsYou(needsYouRes.items);
       setInsights(insightsRes);
 
       const nextProjectId =
@@ -484,9 +493,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           : projectList[0]?.id ?? null;
       setActiveProjectId(nextProjectId);
 
+      const knownSessions = sessionsCurrent() ? sessionList : sessionsRef.current;
       const projectSessions = nextProjectId
-        ? sessionList.filter((s) => s.project_id === nextProjectId)
-        : sessionList;
+        ? knownSessions.filter((s) => s.project_id === nextProjectId)
+        : knownSessions;
 
       const nextSessionId =
         activeSessionId && projectSessions.some((s) => s.id === activeSessionId && !s.archived)
@@ -503,30 +513,30 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId, activeSessionId, loadSessionDetails]);
+  }, [activeProjectId, activeSessionId, loadSessionDetails, homeRequests, sessionRequests]);
 
   useEffect(() => {
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const homeRequest = useRef(0);
   const reloadHome = useCallback(async () => {
-    const request = ++homeRequest.current;
+    const current = homeRequests.request();
     try {
-      const [entries, needs] = await Promise.all([getHome(), apiClient.listNeedsYou().catch(() => null)]);
-      if (request !== homeRequest.current) return;
-      if (needs) setNeedsYou(needs.items);
+      const [entries, needs] = await Promise.all([getHome(), apiClient.listNeedsYou()]);
+      if (!current()) return;
+      setNeedsYou(needs.items);
+      for (const item of needs.items) if (item.status === 'pending') announceRef.current(item);
       setHome(entries);
       setHomeState('ready');
       setHomeError(null);
     } catch (err) {
-      if (request !== homeRequest.current) return;
+      if (!current()) return;
       // Keep showing what is known; the next change tries again.
       setHomeState(prev => (prev === 'ready' ? prev : 'error'));
       setHomeError(errorText(err));
     }
-  }, []);
+  }, [homeRequests]);
 
   // One change often comes as several messages, so the list is read once they have settled.
   useEffect(() => {
@@ -622,14 +632,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       hadSseDisconnectRef.current = false;
       void (async () => {
         try {
-          const [sessionList, needsYouRes] = await Promise.all([
-            apiClient.listSessions(),
-            apiClient.listNeedsYou(),
-          ]);
+          const current = sessionRequests.request();
+          let sessionList = await apiClient.listSessions();
+          if (!current()) {
+            const retry = sessionRequests.request();
+            sessionList = await apiClient.listSessions();
+            if (!retry()) return;
+          }
           setSessions(sessionList);
-          setNeedsYou(needsYouRes.items);
-          setFlowVersion(v => v + 1);
-          for (const item of needsYouRes.items) if (item.status === 'pending') announceRef.current(item);
           const curActiveId = activeSessionIdRef.current;
           if (curActiveId && sessionList.some((s) => s.id === curActiveId)) {
             await loadSessionDetails(curActiveId);
@@ -639,7 +649,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
         }
       })();
     }
-  }, [sseStatus, loadSessionDetails]);
+  }, [sseStatus, loadSessionDetails, sessionRequests]);
+
+  const forgetHomeSession = useCallback((id: string) => {
+    const removed = (need: NeedsYouItem) => fromDeletedSession(need, id);
+    setNeedsYou(prev => prev.filter(need => !removed(need)));
+    setHome(prev => withoutNeeds(prev, removed));
+  }, []);
 
   const leaveArchived = useCallback((session: Session) => {
     if (!session.archived) return;
@@ -672,7 +688,11 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           }
           case 'session': {
             const s = env.data;
+            sessionRequests.invalidate();
             const prevSession = sessionsRef.current.find((x) => x.id === s.id);
+            if (!prevSession || prevSession.status !== s.status || prevSession.archived !== s.archived ||
+                prevSession.active_subagents !== s.active_subagents || prevSession.task_id !== s.task_id ||
+                prevSession.agent_cli !== s.agent_cli || prevSession.model !== s.model) invalidateHome();
             if (!prevSession?.archived && s.archived) leaveArchived(s);
             const leftRunning = prevSession?.status === 'running' && s.status !== 'running';
             setSessions((prev) => {
@@ -689,11 +709,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           }
           case 'session_deleted': {
             const deletedId = env.data.id;
+            sessionRequests.invalidate();
+            invalidateHome();
             const currentSessions = sessionsRef.current;
             const deletedSession = currentSessions.find((x) => x.id === deletedId);
             const remaining = currentSessions.filter((x) => x.id !== deletedId);
             setSessions((prev) => prev.filter((x) => x.id !== deletedId));
-            setNeedsYou((prev) => prev.filter((n) => n.session_id !== deletedId));
+            forgetHomeSession(deletedId);
             setEventsBySession((prev) => {
               if (!(deletedId in prev)) return prev;
               const next = { ...prev };
@@ -723,17 +745,25 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           }
           case 'run':
             mergeRuns([env.data]);
-            setFlowVersion(v => v + 1);
+            invalidateHome();
             break;
           case 'train':
             trainRef.current(env.data);
-            setFlowVersion(v => v + 1);
+            invalidateHome();
             break;
+          case 'task_deleted': {
+            const taskId = env.data.id;
+            const removed = (need: NeedsYouItem) => fromDeletedTask(need, taskId);
+            setNeedsYou(prev => prev.filter(need => !removed(need)));
+            setHome(prev => withoutNeeds(prev.filter(entry => entry.item.task_id !== taskId ||
+              ['done', 'cancelled', 'ready'].includes(entry.item.status)), removed));
+            invalidateHome();
+            break;
+          }
           case 'task':
-          case 'task_deleted':
           case 'item':
           case 'pull_request':
-            setFlowVersion(v => v + 1);
+            invalidateHome();
             break;
           case 'tab': {
             const tab = env.data;
@@ -764,7 +794,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
               next[idx] = item;
               return next;
             });
-            setFlowVersion(v => v + 1);
+            invalidateHome();
             if (item.status === 'pending') announceRef.current(item);
             break;
           }
@@ -822,10 +852,17 @@ export function RelayProvider({ children }: { children: ReactNode }) {
             break;
         }
       },
-      (status) => setSseStatus(status),
+      (status) => {
+        setSseStatus(status);
+        if (status === 'connected') invalidateHome();
+        else if (status === 'disconnected') {
+          homeRequests.invalidate();
+          sessionRequests.invalidate();
+        }
+      },
     );
     return disconnect;
-  }, [scheduleDiffRefresh, leaveArchived, mergeRuns, onLimits, onGit]);
+  }, [scheduleDiffRefresh, leaveArchived, mergeRuns, onLimits, onGit, forgetHomeSession, invalidateHome, homeRequests, sessionRequests]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+N, Escape)
   useEffect(() => {
@@ -1104,8 +1141,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
         const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
         await apiClient.deleteSession(sessionId);
 
+        sessionRequests.invalidate();
+        invalidateHome();
         setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-        setNeedsYou((prev) => prev.filter((n) => n.session_id !== sessionId));
+        forgetHomeSession(sessionId);
         setEventsBySession((prev) => {
           if (!(sessionId in prev)) return prev;
           const next = { ...prev };
@@ -1139,7 +1178,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
         return false;
       }
     },
-    [showToast],
+    [showToast, forgetHomeSession, invalidateHome, sessionRequests],
   );
 
   const forkSession = useCallback(
@@ -1290,6 +1329,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       try {
         const updated = await apiClient.resolveNeedsYou(id, { resolution, status });
         setNeedsYou((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+        invalidateHome();
         const labels: Record<NeedsYouResolution['decision'], string> = {
           approve: '已允许执行',
           deny: '已拒绝请求',
@@ -1303,13 +1343,16 @@ export function RelayProvider({ children }: { children: ReactNode }) {
         showToast(`处理失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [showToast],
+    [showToast, invalidateHome],
   );
 
   const answerMenu = useCallback(async (needId: string, index: number) => {
     const updated = await postMenuAnswer(needId, index);
-    if (updated?.id) setNeedsYou(prev => prev.map(x => (x.id === updated.id ? updated : x)));
-  }, []);
+    if (updated?.id) {
+      setNeedsYou(prev => prev.map(x => (x.id === updated.id ? updated : x)));
+      invalidateHome();
+    }
+  }, [invalidateHome]);
 
   const refreshDiff = useCallback(
     async (sessionId: string) => {

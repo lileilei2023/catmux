@@ -3,7 +3,7 @@ import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
 import { formatAgo, formatDay, formatWan } from '../utils/format';
-import { departs, groupHome, needsAbout, needTasks, splitIntake, statusGroups } from '../utils/home';
+import { departs, fromDeletedSession, fromDeletedTask, groupHome, homeSnapshots, needsAbout, needTasks, splitIntake, statusGroups, withoutNeeds } from '../utils/home';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock } from '../utils/pipeline';
 import { contextUse, limitView, limitsOf } from '../utils/limits';
 import { buildProjectTree, projectBadge } from '../utils/projects';
@@ -84,6 +84,37 @@ describe('groups of the home page', () => {
     const fresh = groupHome([entry(item(1, { task_id: 'L' }), 'active')], [stuck]);
     expect(fresh.needs.map(b => ids(b.entries))).toEqual([['i1']]);
     expect(fresh.active).toEqual([]);
+  });
+  it('drops old home and card responses during a burst of notifications or a reconnect', async () => {
+    const snapshots = homeSnapshots();
+    let shown = 'running';
+    const read = (value: string) => {
+      const current = snapshots.request();
+      return () => { if (current()) shown = value; };
+    };
+    const beforeStop = read('running');
+    snapshots.invalidate(); // task stopped, before the debounced refresh starts
+    beforeStop();
+    const beforeDelete = read('needs you');
+    snapshots.invalidate(); // task and session deleted
+    snapshots.invalidate(); // disconnect/reconnect
+    const afterReconnect = read('pool');
+    afterReconnect();
+    beforeDelete();
+    beforeStop();
+    expect(shown).toBe('pool');
+  });
+  it('clears deleted session and task cards from cached entries before the next snapshot', () => {
+    const permission = need('perm', {}, { kind: 'permission', session_id: 'deleted' });
+    const second = need('safe', {}, { kind: 'question', session_id: 'live' });
+    const blocked = need('stopped', { reason: 'lane_blocked', taskId: 'L' }, { task_id: 'L', session_id: 'task:L' });
+    const pool = entry(item(3, { status: 'todo', task_id: null }), 'active');
+    const list = [entry(item(1), 'needs_you', [permission]), entry(item(2, { task_id: 'L' }), 'needs_you', [blocked, second]), pool];
+    const removed = (card: NeedsYouItem) => fromDeletedSession(card, 'deleted') || fromDeletedTask(card, 'L');
+    const out = groupHome(withoutNeeds(list, removed), [permission, blocked, second].filter(card => !removed(card)));
+    expect(out.needs.map(b => b.need?.id)).toEqual(['safe']);
+    expect(ids(out.active).sort()).toEqual(['i1', 'i2']);
+    expect(ids(out.todo)).toEqual(['i3']);
   });
   it('takes one requirement per line, without list marks but with numbers that belong to it', () => {
     expect(splitIntake('- 一\n\n2. 二\n 3、三\n404 页面要改\n* 五')).toEqual(['一', '二', '三', '404 页面要改', '五']);

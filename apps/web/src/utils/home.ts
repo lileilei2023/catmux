@@ -37,6 +37,32 @@ export interface HomeGroups {
 
 const newest = (a: HomeEntry, b: HomeEntry) => b.item.updated_at - a.item.updated_at;
 
+/** Invalidate an in-flight snapshot at notification time, not when its
+ * debounced replacement request finally begins. */
+export function homeSnapshots() {
+  let version = 0;
+  return {
+    invalidate: () => { version++; },
+    snapshot: () => { const at = version; return () => version === at; },
+    request: () => { const at = ++version; return () => version === at; },
+  };
+}
+
+export const fromDeletedSession = (need: NeedsYouItem, sessionId: string) => need.session_id === sessionId;
+export const fromDeletedTask = (need: NeedsYouItem, taskId: string) =>
+  need.task_id === taskId || needTasks(need).includes(taskId);
+
+export function withoutNeeds(entries: HomeEntry[], removed: (need: NeedsYouItem) => boolean): HomeEntry[] {
+  return entries.map(entry => {
+    if (!entry.needs_you.some(removed)) return entry;
+    const needs_you = entry.needs_you.filter(need => !removed(need));
+    const group = entry.group === 'needs_you' && !needs_you.length && entry.item.status !== 'blocked'
+      ? entry.item.status === 'ready' ? 'ready' : entry.item.closed_at !== null || ['done', 'cancelled'].includes(entry.item.status) ? 'done' : 'active'
+      : entry.group;
+    return { ...entry, group, needs_you };
+  });
+}
+
 /**
  * Four groups, with one block for each thing to press. Requirements of one lane share its question, and those
  * that wait for their train stay under "ready": the train asks once for all of them.
