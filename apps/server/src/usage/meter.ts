@@ -19,6 +19,18 @@ export function readUsage(usage: Record<string, unknown>): TokenCounts {
 
 export const promptTokens = (t: TokenCounts) => t.input + t.cacheRead + t.cacheWrite5m + t.cacheWrite1h;
 const isEmpty = (t: TokenCounts) => promptTokens(t) + t.output === 0;
+export const requestCacheHitRate = (t: TokenCounts): number | null => {
+  const prompt = promptTokens(t);
+  return prompt > 0 ? t.cacheRead / prompt : null;
+};
+
+/** Codex includes cache reads and writes in input. An omitted read counter is not a miss. */
+export function readCodexUsage(usage: Record<string, unknown>): TokenCounts | null {
+  const { input_tokens: prompt, cached_input_tokens: cacheRead, output_tokens: output, cache_write_input_tokens: cacheWrite5m = 0 } = usage;
+  const valid = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  if (!valid(prompt) || !valid(cacheRead) || !valid(output) || !valid(cacheWrite5m) || cacheRead + cacheWrite5m > prompt) return null;
+  return { input: prompt - cacheRead - cacheWrite5m, output, cacheRead, cacheWrite5m, cacheWrite1h: 0 };
+}
 
 const toCounts = (d: UsageDelta): TokenCounts => ({
   input: d.inputTokens, output: d.outputTokens, cacheRead: d.cacheReadTokens,
@@ -61,7 +73,7 @@ export class UsageMeter {
       cacheCreateTokens: d.cacheWrite5m + d.cacheWrite1h,
       ephemeral5mTokens: d.cacheWrite5m, ephemeral1hTokens: d.cacheWrite1h,
       costUsd: cost === null ? null : cost - (before?.cost ?? 0),
-      contextTokens: promptTokens(t), model, messageId,
+      contextTokens: promptTokens(t), requestCacheHitRate: requestCacheHitRate(t), model, messageId,
     };
   }
 }

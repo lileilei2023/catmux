@@ -55,7 +55,7 @@ export function hitRateLines(rates: CacheHitRates): string[] {
     `整个对话累计缓存命中 ${formatHitRate(rates.total)}，含所有 lane`,
     rates.main !== null && `主对话 ${formatHitRate(rates.main)}`,
     rates.lane !== null && `lane ${formatHitRate(rates.lane)}`,
-    `最近一次请求 ${formatHitRate(rates.last)}`,
+    rates.last !== null && `最近一次请求 ${formatHitRate(rates.last)}`,
   ].filter((line): line is string => Boolean(line));
 }
 
@@ -97,7 +97,7 @@ export function StatusBar({ session, branch }: StatusBarProps) {
       <DeviceChip hostId={session.remote_host_id} project={projects.find(p => p.id === session.project_id)?.name} cwd={session.cwd} />
       <GitChip session={session} branch={branch} />
 
-      {isClaude && !session.last_active_at ? null : isClaude ? (
+      {isClaude && session.last_active_at && (
         <span
           className={`cache-lamp ${warmthClass}`}
           title={[
@@ -107,15 +107,21 @@ export function StatusBar({ session, branch }: StatusBarProps) {
         >
           <span className={`dot ${warmth.isWarm ? 'live' : ''}`} />
           <span>{warmthLabel}</span>
-          {rates && <span className="cache-hit-total">· {formatHitRate(rates.total)}</span>}
+          {rates ? <span className="cache-hit-total">· {formatHitRate(rates.total)}</span> : <span className="cache-hit-unknown">· 命中未上报</span>}
         </span>
-      ) : (
+      )}
+      {!isClaude && (
         <span
-          className="cache-lamp warm-1h"
+          className="runner-lamp"
           title={`${AGENT_META[agentCli].label} 交互式原生 PTY 会话`}
         >
           <span className={`dot ${session.status === 'running' ? 'live' : ''}`} />
           <span>{AGENT_META[agentCli].shortLabel} · 交互式 PTY</span>
+        </span>
+      )}
+      {(!isClaude || !session.last_active_at) && (
+        <span className="cache-lamp cache-usage" title={rates ? hitRateLines(rates).join('\n') : `${AGENT_META[agentCli].label} 尚未上报可用于计算缓存命中率的用量`}>
+          {rates ? <span className="cache-hit-total">缓存命中 {formatHitRate(rates.total)}</span> : <span className="cache-hit-unknown">缓存命中未上报</span>}
         </span>
       )}
 

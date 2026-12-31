@@ -18,7 +18,6 @@ import type {
   SessionStatus,
   StartSessionInput,
   UsageDelta,
-  UsageEventPayload,
 } from '@relay/shared';
 import type { RelayDatabase } from '../db/database.js';
 import { SettingsStore } from '../db/settings.js';
@@ -646,20 +645,9 @@ export class RouteContext {
         if (this.isClosed) return;
         // A fork's transcript starts with a copy of the parent's, already paid for there.
         if (session.parent_session_id && usage.at && usage.at < session.created_at) return;
-        const result = this.db.applySessionUsage(sessionId, usage);
+        const result = this.db.recordSessionUsage(sessionId, usage);
         if (!result) return;
-        const usagePayload: UsageEventPayload = {
-          usage,
-          cacheTtlSec: result.cacheTtlSec,
-          cacheHitRate: result.cacheHitRate,
-        };
-        const savedEvent = this.db.appendEvent({
-          session_id: sessionId,
-          kind: 'usage',
-          payload: usagePayload as unknown as Record<string, unknown>,
-          created_at: usage.at,
-        });
-        this.sse.broadcast({ type: 'event', data: savedEvent });
+        this.sse.broadcast({ type: 'event', data: result.event });
         this.sse.broadcast({ type: 'session', data: result.session });
         this.sse.broadcast({
           type: 'usage',

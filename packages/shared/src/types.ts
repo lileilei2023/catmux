@@ -414,6 +414,8 @@ export interface Session {
   cache_ttl_sec: number;
   last_active_at: number | null;
   last_cache_hit_rate: number;
+  /** A measured rate for the main chat's latest request; null when not known. */
+  last_request_cache_hit_rate?: number | null;
   total_input_tokens: number;
   total_cache_read: number;
   total_cache_create: number;
@@ -609,6 +611,15 @@ export interface GitState {
 
 // ---- Usage, Cache & Insights ----
 
+/** Monotonic counters in one Codex transcript, before Relay takes the difference. */
+export interface CodexUsageSnapshot {
+  recordId: string;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+  outputTokens: number;
+}
+
 export interface UsageDelta {
   inputTokens: number;
   cacheReadTokens: number;
@@ -621,9 +632,12 @@ export interface UsageDelta {
   contextPct?: number;
   /** Prompt size of the request this belongs to, not a delta. */
   contextTokens?: number;
+  /** Cache read share of the full request, which may be emitted in several deltas. */
+  requestCacheHitRate?: number | null;
   model?: string;
   /** Claude's message id; one request is written over several transcript lines. */
   messageId?: string;
+  codexSnapshot?: CodexUsageSnapshot;
   /** When the request was made, by the transcript's clock. */
   at?: number;
   isSubagent?: boolean;
