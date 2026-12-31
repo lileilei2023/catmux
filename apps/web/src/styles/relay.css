@@ -3004,3 +3004,27 @@ label.field > * {
 .departure-runs li + li { border-top: 1px solid var(--line); }
 .departure-runs .textbtn { margin: 0 2px 0 6px; }
 .departure-runs .grow .small { margin-left: 7px; }
+
+/* Models as the device lists them */
+.mep-source { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 13px; border-top: 1px solid #f3f1ec; font-size: 11.5px; line-height: 1.45; color: #96938a; }
+.mep-source span { min-width: 0; overflow-wrap: anywhere; }
+.mep-source .icon { flex: none; width: 24px; height: 24px; }
+.machine-models { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.machine-models b { font-weight: 550; margin-right: 3px; }
+.machine-models .tag { overflow-wrap: anywhere; }
+
+/* Which device the input box works on */
+.device-chip { min-width: 0; max-width: 100%; }
+.device-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-name { max-width: 170px; font-weight: 550; color: var(--muted); }
+.device-host { max-width: 130px; }
+.device-project { max-width: 150px; }
+.device-project::before { content: '·'; margin-right: 5px; }
+.device-chip b { flex: none; font-weight: 600; }
+.meta .device-chip.is-away { background: #ffeced; color: var(--red); }
+.device-chip.is-away .device-name { color: inherit; }
+@media (max-width: 760px) {
+  .device-name { max-width: 92px; }
+  .device-project { max-width: 84px; }
+}
+#toast { white-space: pre-line; overflow-wrap: anywhere; }

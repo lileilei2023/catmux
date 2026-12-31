@@ -77,6 +77,8 @@ export type GateCheckStatus = 'pass' | 'fail' | 'skipped';
 export type RemoteHostStatus = 'unknown' | 'online' | 'offline' | 'error';
 export type AgentCli = 'claude' | 'codex' | 'agy' | 'custom';
 export type EffortLevel = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+/** From least to most. */
+export const EFFORT_ORDER: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 export type PermissionMode = 'ask' | 'accept_edits' | 'auto' | 'full_access';
 
 export interface AgentPermissionOption {
@@ -213,6 +215,42 @@ export interface AgentModelOption {
   fullId?: string;
   /** Listed under "more models" instead of among the usual ones. */
   more?: boolean;
+  /** What the device says this model takes; absent when it was not asked. */
+  efforts?: EffortLevel[];
+}
+
+/** The models of one agent on one device. */
+export interface AgentModels {
+  agent: AgentCli;
+  /** The device named them itself. Otherwise this is the built-in list and `note` says why. */
+  detected: boolean;
+  models: AgentModelOption[];
+  /** The device's own settings, which apply when nothing is picked. */
+  current: string | null;
+  current_effort: EffortLevel | null;
+  note: string | null;
+}
+
+export interface DeviceModels {
+  agents: AgentModels[];
+  checked_at: number;
+}
+
+const lastPart = (id: string) => id.slice(id.lastIndexOf('/') + 1);
+
+/** The device's full name for a model, also when it goes by another prefix there; null when it is not there. */
+export function deviceModel(list: AgentModels, name: string): string | null {
+  const ids = [...new Set([...list.models.map((m) => m.id), ...(list.current ? [list.current] : [])])];
+  if (ids.includes(name)) return name;
+  const same = ids.filter((id) => lastPart(id) === lastPart(name));
+  return same.length === 1 ? same[0] : null;
+}
+
+/** The nearest effort the model takes, rather less than more. */
+export function fitEffort(effort: EffortLevel, efforts: EffortLevel[] | undefined): EffortLevel {
+  if (effort === 'default' || !efforts?.length || efforts.includes(effort)) return effort;
+  const known = EFFORT_ORDER.filter((x) => efforts.includes(x));
+  return known.filter((x) => EFFORT_ORDER.indexOf(x) < EFFORT_ORDER.indexOf(effort)).at(-1) ?? known[0] ?? 'default';
 }
 
 /**
