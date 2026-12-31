@@ -1,7 +1,8 @@
 // What the home page says about each requirement, worked out from the records.
 
-import { blockLabel, isTrustedItem, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
+import { blockLabel, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
+import { whyWaiting } from './rules.js';
 
 const LANE_STEP: Record<string, string> = {
   prepare: '正在准备', check: '正在检查', review: '正在审查', open_pr: '正在开 PR', merge: '正在上车',
@@ -9,14 +10,14 @@ const LANE_STEP: Record<string, string> = {
 const TRAIN_STEP: Record<string, string> = { check: '正在检查班车', review: '正在审查班车', confirm: '等你确认发车', merge: '正在合进主干', release: '正在发布' };
 const MAX_CLOSED = 200;
 
-interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[] }
+interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[]; why: (item: Item) => string }
 
 function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | undefined, r: Records): string {
   if (item.status === 'done') return train?.released_at ? '已发布' : '已完成';
   if (item.status === 'cancelled') return item.note ?? '已取消';
   if (item.status === 'blocked') return item.note ?? '停下了';
   if (item.status === 'todo' && task?.block_index != null) return '排队中';
-  if (item.status === 'todo') return isTrustedItem(item, e.project(item.project_id).config) ? '还没开始' : '外部的人提的，等你确认';
+  if (item.status === 'todo') return r.why(item);
   if (item.status === 'ready') {
     if (train && !e.trainOver(train)) {
       const others = e.pendingLanes(train).length;
@@ -58,7 +59,13 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
 }
 
 function records(e: FlowEngine, projectId?: string): Records {
+  const pools = new Map<string, (item: Item) => string>();
   return {
+    why(item) {
+      const known = pools.get(item.project_id) ?? whyWaiting(e.ctx, item.project_id);
+      pools.set(item.project_id, known);
+      return known(item);
+    },
     cards: e.db.listNeedsYou({ status: 'pending' }), prs: e.store.listPullRequests({ projectId }),
     tasks: new Map(e.db.listTasks({ projectId }).map((x) => [x.id, x])), trains: new Map(e.db.listTrains(projectId).map((x) => [x.id, x])),
   };

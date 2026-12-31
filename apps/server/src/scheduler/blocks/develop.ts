@@ -100,7 +100,7 @@ function setApart(e: FlowEngine, task: Task, item: Item, note: string, shas: str
   if (!session) { e.setItem(item.id, { status: 'blocked', note }); return; }
   const linked = session.task_id;
   const lane = e.createLane(session, {
-    key: `${task.lane_key ?? 'A'}-${item.number}`, agent: task.context?.builder, items: [item], files: task.context?.files ?? [], batch: task.batch_id ?? task.id, blocked: note,
+    key: `${task.lane_key ?? 'A'}-${item.number}`, agent: task.context?.builder, express: task.context?.express, items: [item], files: task.context?.files ?? [], batch: task.batch_id ?? task.id, blocked: note,
     detail: shas.length ? `上次写到一半的提交已从原来的 lane 撤下，需要时可以 cherry-pick：${shas.map((x) => x.slice(0, 10)).join(' ')}` : undefined,
   });
   if (linked) e.db.linkSessionTask(session.id, linked);

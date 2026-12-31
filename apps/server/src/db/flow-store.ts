@@ -123,8 +123,8 @@ export class FlowStore {
     this.patch('tasks', taskId, ['batch_id', 'lane_key', 'block_index'], patch as Row, true);
   }
 
-  setTrain(trainId: string, patch: Partial<Pick<Train, 'block_index' | 'merged_sha' | 'released_at'>>): void {
-    this.patch('trains', trainId, ['block_index', 'merged_sha', 'released_at'], patch as Row, true);
+  setTrain(trainId: string, patch: Partial<Pick<Train, 'block_index' | 'merged_sha' | 'released_at' | 'express'>>): void {
+    this.patch('trains', trainId, ['block_index', 'merged_sha', 'released_at', 'express'], patch as Row, true);
   }
 
   // ---- Items ----
@@ -241,6 +241,19 @@ export class FlowStore {
   setState(projectId: string, key: string, value: unknown): void {
     this.db.prepare(`INSERT INTO project_state VALUES (?, ?, ?, ?) ON CONFLICT(project_id, key)
       DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`).run(projectId, key, JSON.stringify(value), Date.now());
+  }
+
+  /** Several changes that only make sense together. */
+  atomic<T>(work: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = work();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ---- Engine state ----

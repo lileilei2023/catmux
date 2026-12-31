@@ -19,8 +19,8 @@ const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, 
 const temp = (name: string) => realpathSync(mkdtempSync(join(tmpdir(), `relay-${name}-`)));
 
 export class Chat implements RunnerAdapter {
-  readonly mode = 'native' as const;
-  readonly supportsUnattended = false;
+  constructor(readonly mode: 'native' | 'api_sdk' = 'native') {}
+  get supportsUnattended() { return this.mode === 'api_sdk'; }
   sent: Array<{ id: string; text: string }> = [];
   starts: StartSessionInput[] = [];
   private cb = new Map<string, RunnerCallbacks>();
@@ -135,7 +135,7 @@ export class GitHub {
   }
 }
 
-export interface WorldOptions { github?: boolean; config?: object; pipeline?: string; app?: CreateRelayAppOptions; files?: Record<string, string> }
+export interface WorldOptions { github?: boolean; /** With an API key, and a second agent that works with it. */ api?: boolean; config?: object; pipeline?: string; app?: CreateRelayAppOptions; files?: Record<string, string> }
 
 export async function world(options: WorldOptions = {}) {
   const cwd = temp('repo'); const home = temp('home');
@@ -162,12 +162,14 @@ export async function world(options: WorldOptions = {}) {
   const gh = new GitHub(origin);
   const file = join(home, 'relay.sqlite');
   const w = {
-    cwd, home, git, gh, origin, chat: new Chat(), handle: undefined as unknown as RelayAppHandle, projectId: '',
+    cwd, home, git, gh, origin, chat: new Chat(), api: new Chat('api_sdk'), handle: undefined as unknown as RelayAppHandle, projectId: '',
     sh, get db() { return w.handle.db; }, get flow() { return w.handle.db.flow; },
     async open() {
       w.chat = new Chat();
+      w.api = new Chat('api_sdk');
       w.handle = await createRelayApp({
-        dbPath: file, seedDefaultProject: false, startCron: false, autoRegisterApiSdk: false, runners: { native: w.chat },
+        dbPath: file, seedDefaultProject: false, startCron: false, autoRegisterApiSdk: false, runners: { native: w.chat, ...(options.api ? { api_sdk: w.api } : {}) },
+        ...(options.api ? { env: { ...process.env, ANTHROPIC_API_KEY: 'test' } } : {}),
         ...(options.github ? { ghExec: gh.exec } : {}), ...options.app,
         engine: { pollJobsMs: 60, pollPullRequestsMs: 0, hostExec: () => hostExec(null), ...options.app?.engine },
       });

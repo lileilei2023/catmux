@@ -7,9 +7,12 @@ import { errorText, type FlowEngine } from './engine.js';
 const CLOSED_NOTE = 'Issue 已在 GitHub 上关闭';
 const SYNC_KEY = 'issue_sync';
 
-/** Still in the pool: written down, and no lane was made for it. */
-export const inPool = (e: FlowEngine, item: Item): boolean =>
-  item.status === 'todo' && (!item.task_id || e.db.getTask(item.task_id)?.block_index == null);
+/** Still in the pool: written down, no lane was made for it, and no rule has taken it to start it. */
+export function inPool(e: FlowEngine, item: Item): boolean {
+  if (item.status !== 'todo') return false;
+  const task = item.task_id ? e.db.getTask(item.task_id) : null;
+  return !task || (task.block_index == null && !task.context?.auto);
+}
 
 /** Issues that are known already, also those that live on in a lane that will close them. */
 export function knownIssues(e: FlowEngine, projectId: string): Set<number> {

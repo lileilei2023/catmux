@@ -300,6 +300,8 @@ export interface Departure {
   github: boolean;
   /** Reasons it cannot leave now. */
   problems: string[];
+  /** Why a P00 train asks although it would normally leave by itself. */
+  asks_because?: string[];
   /** Lanes that are not done yet; they take the next train if this one leaves now. */
   later: Array<{ task_id: string; title: string }>;
 }

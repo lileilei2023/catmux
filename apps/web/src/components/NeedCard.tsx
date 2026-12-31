@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import type { GateReport, NeedsYouItem } from '@relay/shared';
-import { depart, retryLane, skipReview } from '../api/flowApi';
+import { depart, retryLane, skipReview, startItems } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { needScope, needTask, needTasks, needTrain } from '../utils/home';
@@ -43,6 +43,8 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
 
   if (reason === 'confirm_departure' && trainId) return <DepartureCard trainId={trainId} titled={inChat}
     stopped={payload.stopped ? str(payload.detail) ?? need.title : null} />;
+
+  if (reason === 'batch_ready') return <BatchCard need={need} onIgnore={() => resolveNeedsYou(need.id, { decision: 'dismiss' }, 'dismissed')} />;
 
   if (reason === 'terminal_menu') return <TerminalMenu need={need} inChat={inChat} />;
 
@@ -107,6 +109,28 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
       {files.length > 6 && <li className="small">还有 {files.length - 6} 个文件</li>}</ul>}
     {output && <pre className="need-tail">{output.split('\n').slice(-14).join('\n')}</pre>}
     <div className="row wrap">{actions}</div>
+  </div>;
+}
+
+/** Requirements whose moment has come. One click starts them; nothing starts before. */
+function BatchCard({ need, onIgnore }: { need: NeedsYouItem; onIgnore: () => Promise<unknown> }) {
+  const { home, openItem, reloadHome, showToast } = useRelay();
+  const [busy, setBusy] = useState(false);
+  const ids = Array.isArray(need.payload.itemIds) ? need.payload.itemIds as string[] : [];
+  const items = home.filter(e => ids.includes(e.item.id)).map(e => e.item);
+  const urgent = need.payload.priority === 'P00';
+  async function run(work: () => Promise<unknown>, done?: string) {
+    setBusy(true);
+    try { await work(); if (done) showToast(done); await reloadHome(); } catch (err) { showToast(errorText(err)); } finally { setBusy(false); }
+  }
+  return <div className="need">
+    <ul className="plainlist">{items.map(item => <li key={item.id}><button type="button" className="linkrow cut" onClick={() => openItem(item.id)}>#{item.number} {item.title}</button></li>)}</ul>
+    {urgent && <p>每条单独一趟班车，检查通过就直接合并和发布，不会再问你。</p>}
+    <div className="row wrap">
+      <button type="button" className="btn primary" disabled={busy} onClick={() => void run(() => startItems(ids), `已开始 ${ids.length} 项`)}>
+        <Icon name={busy ? 'LoaderCircle' : 'Play'} size={13} className={busy ? 'spin' : ''} />{ids.length > 1 ? `开始这 ${ids.length} 条` : '开始'}</button>
+      <button type="button" className="btn" disabled={busy} onClick={() => void run(onIgnore)}>先不做</button>
+    </div>
   </div>;
 }
 

@@ -47,4 +47,22 @@ export interface IssueSync {
 
 export interface PoolState {
   sync: IssueSync | null;
+  /** The mode in force; "auto" falls back to "remind" while it is not allowed. */
+  mode: RuleMode;
+  /** Why this project cannot start work by itself; null when it can. */
+  auto_blocked: string | null;
+}
+
+// ---- When something starts ----
+
+/** remind: one card per batch, one click starts it. auto: starts by itself, only with an API key. */
+export type RuleMode = 'off' | 'remind' | 'auto';
+export const DEFAULT_P1_BATCH = 5;
+export const DEFAULT_P2_BATCH = 10;
+
+/** How many of a priority have to come together before anything happens. */
+export function batchSize(priority: Priority, config: Pick<ProjectConfig, 'p1Batch' | 'p2Batch'>): number {
+  if (priority === 'P1') return Math.max(1, Math.floor(config.p1Batch ?? DEFAULT_P1_BATCH));
+  if (priority === 'P2') return Math.max(2, Math.floor(config.p2Batch ?? DEFAULT_P2_BATCH));
+  return 1;
 }

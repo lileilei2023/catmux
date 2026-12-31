@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { pipelineIdForTemplate, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
-import { getSuggestedCommands, listPipelines } from '../api/flowApi';
+import { DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, pipelineIdForTemplate, type PoolState, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
+import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
@@ -32,11 +32,16 @@ function Form({ project }: { project: Project }) {
   const [sync, setSync] = useState(project.config.issueSync ?? false);
   const [minutes, setMinutes] = useState(String(project.config.issueSyncMinutes ?? 10));
   const [authors, setAuthors] = useState((project.config.trustedIssueAuthors ?? []).join(', '));
+  const [rules, setRules] = useState<RuleMode>(project.config.rules ?? 'remind');
+  const [p1, setP1] = useState(String(project.config.p1Batch ?? DEFAULT_P1_BATCH));
+  const [p2, setP2] = useState(String(project.config.p2Batch ?? DEFAULT_P2_BATCH));
+  const [pool, setPool] = useState<PoolState | null>(null);
   const [pipelines, setPipelines] = useState<Pipeline[]>([]);
   const [looked, setLooked] = useState<'looking' | 'found' | 'none' | { error: string }>('looking');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => { listPipelines(project.id).then(setPipelines, () => {}); }, [project.id, pipelinesVersion]);
+  useEffect(() => { getPool(project.id).then(setPool, () => {}); }, [project.id]);
   // The first time, commands found in the project are filled in and wait for a look.
   useEffect(() => {
     if (reviewed) return;
@@ -61,6 +66,7 @@ function Form({ project }: { project: Project }) {
         ...Object.fromEntries(COMMANDS.map(({ key }) => [key, commands[key].trim()])),
         maxLanes: Math.min(8, Math.max(1, Math.round(Number(lanes)) || 3)),
         allowedBashPrefixes: prefixes.split(/[\n,，]/).map(x => x.trim()).filter(Boolean),
+        rules, p1Batch: Math.min(50, Math.max(1, Math.round(Number(p1)) || DEFAULT_P1_BATCH)), p2Batch: Math.min(100, Math.max(2, Math.round(Number(p2)) || DEFAULT_P2_BATCH)),
         issueSync: sync, issueSyncMinutes: Math.min(1440, Math.max(1, Math.round(Number(minutes)) || 10)),
         trustedIssueAuthors: authors.split(/[\s,，]+/).map(x => x.replace(/^@/, '')).filter(Boolean),
         commandsReviewed: true,
@@ -94,6 +100,22 @@ function Form({ project }: { project: Project }) {
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane
         <input type="number" min={1} max={8} value={lanes} onChange={e => setLanes(e.target.value)} /></label>
+    </section>
+    <section>
+      <h3>什么时候开始</h3>
+      <label className="field">到条件时
+        <select value={rules} onChange={e => setRules(e.target.value as RuleMode)}>
+          <option value="remind">提醒我，我点一下才开始</option>
+          <option value="auto" disabled={Boolean(pool?.auto_blocked) && rules !== 'auto'}>全自动开始（要 API Key）</option>
+          <option value="off">不提醒</option>
+        </select></label>
+      {pool?.auto_blocked && <p className={`small ${rules === 'auto' ? 'orange' : ''}`}>{pool.auto_blocked}。</p>}
+      <dl className="facts">
+        <dt>P00</dt><dd>立即开始，单独一趟班车；检查通过就直接合并和发布，不再问你。没有检查命令、检查没通过或来源不受信任时停下来问。</dd>
+        <dt>P0</dt><dd>立即开始，上下一班车</dd>
+        <dt>P1</dt><dd className="row wrap">攒够<input type="number" min={1} max={50} className="tiny-number" aria-label="P1 攒够几条" value={p1} onChange={e => setP1(e.target.value)} />条一起开始</dd>
+        <dt>P2</dt><dd className="row wrap">只积累；到<input type="number" min={2} max={100} className="tiny-number" aria-label="P2 到几条提醒整理" value={p2} onChange={e => setP2(e.target.value)} />条时提醒你整理</dd>
+      </dl>
     </section>
     <section>
       <h3>GitHub Issue</h3>

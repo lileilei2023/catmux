@@ -298,6 +298,10 @@ export interface ProjectConfig {
   issueSyncMinutes?: number;
   /** Beside members of the repository: whose issues may set rules in motion. */
   trustedIssueAuthors?: string[];
+  /** What happens once enough requirements of a priority have come together. */
+  rules?: 'off' | 'remind' | 'auto';
+  p1Batch?: number;
+  p2Batch?: number;
   dailyBudgetUsd?: number;
   forbiddenPaths?: string[];
   maxBinaryBytes?: number;
@@ -321,6 +325,8 @@ export interface Train {
   block_index?: number | null;
   merged_sha?: string | null;
   released_at?: number | null;
+  /** Carries one P00 lane and nothing else. */
+  express?: boolean;
   id: string;
   project_id: string;
   name: string;
@@ -454,6 +460,10 @@ export interface TaskContext {
   permission?: PermissionMode;
   /** Who builds this lane, when the plan said so; otherwise its pipeline decides. */
   builder?: 'claude' | 'codex';
+  /** P00: a train of its own, which leaves by itself once its checks have passed. */
+  express?: boolean;
+  /** Started by a rule while nobody was there; needs an API key. */
+  auto?: boolean;
 }
 
 export interface Task {

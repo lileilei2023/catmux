@@ -234,7 +234,8 @@ export async function createRelayApp(
   await ctx.reattachUnfinished();
   engine.start();
 
-  const automation = new Automation(engine);
+  const automation = new Automation(ctx);
+  ctx.automation = automation;
   if (options.startCron !== false) {
     cronScheduler.syncSchedules();
     void cronScheduler.reconcileMissedWindows().catch(() => {});

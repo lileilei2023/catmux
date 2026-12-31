@@ -1,9 +1,10 @@
 // What Relay does by the clock, without a model: it looks at the issues of
-// projects that want it. What was done is written down, so a restart neither
-// repeats nor forgets it.
+// projects that want it, and at what the pool's priorities ask for. What was
+// done is written down, so a restart neither repeats nor forgets it.
 
-import type { FlowEngine } from './engine.js';
+import type { RouteContext } from '../routes/context.js';
 import { lastSync, syncIssues } from './issues.js';
+import { applyRules, runQueued } from './rules.js';
 
 const TICK_MS = 30_000;
 export const DEFAULT_SYNC_MINUTES = 10;
@@ -12,7 +13,11 @@ export class Automation {
   private timer: NodeJS.Timeout | null = null;
   private running: Promise<void> | null = null;
 
-  constructor(private readonly engine: FlowEngine) {}
+  private woken: NodeJS.Timeout | null = null;
+
+  constructor(private readonly ctx: RouteContext) {}
+
+  private get engine() { return this.ctx.engine; }
 
   start(): void {
     this.timer = setInterval(() => void this.tick(), TICK_MS);
@@ -20,9 +25,21 @@ export class Automation {
     void this.tick();
   }
 
+  /** The pool has changed: look at it soon instead of at the next round. */
+  wake(): void {
+    if (!this.timer || this.woken) return;
+    this.woken = setTimeout(() => {
+      this.woken = null;
+      // A round under way may have passed the project already.
+      void Promise.resolve(this.running).then(() => this.tick());
+    }, 300);
+    this.woken.unref();
+  }
+
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    if (this.woken) clearTimeout(this.woken);
+    this.timer = this.woken = null;
     await this.running;
   }
 
@@ -40,6 +57,13 @@ export class Automation {
       if (e.stopped) return;
       const { issueSync, issueSyncMinutes } = project.config;
       if (issueSync && now - (lastSync(e, project.id)?.at ?? 0) >= Math.max(1, issueSyncMinutes ?? DEFAULT_SYNC_MINUTES) * 60_000) await syncIssues(e, project);
+      if (e.stopped) return;
+      const fresh = e.db.getProject(project.id);
+      if (!fresh) continue;
+      try {
+        applyRules(this.ctx, fresh);
+        await runQueued(this.ctx, fresh);
+      } catch (err) { if (!e.stopped) console.error(`[relay-server] rules of ${project.id}:`, err); }
     }
   }
 }

@@ -2983,3 +2983,9 @@ label.field > * {
 .prio.is-P2 { color: var(--muted); font-weight: 400; }
 .issue-text { max-height: 320px; overflow: auto; margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: white; font: inherit; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .home-section > p a { color: var(--accent-text); }
+.settings-form input.tiny-number { width: 62px; height: 28px; margin: 0 6px; padding: 0 6px; }
+.settings-form dd { font-size: 13px; }
+.settings-form .facts { margin-top: 10px; }
+.settings-form dd.row { gap: 0; }
+.need .plainlist .linkrow { display: block; max-width: 100%; text-align: left; }
+.need .plainlist .linkrow:hover { text-decoration: underline; }

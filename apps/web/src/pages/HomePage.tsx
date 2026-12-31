@@ -114,6 +114,9 @@ export function HomePage() {
     </div>
 
     {view === 'history' ? <HistoryList projectId={all ? null : activeProject.id} query={query} onQuery={text => show({ query: text })} projectName={projectName} /> : <>
+    {groups.needs.length > 0 && <Section title="需要你" count={groups.needs.length}>
+      <NeedSection blocks={groups.needs} projectName={projectName} trainProject={id => projectName(trains[id]?.project_id ?? null)} chatName={id => sessionById.get(id)?.title} />
+    </Section>}
     <Pool todo={groups.todo} projectName={projectName} />
 
     {!activeProject.config.commandsReviewed && homeState === 'ready' && <div className="notice row wrap">
@@ -131,9 +134,6 @@ export function HomePage() {
       <button type="button" className="btn primary" onClick={() => void reloadHome()}>重试</button>
     </div>}
 
-    {groups.needs.length > 0 && <Section title="需要你" count={groups.needs.length}>
-      <NeedSection blocks={groups.needs} projectName={projectName} trainProject={id => projectName(trains[id]?.project_id ?? null)} chatName={id => sessionById.get(id)?.title} />
-    </Section>}
     {active.length > 0 && <Section title="进行中" count={active.length}>
       {active.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
     </Section>}

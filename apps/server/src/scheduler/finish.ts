@@ -7,6 +7,7 @@ import { cleanLane, cleanRemoteBranch, landLane, landTrain, recordLanePullReques
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { enabled, errorText, type FlowEngine } from './engine.js';
 import { mainBranch } from './blocks/prepare.js';
+import { expressProblems } from './blocks/express.js';
 import { checksOf } from './record.js';
 
 /** The last block is behind it. */
@@ -70,6 +71,7 @@ export async function departure(e: FlowEngine, train: Train): Promise<Departure>
   return {
     train, items: lanes.flatMap((x) => e.laneItems(x)), pull_requests: prs, others, checks: checksOf(e, train, lanes),
     release_command: releaseCommand(e, project, train), target_branch: train.base_branch, github: access.state !== 'local', problems,
+    ...(train.express && !train.merged_sha ? { asks_because: expressProblems(e, project, train) } : {}),
     later: e.pendingLanes(train).map((x) => ({ task_id: x.id, title: x.title })),
   };
 }

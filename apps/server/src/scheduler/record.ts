@@ -102,8 +102,10 @@ export function trainView(e: FlowEngine, train: Train): TrainView {
   if (over) {
     cautions.push(...lookBack(aboard, stages));
     if (done && !blocks.some((x) => x.kind === 'confirm')) cautions.push({ level: 'info', text: '没有经过人工确认' });
+    if (train.express && e.store.listRuns({ trainId: train.id, status: 'passed' }).some((x) => x.block === 'confirm' && x.summary?.startsWith('按 P00 规则'))) cautions.push({ level: 'info', text: '按 P00 规则自动上线，没有经过人工确认' });
     if (lanes.some((x) => x.state === 'left')) cautions.push({ level: 'info', text: `有 ${lanes.filter((x) => x.state === 'left').length} 条 lane 没赶上` });
   } else {
+    if (train.express) cautions.push({ level: 'warn', text: 'P00：只带这一条，检查通过就直接合并和发布，不会先问你' });
     const stopped = lanes.filter((x) => x.state === 'stopped').length;
     if (stopped) cautions.push({ level: 'warn', text: `有 ${stopped} 条 lane 停下了，发车不会带上` });
     if (train.ci_status === 'fail') cautions.push({ level: 'warn', text: '班车 PR 的 CI 没通过' });

@@ -59,6 +59,7 @@ export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
       {onClose && <button type="button" className="icon push" aria-label="收起" onClick={onClose}><Icon name="X" size={15} /></button>}
     </div>}
     {stopped && <div className="notice err">{stopped}</div>}
+    {!stopped && data.asks_because && data.asks_because.length > 0 && <div className="notice warn"><b>P00 没有自动上线，要你看一下</b>{data.asks_because.map(x => <span key={x}>{x}</span>)}</div>}
     <ul className="plainlist">
       {data.pull_requests.filter(pr => pr.kind === 'lane').map(pr => {
         const own = data.items.filter(item => item.task_id === pr.task_id);
