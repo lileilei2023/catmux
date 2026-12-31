@@ -1309,6 +1309,13 @@ export class RelayDatabase {
     };
   }
 
+  /** When the newest system event with one of these codes was written. */
+  public lastEventAt(sessionId: string, codes: string[]): number | null {
+    const row = this.db.prepare(`SELECT MAX(created_at) AS at FROM events WHERE session_id = ? AND kind = 'system'
+      AND json_extract(payload_json, '$.code') IN (${codes.map(() => '?').join(', ')})`).get(sessionId, ...codes) as RawRow | undefined;
+    return row?.at == null ? null : Number(row.at);
+  }
+
   public hasEventCode(sessionId: string, code: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND kind = 'system'
       AND json_extract(payload_json, '$.code') = ? LIMIT 1`).get(sessionId, code));

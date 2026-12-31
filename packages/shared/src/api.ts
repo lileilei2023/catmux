@@ -457,6 +457,8 @@ export interface LimitsResponse { limits: AgentLimits[] }
 export interface RelaySettings {
   /** Let Claude Code suggest the next message after each turn. */
   prompt_suggestions: boolean;
+  /** Compact a large chat by itself once a batch is finished, or before its cache expires. */
+  auto_compact: boolean;
 }
 /** By session id. */
 export interface SuggestionsResponse { suggestions: Record<string, string> }
