@@ -19,7 +19,7 @@ const CANONICAL_GATES: Array<{
   {
     checkId: 'static_anti_gaming',
     title: '静态与反作弊',
-    desc: '拦截 test.skip / xfail / 删断言与过程废话注释，并执行 Lint',
+    desc: '拦截跳过测试、删断言和过程废话注释，并执行 Lint',
   },
   {
     checkId: 'typecheck',
