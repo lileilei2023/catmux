@@ -4,6 +4,9 @@
 //   "ask ..."        shows a permission menu first
 //   "pick"           shows a menu that no hook announces
 //   "sub ..."        ends its turn, then a background subagent asks for permission
+//   "bg ..."         leaves a background subagent running, listed under the input line:
+//                    ↓ selects in the list, Enter shows the one selected; on its screen
+//                    Enter sends to it, and Esc stops it, as does "x" on its row
 //   "crash"          exits with code 3
 // ~/replies/<n>.sh, when there, answers the n-th message: gets it on stdin, prints the reply.
 import { execFile, execSync } from 'node:child_process';
@@ -48,6 +51,9 @@ let menu = null;
 let working = false;
 let turns = 0;
 const queue = [];
+const sent = [];
+/** The background subagent: whether it runs, whose screen is shown, where the list's cursor is. */
+const agent = { on: false, running: false, viewing: false, cursor: null };
 const draw = () => {
   const rule = '─'.repeat(40);
   process.stdout.write('\x1b[2J\x1b[H');
@@ -55,8 +61,18 @@ const draw = () => {
     const rows = menu.options.map((o, i) => ` ${i === menu.at ? '❯' : ' '} ${i + 1}. ${o}`);
     process.stdout.write([rule, ...menu.text, ...rows, '', ' esc to cancel'].join('\r\n'));
   }
+  else if (agent.on) {
+    const line = agent.viewing && !input ? 'Message @general-purpose…' : input.replace(/\n/g, '\r\n  ');
+    const mark = (shown, at) => `${agent.cursor === at ? '❯ ' : '  '}${shown ? '⏺' : '◯'} `;
+    process.stdout.write([
+      working ? 'esc to interrupt' : 'ready', agent.viewing ? `${rule} napper ─` : rule, `❯\u00a0${line}`, rule, '',
+      agent.cursor === null ? '  ↓ to manage' : '  ↑/↓ to select', '',
+      `${mark(!agent.viewing, 0)}main`, `${mark(agent.viewing, 1)}general-purpose  ${agent.running ? 'Sleeping' : 'stopped'}`,
+    ].join('\r\n'));
+  }
   else process.stdout.write(`${working ? 'esc to interrupt' : 'ready'}\r\n${rule}\r\n❯\u00a0${input.replace(/\n/g, '\r\n  ')}\r\n${rule}\r\n`);
 };
+const stopAgent = (how) => { if (agent.running) { agent.running = false; log({ stopped: how }); } };
 
 const ask = (text, options) => new Promise((resolve) => {
   menu = { text, options, at: 0, resolve: (at) => { menu = null; draw(); log({ chose: at }); resolve(at); } };
@@ -87,6 +103,7 @@ async function turn(text) {
     row('user', { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tool.id, content: allowed ? 'ok' : 'rejected', is_error: !allowed }] } });
   }
   if (text.startsWith('pick')) await ask([' Which one?'], ['Red', 'Green', 'Blue']);
+  if (text.startsWith('bg')) Object.assign(agent, { on: true, running: true });
   row('assistant', { message: { ...message, id: `${message.id}b`, stop_reason: 'end_turn', content: [{ type: 'text', text: reply }] } });
   working = false;
   draw();
@@ -122,10 +139,28 @@ process.stdin.on('data', (chunk) => {
       else if (c === '\r') menu.resolve(menu.at);
       else if (menu.options[Number(c) - 1]) menu.resolve(Number(c) - 1);
       else if (c === '\x1b') menu.resolve(null);
-    } else if (c === '\x03') input = '';
+      continue;
+    }
+    const arrow = /^\x1b[[O]([AB])/.exec(chunk.slice(i));
+    if (arrow && agent.on) {
+      i += 2;
+      if (arrow[1] === 'B') {
+        if (agent.cursor !== null) agent.cursor = Math.min(1, agent.cursor + 1);
+        else if (!input) agent.cursor = 0;
+      } else if (agent.cursor) agent.cursor -= 1;
+      else if (agent.cursor === 0) agent.cursor = null;
+      else input = sent.at(-1) ?? '';
+    } else if (arrow) i += 2;
+    else if (agent.cursor !== null && c === '\r' && !pasting) agent.viewing = agent.cursor === 1;
+    else if (agent.cursor === 1 && c === 'x' && !pasting && !burst) stopAgent('x');
+    else if (c === '\x1b' && agent.viewing && !pasting) stopAgent('esc');
+    else if (c === '\x1b' && working && !pasting) log({ interrupted: true });
+    else if (c === '\x03') input = '';
+    else if (c === '\x15') input = input.slice(0, Math.max(0, input.lastIndexOf('\n')));
     else if (c === '\r' && !pasting && !burst) {
-      if (input) { queue.push(input); log({ got: input }); input = ''; void run(); }
-    } else if (c !== '\x1b') input += c === '\r' ? '\n' : c;
+      if (input && agent.viewing) { log({ toAgent: input }); input = ''; }
+      else if (input) { sent.push(input); queue.push(input); log({ got: input }); input = ''; void run(); }
+    } else if (c !== '\x1b') { agent.cursor = null; input += c === '\r' ? '\n' : c; }
   }
   draw();
 });

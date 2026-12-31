@@ -7,6 +7,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { AgentCli, MessageOutbox, RemoteHost, RunnerCallbacks } from '@relay/shared';
+import { claudeView, IN_AGENT_FUNCTION, stepToMain, type BackStep } from './claude-view.js';
 import { PromptQueue } from './prompt-queue.js';
 import type { PtyExitInfo, PtyProcess } from './native/pty-process.js';
 import {
@@ -179,15 +180,17 @@ const READY = `ready() { T capture-pane -p -t "=$S:" 2>/dev/null | LC_ALL=C grep
 `;
 const BUSY = 75;
 const GONE = 76;
+/** The screen shows one of the chat's subagents: typing or Esc would reach it. */
+const IN_AGENT = 77;
 
 /**
  * Types one message (stdin) into the CLI. Its id is stored in the tmux session in
  * the same step, so repeating the script after a lost reply does nothing.
  */
 export function deliverScript(o: TmuxOptions, sessionId: string, m: { id: string; multiline: boolean; claude: boolean; clearInput: boolean }): string {
-  return `${prelude(o, sessionId)}${READY}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
+  return `${prelude(o, sessionId)}${READY}${m.claude ? IN_AGENT_FUNCTION : ''}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
 [ "$(T show-options -qv -t "=$S:" @relay_sent 2>/dev/null)" = ${shellQuote(m.id)} ] && exit 0
-${m.claude ? `ready || exit ${BUSY}\n` : ''}cat > "$D/cli/$S.msg" || exit 1
+${m.claude ? `ready || exit ${BUSY}\ninagent && exit ${IN_AGENT}\n` : ''}cat > "$D/cli/$S.msg" || exit 1
 ${m.clearInput ? 'T capture-pane -p -t "=$S:" | grep -q "esc to interrupt" || { T send-keys -t "=$S:" C-c; sleep 0.3; }\n' : ''}T load-buffer -b "$S" "$D/cli/$S.msg" \\; paste-buffer ${m.multiline ? '-p ' : ''}-r -d -b "$S" -t "=$S:" \\; set-option -t "=$S:" @relay_sent ${shellQuote(m.id)} || exit 1
 rm -f "$D/cli/$S.msg"
 sleep 0.15
@@ -214,9 +217,26 @@ export function reportEnd(cb: RunnerCallbacks, agentCli: AgentCli, exitCode: num
   cb.onStatus('interrupted', 'tmux session is gone');
 }
 
-function keysScript(o: TmuxOptions, sessionId: string, keys: string, onlyInMenu = false): string {
-  return `${prelude(o, sessionId)}${READY}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
-${onlyInMenu ? `ready && exit ${BUSY}\n` : ''}T send-keys -t "=$S:" ${keys}`;
+function keysScript(o: TmuxOptions, sessionId: string, keys: string, onlyInMenu = false, notInAgent = false): string {
+  return `${prelude(o, sessionId)}${READY}${notInAgent ? IN_AGENT_FUNCTION : ''}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
+${onlyInMenu ? `ready && exit ${BUSY}\n` : ''}${notInAgent ? `inagent && exit ${IN_AGENT}\n` : ''}T send-keys -t "=$S:" ${keys}`;
+}
+
+/** The rows on screen now, as the CLI drew them. */
+export function screenScript(o: TmuxOptions, sessionId: string): string {
+  return `${prelude(o, sessionId)}T has-session -t "=$S" 2>/dev/null || exit ${GONE}
+T capture-pane -p -t "=$S:"`;
+}
+
+/** What to tell the user when the screen shows a subagent and Relay cannot leave it. */
+export function agentViewNotice(agent: string | null, why: 'draft' | 'no_list' | 'unknown', what: 'send' | 'stop'): string {
+  const name = agent ? `「${agent}」` : '';
+  const where = `终端停在子代理${name}的界面，`;
+  const cause = why === 'draft' ? '它的输入框里有还没发出的字，Relay 没有动它。' : 'Relay 没能自动切回主对话。';
+  const how = `${why === 'draft' ? '先清空输入框，再' : ''}按 ↓ 选中 main 后按回车。不要按 Esc，Esc 会停掉这个子代理。`;
+  return what === 'send'
+    ? `${where}${cause}消息先留着，没有发给子代理。请打开终端：${how}回到主对话后消息会自动发出。`
+    : `${where}${cause}这次没有按停止，因为那样会停掉子代理。请打开终端：${how}回到主对话后再点停止。`;
 }
 
 // ---- The stream from the attached client ----
@@ -274,6 +294,8 @@ export interface CliLinkOptions {
 }
 
 const RETRY_MS = [1000, 2000, 5000, 10_000, 30_000];
+/** Time for Claude to redraw after a key on the way back from a subagent. */
+const BACK_STEP_MS = 250;
 const LOST_NOTICE_MS = 8000;
 const STALL_NOTICE_MS = 20_000;
 
@@ -299,6 +321,8 @@ export class CliLink {
   private stalledSince = 0;
   private interruptLater = false;
   private clearInput = false;
+  /** A message waits because the screen shows a subagent; the user was told. */
+  private heldInAgent = false;
 
   constructor(private readonly o: CliLinkOptions) {
     this.size = { cols: o.cols ?? 120, rows: o.rows ?? 36 };
@@ -360,7 +384,39 @@ export class CliLink {
   }
 
   private async pressStop(): Promise<boolean> {
-    return (await this.o.exec(keysScript(this.o.tmux!, this.o.sessionId, this.o.agentCli === 'claude' ? 'Escape' : 'C-c'))).exitCode === 0;
+    const claude = this.o.agentCli === 'claude';
+    // Esc on a subagent's screen stops that subagent, not the chat's turn.
+    const press = () => this.o.exec(keysScript(this.o.tmux!, this.o.sessionId, claude ? 'Escape' : 'C-c', false, claude));
+    let res = await press();
+    if (res.exitCode === IN_AGENT) {
+      const back = await this.backToMain();
+      if (back !== true) {
+        this.notice('warn', 'cli_in_subagent_view', agentViewNotice(back.agent, back.why, 'stop'));
+        return true;
+      }
+      res = await press();
+    }
+    return res.exitCode === 0;
+  }
+
+  /**
+   * From a subagent's screen back to the chat's, one key at a time, each chosen
+   * from the screen as it is then. Never Esc, and nothing while text is typed there.
+   */
+  private async backToMain(): Promise<true | { agent: string | null; why: 'draft' | 'no_list' | 'unknown' }> {
+    let agent: string | null = null;
+    for (let i = 0; i < 40 && !this.done; i += 1) {
+      const res = await this.o.exec(screenScript(this.o.tmux!, this.o.sessionId));
+      if (res.exitCode !== 0) return { agent, why: 'unknown' };
+      const view = claudeView(res.stdout.split('\n'));
+      agent = view?.agent ?? agent;
+      const step: BackStep = stepToMain(view);
+      if ('done' in step) return true;
+      if ('stuck' in step) return { agent, why: step.stuck };
+      if ((await this.o.exec(keysScript(this.o.tmux!, this.o.sessionId, step.key))).exitCode !== 0) return { agent, why: 'unknown' };
+      await new Promise((resolve) => setTimeout(resolve, BACK_STEP_MS));
+    }
+    return { agent, why: 'unknown' };
   }
 
   /** Answers a permission menu. False when no menu is up any more. */
@@ -547,9 +603,24 @@ export class CliLink {
         this.leftover = this.leftover.filter((x) => x.id !== item.id);
         this.clearInput = false;
         this.stalledSince = Date.now();
+        if (this.heldInAgent) {
+          this.heldInAgent = false;
+          this.notice('info', 'cli_back_in_main', '终端已回到主对话，留着的消息已经发出。');
+        }
         continue;
       }
       if (res.exitCode === GONE) return this.pause(1000);
+      if (res.exitCode === IN_AGENT) {
+        const back = await this.backToMain();
+        if (back === true) continue;
+        if (!this.heldInAgent) {
+          this.heldInAgent = true;
+          this.notice('warn', 'cli_in_subagent_view', agentViewNotice(back.agent, back.why, 'send'));
+        }
+        this.stalledSince = Date.now();
+        await this.pause(3000);
+        continue;
+      }
       if (this.stalledSince && Date.now() - this.stalledSince > STALL_NOTICE_MS) {
         this.stalledSince = 0;
         this.notice('warn', 'cli_waiting_for_confirmation',

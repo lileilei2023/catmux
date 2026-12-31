@@ -1,0 +1,11 @@
+
+                                                                                    Update available · run brew upgrade claude-code@latest
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── napper ─
+❯ Message @general-purpose…
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle) · ↓ to manage
+
+  ◯ main
+  ⏺ general-purpose  Sleeping for 300 seconds                                                                       5m 7s · ↓ 33.1k tokens
+  ◯ general-purpose  Waiting out 900-second sleep                                                                   3m 0s · ↓ 28.0k tokens

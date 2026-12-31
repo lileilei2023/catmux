@@ -1,0 +1,11 @@
+
+⏺ Agent "napper" finished · 5m 7s
+                                                     ctrl+y to paste deleted text · Update available · run brew upgrade claude-code@latest
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 继续合并 lane C
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  enter to view · x to stop
+
+  ⏺ main
+❯ ◯ general-purpose  Waiting out 900-second sleep                                                                   3m 3s · ↓ 28.0k tokens
