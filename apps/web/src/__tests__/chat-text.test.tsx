@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@relay/shared';
 import { MarkdownBlock, MarkdownLine } from '../components/MarkdownBlock';
+import { MessageText } from '../components/Attachments';
 import { linkedPath, previewKind, siblingUrl } from '../utils/preview';
 import { splitRow } from '../utils/markdown';
 import { describeTool, groupSteps, summarizeSteps } from '../utils/steps';
@@ -83,6 +84,22 @@ describe('preview of a file', () => {
     expect(file('[坏](c.md) [坏](javascript:alert(1))')).toBe('<div class="md"><p>坏 坏</p></div>');
     expect(html('[装](b.md)')).toBe('<div class="md"><p>装</p></div>');
     expect(file('<script>alert(1)</script> 好！')).not.toContain('<script');
+  });
+
+  it('adds preview cards to Markdown links and @mentions in user messages', () => {
+    const media = {
+      autoLink: true,
+      image: () => null,
+      link: () => () => {},
+      media: (path: string) => <span data-media={path} />,
+    };
+    const reply = renderToStaticMarkup(<MarkdownBlock text={'[手册](</tmp/复盘 手册.pdf>) 和 `out/view.webp`'} files={media} />);
+    expect(reply).toContain('data-media="/tmp/复盘 手册.pdf"');
+    expect(reply).toContain('data-media="out/view.webp"');
+    const user = renderToStaticMarkup(<MessageText text="请看 @out/run%20one.mov、/tmp/sound.wav 和 README.md" media={media} />);
+    expect(user).toContain('data-media="out/run one.mov"');
+    expect(user).toContain('data-media="/tmp/sound.wav"');
+    expect(user).not.toContain('data-media="README.md"');
   });
 });
 

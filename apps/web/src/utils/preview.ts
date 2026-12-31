@@ -1,9 +1,10 @@
-export type PreviewKind = 'markdown' | 'page' | 'image' | 'source';
+import { mediaKind } from '@relay/shared';
+export type PreviewKind = 'markdown' | 'page' | 'image' | 'pdf' | 'video' | 'audio' | 'source';
 
 export function previewKind(path: string): PreviewKind {
   if (/\.(md|markdown)$/i.test(path)) return 'markdown';
   if (/\.html?$/i.test(path)) return 'page';
-  return /\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i.test(path) ? 'image' : 'source';
+  return mediaKind(path) ?? 'source';
 }
 
 /** The file a link in another file means, from the root of the workspace; null when it leaves that or is no file. */

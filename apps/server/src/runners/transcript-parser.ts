@@ -15,6 +15,7 @@ import {
 import { readUsage, UsageMeter } from '../usage/meter.js';
 import { internalNotice, readInternalText } from './internal-text.js';
 import { readTaskNotice, taskNotice } from './task-notification.js';
+import { transcriptImageBlocks } from '../routes/transcript-images.js';
 
 export const SUBAGENT_TOOL_NAMES = new Set(['Agent', 'Task', 'dispatch_agent']);
 export const EDIT_TOOL_NAMES = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
@@ -48,6 +49,7 @@ function stringifyToolResultContent(content: unknown): string {
   if (Array.isArray(content)) {
     const parts: string[] = [];
     for (const item of content) {
+      if (isRecord(item) && item.type === 'image') continue;
       if (typeof item === 'string') {
         parts.push(item);
       } else if (isRecord(item) && typeof item.text === 'string') {
@@ -351,10 +353,12 @@ export class ClaudeTranscriptParser {
     const isError = block.is_error === true || block.isError === true;
     const name = toolUseId ? this.toolNameById.get(toolUseId) : undefined;
 
+    const images = transcriptImageBlocks(block.content);
     const payload: ToolResultEventPayload = {
       toolUseId,
       name,
       content,
+      ...(images.length ? { images } : {}),
       isError: isError || undefined,
     };
     this.callbacks.onEvent({

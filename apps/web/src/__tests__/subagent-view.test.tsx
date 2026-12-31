@@ -36,4 +36,16 @@ describe('subagents in the chat', () => {
       { kind: 'task', text: 'hi', more: true, stray: true },
     ]);
   });
+
+  it('keeps image results and media paths in the progress log', () => {
+    const image = { format: 'png', url: '/api/sessions/s/transcript-media/a.png' };
+    expect(foldLog([
+      { kind: 'tool', name: 'Read', text: '/tmp/p.png', files: ['/tmp/p.png'] },
+      { kind: 'result', text: '', images: [image] },
+      { kind: 'result', text: '', images: [image] },
+    ])).toEqual([
+      { kind: 'tool', name: 'Read', text: '/tmp/p.png', files: ['/tmp/p.png'], result: '', images: [image] },
+      { kind: 'media', images: [image] },
+    ]);
+  });
 });

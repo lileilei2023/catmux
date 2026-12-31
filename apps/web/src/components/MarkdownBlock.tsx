@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
-import { bareFileReferences, fileReference, parseFlowBody } from '@relay/shared';
+import { bareFileReferences, fileReference, mediaKind, parseFlowBody } from '@relay/shared';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 import { parseInline, parseMarkdown, type Block, type Inline } from '../utils/markdown';
 import { FlowBlockCard } from './FlowBlockCard';
@@ -17,13 +17,17 @@ export interface MarkdownFiles {
   /** Opens a linked file, or null when the target is none. */
   link: (to: string) => (() => void) | null;
   autoLink?: boolean;
+  media?: (path: string) => ReactNode;
 }
 
 const Files = createContext<MarkdownFiles | null>(null);
 
 function FileLink({ to, children }: { to: string; children: ReactNode }) {
-  const open = useContext(Files)?.link(to);
-  return open ? <button type="button" className="md-filelink" title={to} onClick={open}>{children}</button> : <span>{children}</span>;
+  const files = useContext(Files);
+  const open = files?.link(to);
+  const path = fileReference(to);
+  return open ? <><button type="button" className="md-filelink" title={to} onClick={open}>{children}</button>
+    {path && mediaKind(path) && files?.media?.(path)}</> : <span>{children}</span>;
 }
 
 function PathText({ text, whole }: { text: string; whole?: boolean }) {

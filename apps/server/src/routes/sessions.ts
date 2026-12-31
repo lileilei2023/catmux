@@ -8,6 +8,7 @@ import {
   deriveSessionTitle,
   normalizePermissionModeForAgent,
   originProblem,
+  mediaKind,
   type AgentCli,
   type ArtifactKind,
   type ArtifactsListResponse,
@@ -47,6 +48,7 @@ import {
   isProtectedName,
   isSafeRelativePath,
   readBytesSafe,
+  resolveFileSafe,
 } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import {
@@ -58,7 +60,9 @@ import { shellExec } from '../runners/tmux.js';
 import { aboutLane } from '../scheduler/lane-name.js';
 import { cutPoint, userPrompts, type CutResult } from '../runners/transcript-cut.js';
 import type { RouteContext } from './context.js';
-import { executor, locateFile } from './artifact-files.js';
+import { executor, fileGuards, locateFile } from './artifact-files.js';
+import { remoteSize, streamMedia } from './media-stream.js';
+import { imageFile } from './transcript-images.js';
 
 export function parseUnifiedDiff(rawDiff: string): DiffFile[] {
   if (!rawDiff || rawDiff.trim().length === 0) return [];
@@ -320,7 +324,9 @@ const RAW_TYPES: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon', '.svg': 'image/svg+xml',
   '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf',
-  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.wasm': 'application/wasm',
+  '.pdf': 'application/pdf', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg', '.oga': 'audio/ogg', '.flac': 'audio/flac', '.wasm': 'application/wasm',
 };
 
 /**
@@ -494,6 +500,16 @@ function flowMode(value: unknown): FlowMode | undefined {
 }
 
 export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): void {
+  app.get<{ Params: { id: string; name: string } }>('/api/sessions/:id/transcript-media/:name', async (req, reply) => {
+    const { id, name } = req.params;
+    const media = ctx.db.getSession(id) && imageFile(ctx.db.dbPath, id, name);
+    if (!media) return reply.code(404).send({ error: '图片不存在' });
+    try {
+      const size = (await fs.promises.stat(media.file)).size;
+      return reply.type(media.type).header('Content-Length', size).header('X-Content-Type-Options', 'nosniff')
+        .header('Cache-Control', 'private, no-cache').send(fs.createReadStream(media.file));
+    } catch { return reply.code(404).send({ error: '图片已经移走' }); }
+  });
   app.get<{ Querystring: { projectId?: string; project_id?: string; status?: SessionStatus } }>(
     '/api/sessions',
     async (req): Promise<SessionsListResponse> => {
@@ -709,6 +725,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
+      ctx.observeMediaPaths(session, userEvent.payload);
     }
 
     const callbacks = ctx.createRunnerCallbacks(session);
@@ -1404,6 +1421,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       ctx.sse.broadcast({ type: 'event', data: userEvent });
 
       await ctx.beginTurnFiles(session);
+      ctx.observeMediaPaths(session, userEvent.payload);
       await runner.sendMessage(session.id, out.text);
       return reply.code(200).send({ ok: true, event: userEvent });
     },
@@ -1714,8 +1732,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     const host = ctx.db.getRemoteHost(place.remote_host_id);
     if (!host) throw new Error(`Remote host not found: ${place.remote_host_id}`);
     const relPath = normalizeRemoteWorkspacePath(place.cwd, requested, { checkProtected: true });
-    const parts = relPath.split('/');
-    const guards = parts.map((_, i) => 'test ! -L ' + shellQuote('./' + parts.slice(0, i + 1).join('/'))).join(' && ');
+    const guards = fileGuards(relPath);
     const quotedPath = shellQuote('./' + relPath);
     const res = await execRemoteCommand(
       host,
@@ -1724,6 +1741,23 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     );
     if (res.exitCode !== 0) throw new Error(`File not found: "${relPath}"`);
     return { path: relPath, bytes: res.stdoutBuffer };
+  }
+
+  async function mediaLocation(place: { cwd: string; remote_host_id?: string | null }, requested: string) {
+    if (!place.remote_host_id) {
+      const { relPath } = normalizeWorkspacePath(place.cwd, requested);
+      const resolved = resolveFileSafe(place.cwd, relPath);
+      return { file: relPath, localPath: resolved.realTarget, size: resolved.size };
+    }
+    const host = ctx.db.getRemoteHost(place.remote_host_id);
+    if (!host) throw new Error('Remote host not found: ' + place.remote_host_id);
+    const file = normalizeRemoteWorkspacePath(place.cwd, requested, { checkProtected: true });
+    return { file, host, size: await remoteSize(ctx, host, place.cwd, file) };
+  }
+
+  const needsStream = (requested: string) => ['pdf', 'video', 'audio'].includes(mediaKind(requested) ?? '');
+  function assertPreviewSize(bytes: number) {
+    if (bytes > MAX_RAW_BYTES) throw Object.assign(new Error('文件超过 10 MB，无法预览'), { statusCode: 413 });
   }
 
   const rawAddress = (scope: string, id: string, root: string, rel: string) =>
@@ -1748,13 +1782,18 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       if (!place) return reply.code(404).send({ error: '未登记此产物' });
       const { file } = place;
       const raw_url = rawAddress('sessions', id, 'artifact-' + artifactId, file);
-      const { bytes } = await readWorkspaceFile(place, file, PICTURE_RE.test(file) ? 1 : DEFAULT_MAX_FILE_BYTES);
+      if (needsStream(file) || PICTURE_RE.test(file)) {
+        const info = await mediaLocation(place, file);
+        if (PICTURE_RE.test(file)) assertPreviewSize(info.size);
+        return { path: file, content: '', raw_url };
+      }
+      const { bytes } = await readWorkspaceFile(place, file, DEFAULT_MAX_FILE_BYTES);
       const truncated = bytes.length > DEFAULT_MAX_FILE_BYTES;
-      const content = PICTURE_RE.test(file) || bytes.includes(0) ? '' : bytes.subarray(0, DEFAULT_MAX_FILE_BYTES).toString('utf8');
+      const content = bytes.includes(0) ? '' : bytes.subarray(0, DEFAULT_MAX_FILE_BYTES).toString('utf8');
       return { path: file, content, raw_url, ...(truncated && content ? { truncated } : {}) };
     } catch (err) {
       const { status, message } = fileError(err);
-      return reply.code(status).send({ error: message });
+      return reply.code(httpStatus(err, status)).send({ error: message });
     }
   });
 
@@ -1831,11 +1870,14 @@ with os.scandir(fd) as it:
 
         try {
           const picture = PICTURE_RE.test(requestedPath.trim());
-          // Of a picture one byte is enough to know that it is there and may be read.
-          const { path: relPath, bytes } = await readWorkspaceFile(session, requestedPath, picture ? 1 : DEFAULT_MAX_FILE_BYTES);
           const root = checkout(req.params.id, 'work')?.cwd === session.cwd ? 'work' : 'main';
+          if (picture || needsStream(requestedPath.trim())) {
+            const { file, size } = await mediaLocation(session, requestedPath);
+            if (picture) assertPreviewSize(size);
+            return { path: file, content: '', raw_url: rawAddress(scope, req.params.id, root, file) };
+          }
+          const { path: relPath, bytes } = await readWorkspaceFile(session, requestedPath, DEFAULT_MAX_FILE_BYTES);
           const raw_url = `/api/${scope}/${encodeURIComponent(req.params.id)}/raw/${root}/${relPath.split('/').map(encodeURIComponent).join('/')}`;
-          if (picture) return { path: relPath, content: '', raw_url };
           if (bytes.includes(0)) throw new WorkspacePathError(`Binary file cannot be read as UTF-8 text: "${relPath}"`, 400);
           const truncated = bytes.length > DEFAULT_MAX_FILE_BYTES;
           return {
@@ -1846,14 +1888,14 @@ with os.scandir(fd) as it:
           };
         } catch (err) {
           const { status, message } = fileError(err);
-          reply.code(status).send({ error: message });
+          reply.code(httpStatus(err, status)).send({ error: message });
           return;
         }
       },
     );
 
     // A file as it is, at a path of its own, so that a page finds its styles, scripts and pictures beside it.
-    app.get<{ Params: { id: string; root: string; '*': string } }>(
+    app.get<{ Params: { id: string; root: string; '*': string }; Querystring: { download?: string } }>(
       `/api/${scope}/:id/raw/:root/*`,
       async (req, reply) => {
         const { id, root } = req.params;
@@ -1869,14 +1911,19 @@ with os.scandir(fd) as it:
           const key = scope === 'sessions' && root.startsWith('artifact-') && parseNumericId(root.slice(9));
           const place = root === 'work' || root === 'main' ? checkout(id, root) : key ? await externalPlace(id, key, req.params['*']) : null;
           if (!place) return reply.code(404).send({ error: 'Session or artifact not found' });
-          const { path: relPath, bytes } = await readWorkspaceFile(place, req.params['*'], MAX_RAW_BYTES);
-          if (bytes.length > MAX_RAW_BYTES) return reply.code(413).send({ error: '文件超过 10 MB，无法预览' });
           // Module scripts, their style sheets and fonts are always asked for with CORS; app.ts lets nothing else through.
           if (req.headers.origin === 'null') reply.header('Access-Control-Allow-Origin', 'null');
+          if (needsStream(req.params['*'])) {
+            const file = await mediaLocation(place, req.params['*']);
+            return streamMedia(ctx, req, reply, { ...file, cwd: place.cwd,
+              type: RAW_TYPES[path.posix.extname(file.file).toLowerCase()], download: req.query.download === '1' });
+          }
+          const { path: relPath, bytes } = await readWorkspaceFile(place, req.params['*'], MAX_RAW_BYTES);
+          assertPreviewSize(bytes.length);
           return reply.type(RAW_TYPES[path.posix.extname(relPath).toLowerCase()] ?? 'application/octet-stream').send(bytes);
         } catch (err) {
           const { status, message } = fileError(err);
-          return reply.code(status).send({ error: message });
+          return reply.code(httpStatus(err, status)).send({ error: message });
         }
       },
     );

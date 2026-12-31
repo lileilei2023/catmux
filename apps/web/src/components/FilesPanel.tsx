@@ -84,7 +84,10 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
           aria-expanded={entry.directory ? !!open[path] : undefined}
           onClick={() => { if (entry.directory) void toggle(path); else preview(path); }}
           onContextMenu={e => openMenu(e, [
-            { id: 'cite', label: '在对话中引用', icon: 'ArrowUpRight', onSelect: () => insertIntoComposer(`@${path} `, 'append') },
+            { id: 'cite', label: '在对话中引用', icon: 'ArrowUpRight', onSelect: () => {
+              const ref = path.split('/').map(part => encodeURIComponent(part).replace(/[()']/g, char => '%' + char.charCodeAt(0).toString(16))).join('/');
+              insertIntoComposer(`@${ref} `, 'append');
+            } },
             { id: 'copy', label: '复制相对路径', icon: 'Copy', onSelect: async () => { showToast(await copyToClipboard(path) ? '已复制路径' : '复制失败'); } },
           ])}>
           <span className="tree-caret">{entry.directory && <Icon name={open[path] ? 'ChevronDown' : 'ChevronRight'} size={13} />}</span>

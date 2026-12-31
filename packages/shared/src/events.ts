@@ -48,7 +48,16 @@ export interface ToolUseEventPayload {
   messageId?: string;
 }
 
+export interface TranscriptImage {
+  format: string;
+  /** Only between a transcript parser and the server; never sent in an API event. */
+  data?: string;
+  url?: string;
+  reason?: string;
+}
+
 export interface ToolResultEventPayload {
+  images?: TranscriptImage[];
   toolUseId: string;
   name?: string;
   content: string;

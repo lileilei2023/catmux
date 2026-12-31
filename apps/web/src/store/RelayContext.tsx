@@ -468,7 +468,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setEventsBySession(prev => {
         const last = events.at(-1)?.id ?? 0;
         const newer = (prev[sessionId] ?? []).filter(e => e.id > last);
-        return { ...prev, [sessionId]: [...events, ...newer] };
+        // An SSE update may finish materializing an image while this history request is in flight.
+        const ready = new Map((prev[sessionId] ?? []).filter(e => e.kind === 'tool_result' && Array.isArray(e.payload.images)
+          && e.payload.images.some(image => image?.url)).map(e => [e.id, e]));
+        return { ...prev, [sessionId]: [...events.map(e => ready.get(e.id) ?? e), ...newer] };
       });
       setArtifactsBySession((prev) => ({ ...prev, [sessionId]: artifacts }));
       setDiffBySession((prev) => ({ ...prev, [sessionId]: diff }));
@@ -736,7 +739,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
             const ev = env.data;
             setEventsBySession((prev) => {
               const list = prev[ev.session_id] ?? [];
-              if (list.some((x) => x.id === ev.id)) return prev;
+              if (list.some((x) => x.id === ev.id)) {
+                if (ev.kind !== 'tool_result' || !Array.isArray(ev.payload.images)) return prev;
+                return { ...prev, [ev.session_id]: list.map(x => x.id === ev.id ? ev : x) };
+              }
               return { ...prev, [ev.session_id]: [...list, ev] };
             });
             break;

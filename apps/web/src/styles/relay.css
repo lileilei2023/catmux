@@ -1045,6 +1045,24 @@ textarea::placeholder, input::placeholder { color: #a7a59d; }
 .preview-page { flex: 1; min-height: 0; width: 100%; border: 1px solid var(--line); border-radius: 10px; background: white; }
 .preview-image { min-height: 0; overflow: auto; border-radius: 10px; text-align: center; background: repeating-conic-gradient(#f1efe8 0 25%, #fff 0 50%) 0 0 / 18px 18px; }
 .preview-image img { display: inline-block; max-width: 100%; vertical-align: top; }
+.preview-image.is-zoomed img { width: max(160%, 720px); max-width: none; }
+.preview-player { min-height: 0; overflow: auto; display: grid; gap: 8px; }
+.preview-player video, .preview-player audio { width: 100%; max-height: 65vh; }
+.preview-player .notice a { margin-inline-start: .5em; }
+.pdf-reader { flex: 1; min-height: 0; overflow: auto; text-align: center; background: var(--line); }
+.pdf-reader canvas { max-width: 100%; height: auto; background: white; }
+.pdf-pages { position: sticky; top: 0; justify-content: center; padding: 6px; background: var(--paper, white); }
+.media-card { display: inline-flex; flex-direction: column; vertical-align: middle; width: min(148px, 100%); margin: 3px 6px 4px 0; }
+.media-open { display: grid; text-align: start; width: 100%; min-width: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; color: inherit; background: var(--paper, white); }
+.media-open:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.media-face { display: grid; place-items: center; height: 82px; overflow: hidden; background: var(--line); color: var(--muted); }
+.media-face > img, .media-face > video { width: 100%; height: 82px; object-fit: contain; margin: 0; }
+.media-face audio { display: none; }
+.media-label { justify-content: space-between; gap: 4px; min-width: 0; padding: 4px 7px; font-size: 11.5px; }
+.media-note { color: var(--muted); font-size: 11.5px; padding: 4px 5px; overflow-wrap: anywhere; }
+.pdf-mini { position: relative; width: 100%; height: 100%; text-align: center; }
+.pdf-mini canvas { max-width: 100%; max-height: 82px; object-fit: contain; }
+.pdf-mini small { position: absolute; right: 3px; bottom: 3px; padding: 1px 4px; background: var(--paper, white); }
 .md img { max-width: 100%; border-radius: 6px; vertical-align: middle; }
 .md-filelink { display: inline; white-space: normal; text-align: left; color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
 .md-filelink:hover:not(:disabled) { background: none; }

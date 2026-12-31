@@ -25,8 +25,8 @@ export function fileGuards(file: string): string {
   return file.split('/').map((_, i, parts) => `test ! -L ${shellQuote('./' + parts.slice(0, i + 1).join('/'))}`).join(' && ');
 }
 
-export async function registerReplyFiles(ctx: RouteContext, session: Session, text: string): Promise<void> {
-  const refs = fileReferences(text).slice(0, 32);
+export async function registerReplyFiles(ctx: RouteContext, session: Session, text: string | string[]): Promise<void> {
+  const refs = (Array.isArray(text) ? text : fileReferences(text)).slice(0, 32);
   if (!refs.length || ctx.isClosed) return;
   const current = ctx.db.getSession(session.id);
   const exec = current && executor(ctx, current);

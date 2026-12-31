@@ -5,6 +5,8 @@ import type { Run, RunLogEntry, RunLogResponse, StrayMessage } from '@relay/shar
 import type { HostExec } from './detached.js';
 import { withoutEnvelope } from './codex-transcript.js';
 import { linesFunction, pathWord } from './transcript-files.js';
+import { mediaKind } from '@relay/shared';
+import { transcriptImageBlocks } from '../routes/transcript-images.js';
 
 const MAX_BYTES = 256 * 1024;
 const TEXT_LIMIT = 8_000;
@@ -40,7 +42,7 @@ function inputLine(input: unknown): string {
 function blockText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.map((c) => (isRecord(c) ? str(c.text) || (c.type === 'image' ? '[图片]' : '') : str(c))).filter(Boolean).join('\n');
+  return content.map((c) => (isRecord(c) ? str(c.text) : str(c))).filter(Boolean).join('\n');
 }
 
 const COMPACTED = 'This session is being continued from a previous conversation';
@@ -113,8 +115,15 @@ export function claudeEntries(record: Json): RunLogEntry[] {
       return record.type === 'user' ? incoming(str(block.text), record).map((entry) => ({ ...entry, at }))
         : [{ kind: 'text', text: cut(str(block.text), TEXT_LIMIT), at }];
     }
-    if (block.type === 'tool_use') return [{ kind: 'tool', name: str(block.name), text: inputLine(block.input), at }];
-    if (block.type === 'tool_result') return [{ kind: 'result', text: cut(blockText(block.content), RESULT_LIMIT), at }];
+    if (block.type === 'tool_use') {
+      const input = isRecord(block.input) ? block.input : {};
+      const file = str(input.file_path) || str(input.path);
+      return [{ kind: 'tool', name: str(block.name), text: inputLine(input), at, ...(mediaKind(file) ? { files: [file] } : {}) }];
+    }
+    if (block.type === 'tool_result') {
+      const images = transcriptImageBlocks(block.content);
+      return [{ kind: 'result', text: cut(blockText(block.content), RESULT_LIMIT), at, ...(images.length ? { images } : {}) }];
+    }
     return [];
   });
 }

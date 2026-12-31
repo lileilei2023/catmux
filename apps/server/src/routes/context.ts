@@ -1,5 +1,5 @@
 import { TerminalScreen } from './terminal-screen.js';
-import { messageKey, stripFlowNote } from '@relay/shared';
+import { fileReferences, mediaKind, messageKey, splitAttachments, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
 import type {
   AgentCli,
@@ -9,6 +9,7 @@ import type {
   NeedsYouResolution,
   NewArtifactNotice,
   NewNeedsYouRequest,
+  TranscriptImage,
   NormalizedEvent,
   RemoteHost,
   RunnerAdapter,
@@ -45,6 +46,7 @@ import type { SseHub } from '../sse.js';
 import { changedDeliverables, snapshot, type Snapshot } from './turn-artifacts.js';
 import { registerReplyFiles } from './artifact-files.js';
 import { OutputFiles } from './output-files.js';
+import { keepTranscriptImages } from './transcript-images.js';
 
 /** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
 const FRESH_REQUEST_MS = 3000;
@@ -256,6 +258,13 @@ export class RouteContext {
 
   public waitForTurnFiles(id: string): Promise<void> | undefined {
     return this.finishingFiles.get(id);
+  }
+
+  public observeMediaPaths(session: Session, payload: Record<string, unknown>): void {
+    const refs = Array.isArray(payload.files) ? payload.files.filter((x): x is string => typeof x === 'string') :
+      typeof payload.text === 'string' ? [...fileReferences(payload.text), ...splitAttachments(payload.text).files.map(f => f.path)] : [];
+    const absoluteMedia = refs.filter(file => (file.startsWith('/') || file.startsWith('~/')) && mediaKind(file));
+    if (absoluteMedia.length) void registerReplyFiles(this, session, [...new Set(absoluteMedia)]).catch(() => {});
   }
 
   private startInput(session: Session, remoteHost: RemoteHost | null): StartSessionInput {
@@ -687,15 +696,24 @@ export class RouteContext {
             event = { ...event, payload: { ...event.payload, text: stripFlowNote(String(event.payload.text)) } };
           }
         }
+        const images = Array.isArray(event.payload.images) ? event.payload.images as TranscriptImage[] : [];
+        // Store binary payloads outside JSON events/SSE. Publish a small second
+        // update after materialization so a disk write never blocks turn handling.
         const saved = this.db.appendEvent({
           session_id: sessionId,
           kind: event.kind,
           parent_tool_use_id: event.parentToolUseId ?? null,
-          payload: event.payload,
+          payload: images.length ? { ...event.payload, images: images.map(({ format, reason }) => ({ format, reason })) } : event.payload,
           created_at: event.createdAt,
         });
         if (event.kind === 'user') this.echoed.add(saved.id);
         this.sse.broadcast({ type: 'event', data: saved });
+        if (images.length) void keepTranscriptImages(this.db.dbPath, sessionId, images).then(media => {
+          if (this.isClosed || !this.db.getEvent(saved.id)) return;
+          const updated = { ...saved, payload: { ...saved.payload, images: media } };
+          this.db.db.prepare('UPDATE events SET payload_json = ? WHERE id = ?').run(JSON.stringify(updated.payload), saved.id);
+          this.sse.broadcast({ type: 'event', data: updated });
+        }).catch(() => {});
         if (session.runner_mode === 'native') this.followClaude(session, saved);
         if (session.runner_mode === 'native' && event.kind === 'system' &&
             ['codex_turn_aborted', 'agy_turn_aborted', 'codex_turn_error', 'agy_turn_error'].includes(String(event.payload?.code))) {
@@ -708,6 +726,14 @@ export class RouteContext {
         this.subagents.observe(sessionId, saved);
         if (event.kind === 'assistant' && typeof event.payload.text === 'string') {
           void registerReplyFiles(this, session, event.payload.text).catch(() => {});
+        }
+        if (event.kind === 'user') this.observeMediaPaths(session, event.payload);
+        if (event.kind === 'tool_result' && typeof event.payload.content === 'string') {
+          this.observeMediaPaths(session, { text: event.payload.content });
+        }
+        if (event.kind === 'tool_use') {
+          const input = event.payload.input as Record<string, unknown> | undefined;
+          this.observeMediaPaths(session, { files: [input?.file_path ?? input?.path] });
         }
         if (event.kind === 'assistant' && !event.parentToolUseId && typeof event.payload.text === 'string') {
           this.flow.observe(sessionId, event.payload.text);

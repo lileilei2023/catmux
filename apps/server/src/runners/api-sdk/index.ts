@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { withOutputNote } from '@relay/shared';
+import { transcriptImageBlocks } from '../../routes/transcript-images.js';
 import type {
   CanUseTool,
   ModelUsage,
@@ -230,6 +231,7 @@ function stringifyToolResultContent(content: unknown): string {
   if (Array.isArray(content)) {
     const parts: string[] = [];
     for (const item of content) {
+      if (isRecord(item) && item.type === 'image') continue;
       if (typeof item === 'string') {
         parts.push(item);
       } else if (isRecord(item) && typeof item.text === 'string') {
@@ -1177,10 +1179,12 @@ export class ApiSdkRunner implements RunnerAdapter {
       const isError = block.is_error === true || block.isError === true;
       const name = toolUseId ? managed.toolNameById.get(toolUseId) : undefined;
 
+      const images = transcriptImageBlocks(block.content);
       const payload: ToolResultEventPayload = {
         toolUseId,
         name,
         content: textContent,
+        ...(images.length ? { images } : {}),
         isError: isError || undefined,
       };
       managed.callbacks.onEvent({

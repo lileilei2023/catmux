@@ -2,6 +2,14 @@ const PATH_SUFFIX = 'html?|md|markdown|pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg|c
 const suffix = new RegExp('\\.(' + PATH_SUFFIX + ')$', 'i');
 export const isDeliverable = (file: string): boolean => suffix.test(file);
 
+export function mediaKind(file: string): 'image' | 'pdf' | 'video' | 'audio' | null {
+  if (/\.(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i.test(file)) return 'image';
+  if (/\.pdf$/i.test(file)) return 'pdf';
+  if (/\.(mp4|mov|webm|m4v)$/i.test(file)) return 'video';
+  if (/\.(mp3|wav|m4a|ogg|oga|flac|aac)$/i.test(file)) return 'audio';
+  return null;
+}
+
 /** The path inside a Markdown destination or a bare path (optionally with a line anchor). */
 export function fileReference(target: string): string | null {
   let file = target.trim().replace(/^<|>$/g, '').replace(/^@(?!\/)/, '');
@@ -27,8 +35,8 @@ export function fileReferences(text: string): string[] {
   return [...found];
 }
 
-const barePattern = new RegExp('(^|[\\s"\'（【(])(@?(?:~/|/|\\./)?[^\\s"\u0060\'<>()[\\]{}，。！？；]+\\.(?:' +
-  PATH_SUFFIX + ')(?::\\d+|#L\\d+(?:-L\\d+)?)?)(?=$|[\\s.,;!?，。！？；）】)\\]])', 'gim');
+const barePattern = new RegExp('(^|[\\s"\'（【(，、：；])(@?(?:~/|/|\\./)?[^\\s"\u0060\'<>()[\\]{}，。！？；、：]+\\.(?:' +
+  PATH_SUFFIX + ')(?::\\d+|#L\\d+(?:-L\\d+)?)?)(?=$|[\\s.,;!?，。！？；、：）】)\\]])', 'gim');
 
 export function bareFileReferences(text: string): Array<{ at: number; label: string; file: string }> {
   return [...text.matchAll(barePattern)].flatMap(match => {

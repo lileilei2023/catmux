@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BLOCK_INFO, type AgentCli, type Run, type RunLogEntry, type RunStatus } from '@relay/shared';
+import { BLOCK_INFO, type AgentCli, type Run, type RunLogEntry, type RunStatus, type TranscriptImage } from '@relay/shared';
 import { getRunLog } from '../api/flowApi';
 import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -11,6 +11,7 @@ import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
 import { useChatFiles } from './ChatFiles';
+import { MediaCard } from './MediaCard';
 
 export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone: string }> = {
   running: { label: '进行中', icon: 'LoaderCircle', tone: 'blue spin' },
@@ -69,7 +70,11 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   runId: string; live: boolean; from?: number; until?: number | null; inline?: boolean;
 }) {
   const { showToast, runs } = useRelay();
-  const files = useChatFiles(runs[runId]?.session_id);
+  const sessionId = runs[runId]?.session_id;
+  const files = useChatFiles(sessionId);
+  const pictures = (images: TranscriptImage[]) => sessionId
+    ? images.map((image, i) => <MediaCard key={i} session={sessionId} file={`图片 ${i + 1}.${image.format}`} image={image} />)
+    : images.map((image, i) => <small key={i}>{image.reason ?? '图片没有关联对话'}</small>);
   const [entries, setEntries] = useState<RunLogEntry[]>([]);
   const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
   const [error, setError] = useState<string | null>(null);
@@ -132,14 +137,17 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
       if (block.kind === 'task') return <TaskBlock key={i} text={block.text} more={block.more || Boolean(from)} stray={block.stray} />;
       if (block.kind === 'note') return <p key={i} className="runlog-note"><span>{block.text}</span></p>;
       if (block.kind === 'output') return <pre key={i} className="runlog-out">{block.text}</pre>;
-      return <details key={i} className="runlog-tool">
+      if (block.kind === 'media') return <div key={i} className="msg-files">{pictures(block.images)}</div>;
+      return <div key={i}><details className="runlog-tool">
         <summary>
           <Icon name={block.name === 'Bash' ? 'Terminal' : 'Wrench'} size={14} className="dim" />
           <b>{block.name}</b><span className="cut dim">{block.text.split('\n')[0]}</span>
           <Icon name="ChevronRight" size={13} className="chev dim push" />
         </summary>
         <pre className="runlog-out">{block.text}{block.result !== null && `\n\n${block.result || '（没有输出）'}`}</pre>
-      </details>;
+      </details>{(block.images?.length || block.files?.length) ? <div className="msg-files">
+        {block.images?.length ? pictures(block.images) : block.files?.map(file => files?.media?.(file))}
+      </div> : null}</div>;
     })}
     {state === 'loading' && !error && <p className="small row"><Icon name="LoaderCircle" size={14} className="spin" />正在读取过程…</p>}
     {state === 'done' && !blocks.length && <p className="small">没有留下过程记录。</p>}
