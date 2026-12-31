@@ -12,6 +12,7 @@
 // while its row is selected. The way back that touches nothing: ↓ on an empty
 // input line selects "main" (or the list's cursor moves up to it), then Enter.
 // ↑ on the top row leaves the list, and a second ↑ brings back an old message.
+// After Enter the list keeps the keys: Esc there only leaves it.
 
 export interface ClaudeView {
   view: 'main' | 'agent';
@@ -62,10 +63,16 @@ export function claudeView(screen: string[]): ClaudeView | null {
 
 export type BackStep = { key: 'Down' | 'Up' | 'Enter' } | { done: true } | { stuck: 'draft' | 'no_list' | 'unknown' };
 
-/** The next key on the way back to the chat, read off the screen as it is now. */
-export function stepToMain(view: ClaudeView | null): BackStep {
+/**
+ * The next key on the way back to the chat, read off the screen as it is now.
+ * With `input`, until the keys reach the chat's input line, out of the list.
+ */
+export function stepToMain(view: ClaudeView | null, input = false): BackStep {
   if (!view) return { stuck: 'unknown' };
-  if (view.view === 'main') return { done: true };
+  if (view.view === 'main') {
+    if (!input || !view.list?.focused) return { done: true };
+    return view.list.cursor >= view.list.main ? { key: 'Up' } : { stuck: 'unknown' };
+  }
   if (!view.list) return { stuck: 'no_list' };
   if (!view.list.focused) return view.draft ? { stuck: 'draft' } : { key: 'Down' };
   if (view.list.cursor > view.list.main) return { key: 'Up' };

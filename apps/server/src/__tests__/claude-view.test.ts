@@ -42,6 +42,10 @@ describe('claudeView', () => {
     expect(stepToMain(claudeView(screen('agent-draft')))).toEqual({ stuck: 'draft' });
     expect(stepToMain(claudeView(screen('main-focused-on-agent')))).toEqual({ done: true });
     expect(stepToMain(null)).toEqual({ stuck: 'unknown' });
+    // Before Esc: out of the list as well, where Esc would only leave the list.
+    expect(stepToMain(claudeView(screen('main-focused-on-agent')), true)).toEqual({ key: 'Up' });
+    expect(stepToMain(claudeView(screen('main-focused-on-main')), true)).toEqual({ key: 'Up' });
+    expect(stepToMain(claudeView(screen('agent-focused-on-main')), true)).toEqual({ key: 'Enter' });
   });
 
   it('knows a subagent screen without a list by its input line, and an empty main input line', () => {

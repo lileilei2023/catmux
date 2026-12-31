@@ -387,9 +387,18 @@ export class CliLink {
     const claude = this.o.agentCli === 'claude';
     // Esc on a subagent's screen stops that subagent, not the chat's turn.
     const press = () => this.o.exec(keysScript(this.o.tmux!, this.o.sessionId, claude ? 'Escape' : 'C-c', false, claude));
+    // In the list of subagents Esc only leaves the list. A menu has no input line
+    // (Esc answers it), and the press itself refuses a subagent's screen.
+    if (claude) {
+      const back = await this.backToMain(true);
+      if (back !== true && back.why !== 'unknown') {
+        this.notice('warn', 'cli_in_subagent_view', agentViewNotice(back.agent, back.why, 'stop'));
+        return true;
+      }
+    }
     let res = await press();
     if (res.exitCode === IN_AGENT) {
-      const back = await this.backToMain();
+      const back = await this.backToMain(true);
       if (back !== true) {
         this.notice('warn', 'cli_in_subagent_view', agentViewNotice(back.agent, back.why, 'stop'));
         return true;
@@ -402,15 +411,16 @@ export class CliLink {
   /**
    * From a subagent's screen back to the chat's, one key at a time, each chosen
    * from the screen as it is then. Never Esc, and nothing while text is typed there.
+   * With `input`, also out of the list, so that the next key reaches the chat.
    */
-  private async backToMain(): Promise<true | { agent: string | null; why: 'draft' | 'no_list' | 'unknown' }> {
+  private async backToMain(input = false): Promise<true | { agent: string | null; why: 'draft' | 'no_list' | 'unknown' }> {
     let agent: string | null = null;
     for (let i = 0; i < 40 && !this.done; i += 1) {
       const res = await this.o.exec(screenScript(this.o.tmux!, this.o.sessionId));
       if (res.exitCode !== 0) return { agent, why: 'unknown' };
       const view = claudeView(res.stdout.split('\n'));
       agent = view?.agent ?? agent;
-      const step: BackStep = stepToMain(view);
+      const step: BackStep = stepToMain(view, input);
       if ('done' in step) return true;
       if ('stuck' in step) return { agent, why: step.stuck };
       if ((await this.o.exec(keysScript(this.o.tmux!, this.o.sessionId, step.key))).exitCode !== 0) return { agent, why: 'unknown' };

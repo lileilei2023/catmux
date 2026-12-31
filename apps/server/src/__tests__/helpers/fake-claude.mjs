@@ -153,6 +153,8 @@ process.stdin.on('data', (chunk) => {
     } else if (arrow) i += 2;
     else if (agent.cursor !== null && c === '\r' && !pasting) agent.viewing = agent.cursor === 1;
     else if (agent.cursor === 1 && c === 'x' && !pasting && !burst) stopAgent('x');
+    // The list keeps the keys after Enter; Esc there only leaves it.
+    else if (c === '\x1b' && agent.cursor !== null && !pasting) agent.cursor = null;
     else if (c === '\x1b' && agent.viewing && !pasting) stopAgent('esc');
     else if (c === '\x1b' && working && !pasting) log({ interrupted: true });
     else if (c === '\x03') input = '';
