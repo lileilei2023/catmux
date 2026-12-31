@@ -7,7 +7,7 @@ import { describeTool } from '../utils/steps';
 import { isLive } from '../utils/timeline';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
-import { RUN_STATUS, RunLog } from './RunView';
+import { statusForRun, RunLog } from './RunView';
 
 export interface SubagentCall {
   id: string;
@@ -21,6 +21,7 @@ const lastOf = <T,>(events: SessionEvent[], kind: SessionEvent['kind']) =>
   [...events].reverse().find(e => e.kind === kind)?.payload as Partial<T> | undefined;
 
 function titleOf({ use, run, children }: SubagentCall): string {
+  if (run?.agent === 'codex') return run.title;
   const said = use?.input?.description;
   return (typeof said === 'string' && said) || run?.title || lastOf<SubagentEventPayload>(children, 'subagent')?.description || '子任务';
 }
@@ -35,6 +36,7 @@ function useLatestStep(run: Run | undefined, live: boolean): string | null {
   const runId = run?.id;
   const ready = Boolean(run?.log_ref);
   useEffect(() => {
+    setStep(null);
     if (!runId || !live || !ready) return;
     let stopped = false;
     let timer = 0;
@@ -63,6 +65,7 @@ function useLatestStep(run: Run | undefined, live: boolean): string | null {
 /** The step under way while it runs, the result in one line afterwards. */
 function doing({ run, children, result }: SubagentCall): string {
   if (!run) return result?.isError ? result.content.split('\n')[0] : '';
+  if (run.agent === 'codex') return run.summary ?? '';
   if (!isLive(run)) return run.summary ?? '';
   const step = lastOf<ToolUseEventPayload>(children, 'tool_use');
   return step?.name ? `${step.name} ${describeTool(step.name, step.input ?? {})}` : run.summary ?? '';
@@ -73,15 +76,15 @@ function Row({ call, now }: { call: SubagentCall; now: number }) {
   const [open, setOpen] = useState(false);
   const { run, result } = call;
   const live = Boolean(run && isLive(run));
-  const latest = useLatestStep(run, live && !open);
+  const latest = useLatestStep(run, live && !open && run?.agent !== 'codex');
   // A result alone only says that a background agent was started, never that it is done.
-  const status = run ? RUN_STATUS[run.status] : result?.isError
+  const status = run ? statusForRun(run) : result?.isError
     ? { label: '没启动成功', icon: 'CircleX' as const, tone: 'red' }
     : { label: '状态未知', icon: 'CircleHelp' as const, tone: 'dim' };
   const title = titleOf(call);
   const line = latest ?? doing(call);
   const raw = !run && result?.content;
-  const facts = run ? [status.label, formatDuration((run.ended_at ?? now) - run.started_at), run.cost_usd ? `$${run.cost_usd.toFixed(2)}` : null] : [status.label];
+  const facts = run ? [status.label, live || run.ended_at !== null ? formatDuration((run.ended_at ?? now) - run.started_at) : null, run.cost_usd ? `$${run.cost_usd.toFixed(2)}` : null] : [status.label];
   return <li>
     <button type="button" className={`agent-row ${run && panelRunId === run.id ? 'sel' : ''}`} disabled={!run && !raw}
       aria-label={`${title}，${status.label}，${open ? '收起' : '展开'}过程`} aria-expanded={open}
@@ -94,7 +97,7 @@ function Row({ call, now }: { call: SubagentCall; now: number }) {
     </button>
     {open && raw && <pre className="runlog-out">{raw}</pre>}
     {open && run && <div className="agent-log">
-      <RunLog runId={run.id} live={live} inline />
+      {run.log_ref ? <RunLog runId={run.id} live={live} inline /> : <p className="small">没有可读取的过程记录。</p>}
       <button type="button" className="textbtn" onClick={() => showRun(run.id)}>在侧栏打开<Icon name="ChevronRight" size={13} /></button>
     </div>}
   </li>;

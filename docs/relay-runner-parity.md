@@ -41,3 +41,12 @@ npm --workspace=@relay/server test -- agents-flow codex-transcript conversation-
 ```sh
 npm --workspace=@relay/server test -- agy-transcript agents-flow context-and-permissions
 ```
+
+## Codex 子任务
+
+以子线程 ID 和父级调用关联子任务。启动请求本身不证明已运行；有启动结果或子线程事件才进入运行。有子线程记录时使用其回合事件，轮询间完成的续跑也会更新同一条记录；错误后的收尾事件不覆盖失败。只收到旧历史或长时间没有足够的活动信号时显示「状态未知」，不计入正在运行。任务简述可能加密；最近可读进展、原文日志和明确的结果仍可查看，父级复制历史不重复显示或计量。
+
+```sh
+npm --workspace=@relay/server test -- codex-subagents subagents strays
+npm --workspace=@relay/web test -- subagent-view
+```

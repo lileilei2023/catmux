@@ -196,9 +196,9 @@ export class CodexTranscriptParser {
         if (!this.once(`result:${id}`)) return;
         if (this.hidden.has(id)) return;
         const parent = this.under.get(id);
-        const out = isRecord(p.output) && 'success' in p.output ? p.output : null;
+        const out = isRecord(p.output) ? p.output : null;
         const payload: ToolResultEventPayload = {
-          toolUseId: id, content: outputOf(p.output), ...(out?.success === false ? { isError: true } : {}),
+          toolUseId: id, content: outputOf(p.output), ...(out?.success === false || p.success === false ? { isError: true } : {}),
         };
         this.emit({ kind: 'tool_result', payload: payload as unknown as Json, createdAt: at, ...(parent ? { parentToolUseId: parent } : {}) });
         return;
@@ -252,7 +252,7 @@ export function agentName(value: unknown): string | null {
 }
 
 /** What Codex encrypts ("gAAAA…") is no text. */
-function plainMessage(value: unknown): string | null {
+export function plainMessage(value: unknown): string | null {
   if (typeof value !== 'string' || !value.trim() || /^gAAAA[\w=-]{20,}$/.test(value.trim())) return null;
   return value;
 }
@@ -680,8 +680,8 @@ export function parseCodexAgentMeta(text: string): CodexAgentMeta {
 export const CODEX_META_GREP = `"(id|parent_thread_id|agent_path|agent_nickname|subagent_history_start_ordinal)": *("[^"]*"|[0-9]+)`;
 
 /** Lines of a record that tell a subagent's state, words and usage; the rest stays on the executor. */
-export const CODEX_AGENT_TYPES = ['task_started', 'task_complete', 'turn_aborted', 'token_count', 'turn_context', 'user_message', 'agent_message'];
-export const CODEX_AGENT_ALSO = ['"role": *"(assistant|user)"'];
+export const CODEX_AGENT_TYPES = ['task_started', 'task_complete', 'turn_aborted', 'error', 'token_count', 'turn_context', 'user_message', 'agent_message'];
+export const CODEX_AGENT_ALSO = ['"role": *"(assistant|user)"', '"type": *"(function_call|custom_tool_call|local_shell_call|web_search_call)"'];
 
 /** "Message Type: NEW_TASK\nTask name: …\nPayload:\n" is Codex's own envelope. */
 export function withoutEnvelope(text: string): string {
@@ -701,11 +701,15 @@ export class CodexAgentLog {
   startedAt: number | null = null;
   lastAt: number | null = null;
   lastText: string | null = null;
+  progress: string | null = null;
+  progressAt: number | null = null;
   /** What it was asked, when Codex wrote it in plain text. */
   task: string | null = null;
   /** Its first words of its own, for when the task is encrypted. */
   firstText: string | null = null;
-  state: 'waiting' | 'running' | 'complete' | 'aborted' = 'waiting';
+  state: 'waiting' | 'running' | 'complete' | 'aborted' | 'failed' = 'waiting';
+  stateAt: number | null = null;
+  result: string | null = null;
   readonly totals: CodexAgentTotals = { model: null, requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
   private lastTotal = -1;
 
@@ -715,12 +719,25 @@ export class CodexAgentLog {
     if (record.type === 'turn_context') { if (typeof p.model === 'string' && p.model) this.totals.model = p.model; return; }
     if (typeof record.ordinal === 'number' && record.ordinal < this.start) return;
     const at = Date.parse(str(record.timestamp)) || Date.now();
-    const said = (text: string) => { this.lastText = text; this.firstText ??= text; };
+    const step = (text: string) => { this.progress = text; this.progressAt = at; };
+    const state = (value: CodexAgentLog['state'], result: string | null = null) => {
+      this.state = value; this.stateAt = at; this.result = result;
+    };
     if (record.type === 'event_msg') {
       switch (p.type) {
-        case 'task_started': this.state = 'running'; break;
-        case 'task_complete': this.state = 'complete'; if (str(p.last_agent_message).trim()) said(str(p.last_agent_message)); break;
-        case 'turn_aborted': this.state = 'aborted'; break;
+        case 'task_started': state('running'); this.lastText = null; this.progress = null; this.progressAt = at; break;
+        case 'task_complete':
+          if (this.state === 'failed' || this.state === 'aborted' || this.state === 'complete') return;
+          state('complete', str(p.last_agent_message).trim() || this.lastText);
+          break;
+        case 'turn_aborted':
+          if (this.state === 'failed' || this.state === 'aborted') return;
+          state('aborted', str(p.reason) || null);
+          break;
+        case 'error':
+          if (p.will_retry === true || this.state === 'failed' || this.state === 'aborted') return;
+          state('failed', str(p.message) || 'Codex 报告了一个错误');
+          break;
         case 'user_message': if (str(p.message).trim()) this.task ??= str(p.message).trim(); break;
         case 'token_count': {
           const total = isRecord(p.info) && isRecord(p.info.total_token_usage) ? p.info.total_token_usage : null;
@@ -744,7 +761,19 @@ export class CodexAgentLog {
         if (text && !/^#\s*AGENTS\.md|^<(?:environment_context|user_instructions|INSTRUCTIONS)/.test(text)) this.task ??= text;
       } else if (p.type === 'message' && p.role === 'assistant') {
         const text = textOf(p.content);
-        if (text.trim()) said(text);
+        if (text.trim()) {
+          this.lastText = text;
+          this.firstText ??= text;
+          step(text);
+        }
+      } else if (p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call' || p.type === 'web_search_call') {
+        let input: unknown = p.action;
+        if (p.type === 'function_call') {
+          try { input = JSON.parse(str(p.arguments)); } catch { /* fall back to the name */ }
+        }
+        const tool = toolOf(str(p.name) || (p.type === 'local_shell_call' ? 'local_shell' : str(p.type)), isRecord(input) ? input : {});
+        const detail = plainMessage(tool.input.command ?? tool.input.file_path ?? tool.input.path);
+        step([tool.name, detail].filter(Boolean).join(' '));
       } else return;
     } else return;
     this.startedAt ??= at;

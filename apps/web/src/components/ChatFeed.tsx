@@ -34,6 +34,14 @@ interface ChatFeedProps {
   pendingNeedsYou: NeedsYouItem[];
 }
 
+/** A transcript may be discovered before (or without) its parent tool event. */
+export function orphanAgents(events: SessionEvent[], childIds: Iterable<string>, runs: Iterable<Run>): string[] {
+  const attached = new Set(events.filter(e => e.kind === 'tool_use').map(e => e.payload.toolUseId));
+  const ids = new Set(childIds);
+  for (const run of runs) if (run.kind === 'subagent' && run.tool_use_id) ids.add(run.tool_use_id);
+  return [...ids].filter(id => !attached.has(id));
+}
+
 function toolIconFor(name: string): IconName {
   switch (name) {
     case 'Read':
@@ -233,17 +241,10 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     return { topEvents: top, resultByToolId: resMap, childrenByParentId: childMap };
   }, [events]);
 
-  // Identify orphan sidechain parentIds (where parent tool_use wasn't logged at top level)
-  const orphanSubagentIds = useMemo(() => {
-    const topToolIds = new Set<string>();
-    for (const ev of topEvents) {
-      if (ev.kind === 'tool_use') {
-        const tu = ev.payload as Partial<ToolUseEventPayload>;
-        if (tu.toolUseId) topToolIds.add(tu.toolUseId);
-      }
-    }
-    return Array.from(childrenByParentId.keys()).filter((pid) => !topToolIds.has(pid));
-  }, [topEvents, childrenByParentId]);
+  const orphanSubagentIds = useMemo(
+    () => orphanAgents(topEvents, childrenByParentId.keys(), runByTool.values()),
+    [topEvents, childrenByParentId, runByTool],
+  );
 
   useEffect(() => {
     if (!feedRef.current || away) return;
@@ -297,7 +298,8 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
 
   const isSubagent = (ev: SessionEvent) => {
     const tu = ev.payload as Partial<ToolUseEventPayload>;
-    return ev.kind === 'tool_use' && (tu.name === 'Agent' || tu.name === 'Task' || childrenByParentId.has(tu.toolUseId ?? ''));
+    return ev.kind === 'tool_use' && (tu.name === 'Agent' || tu.name === 'Task' ||
+      childrenByParentId.has(tu.toolUseId ?? '') || runByTool.get(tu.toolUseId ?? '')?.kind === 'subagent');
   };
   const blocks = joinSubagents(groupSteps(topEvents.filter(ev => !historical.has(ev.id)), isSubagent), isSubagent);
 
@@ -700,7 +702,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             </div>
           )}
 
-          {topEvents.length === 0 && (
+          {topEvents.length === 0 && orphanSubagentIds.length === 0 && (
             <div className="empty-state">
               <div style={{ display: 'inline-flex', marginBottom: 10 }}>
                 <AgentIcon agent={agentCli} size={28} />

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { HomeEntry, Session } from '@relay/shared';
-import { getItem, listSessionRuns } from '../api/flowApi';
+import { getItem } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { BesideChat, useRelay } from '../store/RelayContext';
 import { formatAgo } from '../utils/format';
@@ -9,7 +9,7 @@ import { isLive, isSubtask } from '../utils/timeline';
 import { Icon } from './Icon';
 import { ItemDetail } from './ItemDetail';
 import { ItemRow } from './ItemRow';
-import { RUN_STATUS, RunHeader, RunLog, RunMeta, runTitle } from './RunView';
+import { statusForRun, RunHeader, RunLog, RunMeta, runTitle } from './RunView';
 import { TrainDetail } from './TrainDetail';
 
 const FINISHED_SHOWN = 8;
@@ -42,7 +42,7 @@ export function ProgressPanel({ session }: { session: Session }) {
 }
 
 function Overview({ session }: { session: Session }) {
-  const { home, homeState, homeError, needsYou, openTrain, reloadHome, runs, mergeRuns, showRun } = useRelay();
+  const { home, homeState, homeError, needsYou, openTrain, reloadHome, runs, mergeRuns, loadSessionRuns, showRun } = useRelay();
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [showClosed, setShowClosed] = useState(false);
@@ -53,9 +53,9 @@ function Overview({ session }: { session: Session }) {
   useEffect(() => {
     let stale = false;
     setError(null);
-    listSessionRuns(session.id).then(list => { if (!stale) mergeRuns(list); }, err => { if (!stale) setError(errorText(err)); });
+    loadSessionRuns(session.id).catch(err => { if (!stale) setError(errorText(err)); });
     return () => { stale = true; };
-  }, [session.id, session.active_subagents, attempt, mergeRuns]);
+  }, [session.id, session.active_subagents, attempt, loadSessionRuns]);
 
   const mine = entriesOfChat(home, session);
   // Subtasks of a lane come with its requirement, also when they are older than this page.
@@ -92,7 +92,7 @@ function Overview({ session }: { session: Session }) {
       : <p className="small">{whole ? '这个项目还没有登记需求。' : '这个对话还没有登记需求。直接说要改什么，就会出现在这里。'}</p>)}
     {!whole && <section className="home-section"><h3>子任务{live > 0 && <span>{live} 个在跑</span>}</h3>
       {subtasks.slice(0, live + FINISHED_SHOWN).map(run => {
-        const status = RUN_STATUS[run.status];
+        const status = statusForRun(run);
         return <button key={run.id} type="button" className="item-row" aria-label={`看过程：${runTitle(run)}，${status.label}`} onClick={() => showRun(run.id)}>
           <Icon name={status.icon} size={16} className={status.tone} />
           <span className="item-main"><span className="item-title">{runTitle(run)}</span>

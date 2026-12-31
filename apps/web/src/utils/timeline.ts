@@ -71,5 +71,6 @@ export function buildTrainTimeline(d: Pick<TrainDetail, 'train' | 'phase' | 'lan
 }
 
 export const isSubtask = (run: Run) => run.kind !== 'block';
-export const isLive = (run: Run) => run.status === 'running' || run.status === 'waiting';
+export const isLive = (run: Run) => run.status === 'running' ||
+  (run.status === 'waiting' && !(run.agent === 'codex' && run.kind === 'subagent'));
 export const runTokens = (run: Run) => run.input_tokens + run.cache_read_tokens + run.cache_write_tokens + run.output_tokens;

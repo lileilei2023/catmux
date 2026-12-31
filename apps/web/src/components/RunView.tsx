@@ -5,7 +5,7 @@ import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
-import { runTokens } from '../utils/timeline';
+import { isLive, runTokens } from '../utils/timeline';
 import { AGENT_META, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
@@ -19,6 +19,11 @@ export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone
   skipped: { label: '跳过', icon: 'CircleDashed', tone: 'dim' },
   interrupted: { label: '中断', icon: 'CirclePause', tone: 'orange' },
 };
+
+export const statusForRun = (run: Run): (typeof RUN_STATUS)[RunStatus] =>
+  run.agent === 'codex' && run.kind === 'subagent' && run.status === 'waiting'
+    ? { label: '状态未知', icon: 'CircleHelp', tone: 'dim' }
+    : RUN_STATUS[run.status];
 
 /** The same block can run for a lane and again for the whole train. */
 export const runTitle = (run: Run) =>
@@ -68,6 +73,8 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   runId: string; live: boolean; from?: number; until?: number | null; inline?: boolean;
 }) {
   const { showToast, runs } = useRelay();
+  const run = runs[runId];
+  const settledBytes = live ? undefined : run?.log_bytes;
   const [entries, setEntries] = useState<RunLogEntry[]>([]);
   const [state, setState] = useState<'loading' | 'open' | 'done'>('loading');
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +104,7 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
         setState(res.done ? 'done' : 'open');
         // A page full of entries may have more behind it; an ended run is read to its end, then left alone.
         if (res.entries.length) timer = window.setTimeout(read, res.done ? 0 : 300);
-        else if (!res.done) timer = window.setTimeout(read, document.hidden ? POLL_MS * 5 : POLL_MS);
+        else if (!res.done && liveRef.current) timer = window.setTimeout(read, document.hidden ? POLL_MS * 5 : POLL_MS);
       } catch (err) {
         if (stopped) return;
         const gone = err instanceof ApiError && err.status === 404;
@@ -107,7 +114,7 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
     }
     void read();
     return () => { stopped = true; window.clearTimeout(timer); };
-  }, [runId, attempt, from, until]);
+  }, [runId, attempt, from, until, live, settledBytes]);
 
   useEffect(() => {
     const box = end.current?.closest<HTMLElement>('.page, .insbody');
@@ -120,7 +127,7 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   useEffect(() => { if (live && follow.current && !inline) end.current?.scrollIntoView({ block: 'end' }); }, [entries.length, live, inline]);
 
   const blocks = useMemo(() => foldLog(entries), [entries]);
-  const summary = runs[runId]?.summary;
+  const summary = run?.summary;
   const over = !live && (state === 'done' || error !== null);
   return <div className={`runlog ${inline ? 'is-inline' : ''}`}>
     {summary && over && !from && until === null && !repeatsLastReply(summary, blocks) && <section className="runlog-result" aria-label="结果">
@@ -152,7 +159,7 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
 
 export function RunHeader({ run, onBack, back }: { run: Run | undefined; onBack: () => void; back: string }) {
   const { openChatAt, sessions } = useRelay();
-  const status = run && RUN_STATUS[run.status];
+  const status = run && statusForRun(run);
   return <header className="detail-head">
     <button type="button" className="backlink" onClick={onBack}><Icon name="ArrowLeft" size={15} />{back}</button>
     <h2>{run ? runTitle(run) : '执行记录'}</h2>
@@ -171,6 +178,6 @@ export function RunPage({ runId, onBack, back }: { runId: string; onBack: () => 
   const run = useRelay().runs[runId];
   return <section className="page"><div className="pageinner narrow">
     <RunHeader run={run} onBack={onBack} back={back} />
-    <RunLog key={runId} runId={runId} live={!run || run.status === 'running' || run.status === 'waiting'} />
+    <RunLog key={runId} runId={runId} live={!run || isLive(run)} />
   </div></section>;
 }

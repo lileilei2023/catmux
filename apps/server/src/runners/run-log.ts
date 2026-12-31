@@ -3,7 +3,7 @@
 
 import type { Run, RunLogEntry, RunLogResponse, StrayMessage } from '@relay/shared';
 import type { HostExec } from './detached.js';
-import { withoutEnvelope } from './codex-transcript.js';
+import { plainMessage, withoutEnvelope } from './codex-transcript.js';
 import { linesFunction, pathWord } from './transcript-files.js';
 
 const MAX_BYTES = 256 * 1024;
@@ -147,7 +147,7 @@ export function codexEntries(event: Json): RunLogEntry[] | null {
 
 /** Lines of a Codex subagent's record worth showing. */
 const CODEX_RECORD_TYPES = ['message', 'agent_message', 'function_call', 'custom_tool_call', 'local_shell_call', 'web_search_call',
-  'function_call_output', 'custom_tool_call_output', 'local_shell_call_output', 'turn_aborted'];
+  'function_call_output', 'custom_tool_call_output', 'local_shell_call_output', 'turn_aborted', 'error'];
 const isCodexRecord = (ref: string) => /\/rollout-[^/]*\.jsonl$/.test(ref);
 
 /**
@@ -159,18 +159,26 @@ export function codexRecordEntries(record: Json, start = 0): RunLogEntry[] {
   const p = record.payload;
   if (!isRecord(p)) return [];
   const at = Date.parse(str(record.timestamp)) || undefined;
-  if (record.type === 'event_msg') return p.type === 'turn_aborted' ? [{ kind: 'note', text: '被中断', at }] : [];
+  if (record.type === 'event_msg') {
+    const reason = str(p.reason);
+    if (p.type === 'turn_aborted') return [{ kind: 'note', text: reason && reason !== 'interrupted' ? `被中断：${cut(reason, INPUT_LIMIT)}` : '被中断', at }];
+    if (p.type === 'error') {
+      const title = p.will_retry === true ? 'Codex 将重试' : 'Codex 出错';
+      return [{ kind: 'note', text: str(p.message) ? `${title}：${cut(str(p.message), RESULT_LIMIT)}` : title, at }];
+    }
+    return [];
+  }
   if (record.type !== 'response_item') return [];
   switch (p.type) {
     case 'message': {
-      const text = blockText(p.content).trim();
+      const text = plainMessage(blockText(p.content))?.trim();
       if (!text) return [];
       if (p.role === 'assistant') return [{ kind: 'text', text: cut(text, TEXT_LIMIT), at }];
       return p.role === 'user' ? [{ kind: 'task', text: cut(text, TEXT_LIMIT), at }] : [];
     }
     case 'agent_message': {
       const raw = blockText(p.content);
-      const text = withoutEnvelope(raw);
+      const text = plainMessage(withoutEnvelope(raw));
       if (text) return [{ kind: 'task', text: cut(text, TEXT_LIMIT), at }];
       const what = /^Message Type: *NEW_TASK/.test(raw) ? '新任务' : '消息';
       return [{ kind: 'note', text: `收到 ${str(p.author) || '主代理'} 的${what}（内容已加密）`, at }];
@@ -227,14 +235,14 @@ export function wholeBytes(bytes: Buffer, final: boolean): number {
 
 /** null when the file is gone. A transcript can be read up to `before`, e.g. the next message of the user's. */
 export async function readRunLog(exec: HostExec, run: Pick<Run, 'log_ref' | 'status'>, after: number, before?: number): Promise<RunLogResponse | null> {
-  const over = run.status !== 'running' && run.status !== 'waiting';
+  const codex = Boolean(run.log_ref && isCodexRecord(run.log_ref));
+  const over = run.status !== 'running' && (run.status !== 'waiting' || codex);
   if (!run.log_ref) return { entries: [], next: 0, done: over };
   const file = pathWord(run.log_ref);
   const from = Math.max(0, Math.floor(after) || 0);
   const transcript = run.log_ref.endsWith('.jsonl');
   const end = transcript && before && before > from ? before : null;
   if (end === null && before && before <= from) return { entries: [], next: from, done: true };
-  const codex = isCodexRecord(run.log_ref);
   const res = await exec(`${codex ? linesFunction(CODEX_RECORD_TYPES, MAX_BYTES) : linesFunction(['assistant', 'user', 'queued_command'], MAX_BYTES)}
 f=${file}; [ -f "$f" ] || { echo gone; exit 0; }
 echo "size $(($(wc -c < "$f")))"
