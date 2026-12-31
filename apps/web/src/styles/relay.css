@@ -2969,3 +2969,19 @@ label.field > * {
 .machine-models { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .machine-models b { font-weight: 550; margin-right: 3px; }
 .machine-models .tag { overflow-wrap: anywhere; }
+
+/* Which device the input box works on */
+.device-chip { min-width: 0; max-width: 100%; }
+.device-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-name { max-width: 170px; font-weight: 550; color: var(--muted); }
+.device-host { max-width: 130px; }
+.device-project { max-width: 150px; }
+.device-project::before { content: '·'; margin-right: 5px; }
+.device-chip b { flex: none; font-weight: 600; }
+.meta .device-chip.is-away { background: #ffeced; color: var(--red); }
+.device-chip.is-away .device-name { color: inherit; }
+@media (max-width: 760px) {
+  .device-name { max-width: 92px; }
+  .device-project { max-width: 84px; }
+}
+#toast { white-space: pre-line; overflow-wrap: anywhere; }

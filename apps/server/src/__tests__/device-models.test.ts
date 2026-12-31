@@ -213,3 +213,25 @@ describe('models of a device', () => {
     expect(requestCostUsd('ark/gpt-6.2-sol', { input: 1000, output: 10, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 })).toBeNull();
   });
 });
+
+it('says whether a device answers, and keeps when it last did', async () => {
+  const host = addHost();
+  expect(host.status).toBe('unknown');
+  const look = () => call<RemoteHost>('GET', `/api/remote-hosts/${host.id}/status`);
+  // Two that look at once share one connection and one answer.
+  const [here, same] = await Promise.all([look(), look()]);
+  expect(here).toMatchObject({ status: 'online', last_error: null });
+  expect(same.last_seen_at).toBe(here.last_seen_at);
+  // Looking is not a change of the device: what was read of it stays good.
+  const models = await call<DeviceModels>('GET', `/api/models?hostId=${host.id}`);
+  fs.writeFileSync(path.join(home, 'offline'), '');
+  const away = await look();
+  expect(away).toMatchObject({ status: 'offline', last_seen_at: here.last_seen_at, lease_generation: host.lease_generation });
+  expect(away.last_error).toContain('ssh');
+  expect(app.db.getRemoteHost(host.id)!.status).toBe('offline');
+  expect(await call<DeviceModels>('GET', `/api/models?hostId=${host.id}`)).toEqual(models);
+  fs.rmSync(path.join(home, 'offline'));
+  expect((await look()).status).toBe('online');
+  await call('GET', '/api/remote-hosts/nope/status', undefined, 404);
+  expect((await call<{ hostname: string }>('GET', '/api/health')).hostname).toBeTruthy();
+});

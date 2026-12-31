@@ -14,6 +14,7 @@ import {
 import { Icon } from '../components/Icon';
 import { ChatFeed } from '../components/ChatFeed';
 import { TerminalDrawer } from '../components/TerminalDrawer';
+import { DeviceChip } from '../components/DeviceChip';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
 import { ChatProgress } from '../components/ProgressPanel';
@@ -382,6 +383,7 @@ export function WorkbenchPage() {
               </button>
             </div>
           </div>
+          <div className="row meta"><DeviceChip hostId={hostId} project={activeProject.name} cwd={activeProject.cwd} /></div>
 
         </div>
       </section>

@@ -9,6 +9,7 @@ import {
   type RunnerMode,
   type Session,
 } from '@relay/shared';
+import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
 import { DiffBlock } from './Inspector';
 import { FilePreview } from './FilePreview';
@@ -617,6 +618,8 @@ function NewSessionModal({
 
           {attachments.preview}{attachments.picker}
           </div>
+          {selectedProject && <div className="row meta"><DeviceChip hostId={resolvedRemoteHostId} project={selectedProject.name}
+            cwd={isDeviceOverridden ? overrideCwd.trim() || resolvedHost?.default_cwd || selectedProject.cwd : selectedProject.cwd} /></div>}
           <div className="actions">
             <button type="button" className="btn" onClick={onClose}>
               取消

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { computeCacheWarmth, type Session } from '@relay/shared';
+import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
 import { AGENT_META } from './ModelEffortPicker';
 import { useRelay } from '../store/RelayContext';
@@ -49,7 +50,7 @@ function GitChip({ session, branch }: { session: Session; branch?: string }) {
 }
 
 export function StatusBar({ session, branch }: StatusBarProps) {
-  const { openSettings, limits: quotas } = useRelay();
+  const { openSettings, limits: quotas, projects } = useRelay();
 
   const agentCli = session.agent_cli ?? 'claude';
   const isClaude = agentCli === 'claude';
@@ -85,6 +86,7 @@ export function StatusBar({ session, branch }: StatusBarProps) {
 
   return (
     <div className="row meta">
+      <DeviceChip hostId={session.remote_host_id} project={projects.find(p => p.id === session.project_id)?.name} cwd={session.cwd} />
       <GitChip session={session} branch={branch} />
 
       {isClaude && !session.last_active_at ? null : isClaude ? (

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { AgentModelOption, AgentModels, DeviceModels, EffortLevel } from '@relay/shared';
+import type { AgentModelOption, AgentModels, DeviceModels, EffortLevel, RemoteHost } from '@relay/shared';
+import { deviceState } from '../components/DeviceChip';
 import {
   choiceOf, effortSteps, getDefaultModelForAgent, getEffortLabel, getModelDisplayLabel, modelsOn, onDevice, type ModelEffortValue,
 } from '../components/ModelEffortPicker';
@@ -57,4 +58,14 @@ describe('models of a device', () => {
     expect(getModelDisplayLabel('codex', 'gpt-5.6-luna')).toBe('GPT-5.6 Luna');
     expect(getModelDisplayLabel('codex', 'gpt-6.3-astra')).toBe('GPT-6.3 Astra');
   });
+});
+
+it('says how a device is, and warns only when it does not answer', () => {
+  const host = (patch: Partial<RemoteHost>) => ({ name: 'box', status: 'unknown', last_seen_at: null, last_error: null, ...patch }) as RemoteHost;
+  expect(deviceState(host({}))).toMatchObject({ away: false });
+  expect(deviceState(host({ status: 'online', last_seen_at: Date.now() }))).toMatchObject({ away: false, text: expect.stringContaining('已连接') });
+  const away = deviceState(host({ status: 'offline', last_seen_at: Date.now(), last_error: 'timed out' }));
+  expect(away.away).toBe(true);
+  expect(away.text).toMatch(/连不上，上次连上是 .*\ntimed out/);
+  expect(deviceState(null).away).toBe(true);
 });
