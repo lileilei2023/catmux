@@ -20,6 +20,8 @@ export type LaneBlock = (e: FlowEngine, step: LaneStep) => Promise<Outcome>;
 export type TrainBlock = (e: FlowEngine, step: TrainStep) => Promise<Outcome>;
 
 export interface CodexRunner {
+  /** Why it cannot be used there; null when it can. */
+  problem?(exec: HostExec): Promise<string | null>;
   start(exec: HostExec, job: CodexJob): Promise<void>;
   poll(exec: HostExec, id: string): Promise<CodexState>;
 }

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
-import { BLOCK_INFO, pipelineCautions, pipelineIdForTemplate, validatePipeline, type Pipeline, type PipelineBlock, type PipelineDraft } from '@relay/shared';
-import { createPipeline, deletePipeline, listPipelines, savePipeline } from '../api/flowApi';
+import { BLOCK_INFO, blockLabel, pipelineCautions, pipelineIdForTemplate, validatePipeline, type Pipeline, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
+import { createPipeline, deletePipeline, getPipelineUsage, listPipelines, savePipeline } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, addBlock, canAdd, moveBlock, type Column } from '../utils/pipeline';
 import { Icon } from './Icon';
-import { Cautions } from './Stages';
+import { formatWhen } from '../utils/format';
+import { Cautions, Stages } from './Stages';
 
 const COLUMN_TEXT: Record<Column, { title: string; hint: string }> = {
   lane: { title: '每条 lane', hint: '每组需求各走一遍' },
@@ -23,7 +24,7 @@ function summary(b: PipelineBlock): string {
   ].filter(Boolean).join(' · ') || BLOCK_INFO[b.kind].hint;
 }
 
-function BlockSettings({ block, change }: { block: PipelineBlock; change: (patch: Partial<PipelineBlock>) => void }) {
+function BlockSettings({ block, column, change }: { block: PipelineBlock; column: Column; change: (patch: Partial<PipelineBlock>) => void }) {
   const command = (label: string, placeholder: string) => <label className="field">{label}
     <input type="text" className="mono" value={block.command ?? ''} placeholder={placeholder} spellCheck={false}
       onChange={e => change({ command: e.target.value || undefined })} /></label>;
@@ -45,6 +46,12 @@ function BlockSettings({ block, change }: { block: PipelineBlock; change: (patch
         onBlur={e => { const labels = e.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean); change({ labels: labels.length ? labels : undefined }); }} /></label>;
     case 'merge': return onFail;
     case 'release': return command('发布命令', '不填就用项目设置里的');
+    case 'custom': return <>
+      <label className="field">名称
+        <input type="text" value={block.name ?? ''} placeholder="例如：端到端测试" maxLength={40} autoFocus={!block.name} onChange={e => change({ name: e.target.value })} /></label>
+      {command('命令', column === 'lane' ? '在这条 lane 的工作树里跑，例如 npm run e2e' : '在整趟车的代码里跑，例如 npm run e2e')}
+      {onFail}
+      <p className="small">退出码为 0 才算通过。命令改动的文件不会提交；断线或 Relay 重启不影响它，最长跑 2 小时。</p></>;
     case 'confirm': return null;
   }
 }
@@ -58,7 +65,7 @@ function BlockColumn({ column, blocks, readOnly, onChange }: {
   const [over, setOver] = useState<number | null>(null);
   const [said, setSaid] = useState('');
   const list = useRef<HTMLOListElement>(null);
-  const label = (b: PipelineBlock) => BLOCK_INFO[b.kind].label;
+  const label = blockLabel;
 
   function move(from: number, to: number, focus?: 'up' | 'down') {
     const next = moveBlock(blocks, from, to);
@@ -91,7 +98,7 @@ function BlockColumn({ column, blocks, readOnly, onChange }: {
     <h3>{COLUMN_TEXT[column].title}<span>{COLUMN_TEXT[column].hint}</span></h3>
     <ol ref={list} onDrop={drop} onDragOver={e => { if (drag !== null) e.preventDefault(); }}>
       {blocks.map((block, i) => {
-        const info = BLOCK_INFO[block.kind];
+        const info = { ...BLOCK_INFO[block.kind], label: label(block) };
         const patch = (change: Partial<PipelineBlock>) => onChange(blocks.map((b, j) => (j === i ? { ...b, ...change } : b)));
         return <li key={i} className={`pipe-block ${block.on ? '' : 'is-off'} ${drag === i ? 'is-dragged' : ''} ${over === i && drag !== null ? 'drop-before' : ''} ${over === i + 1 && i === blocks.length - 1 && drag !== null ? 'drop-after' : ''}`}
           onDragOver={e => onDragOver(e, i)}>
@@ -118,7 +125,7 @@ function BlockColumn({ column, blocks, readOnly, onChange }: {
             </>}
           </div>
           {!readOnly && open === i && <div className="pipe-settings">
-            <BlockSettings block={block} change={patch} />
+            <BlockSettings block={block} column={column} change={patch} />
             <button type="button" className="textbtn red" onClick={() => { onChange(blocks.filter((_, j) => j !== i)); setOpen(null); }}>删掉这块</button>
           </div>}
         </li>;
@@ -127,10 +134,43 @@ function BlockColumn({ column, blocks, readOnly, onChange }: {
     </ol>
     {!readOnly && addable.length > 0 && (adding
       ? <div className="row wrap pipe-add">{addable.map(kind => <button key={kind} type="button" className="prompt-chip" title={BLOCK_INFO[kind].hint}
-          onClick={() => { onChange(addBlock(column, blocks, kind)); setAdding(false); setOpen(null); }}>{BLOCK_INFO[kind].label}</button>)}
+          onClick={() => {
+            const next = addBlock(column, blocks, kind);
+            onChange(next);
+            setAdding(false);
+            // A step of one's own says nothing until it has a name and a command.
+            setOpen(kind === 'custom' ? next.findIndex(b => b.kind === 'custom' && !blocks.includes(b)) : null);
+          }}>{BLOCK_INFO[kind].label}</button>)}
           <button type="button" className="textbtn" onClick={() => setAdding(false)}>取消</button></div>
       : <button type="button" className="textbtn" onClick={() => setAdding(true)}><Icon name="Plus" size={13} />加一块</button>)}
     <span className="sr-only" aria-live="polite">{said}</span>
+  </section>;
+}
+
+/** Whether a pipeline is really in use: by which projects, and how the last lanes and trains went. */
+function Usage({ pipeline }: { pipeline: Pipeline }) {
+  const { flowVersion, openItem, openTrain, projects } = useRelay();
+  const [usage, setUsage] = useState<PipelineUsage | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let stale = false;
+    const timer = window.setTimeout(() => {
+      getPipelineUsage(pipeline.id).then(x => { if (!stale) { setUsage(x); setError(null); } }, err => { if (!stale) setError(errorText(err)); });
+    }, flowVersion ? 300 : 0);
+    return () => { stale = true; window.clearTimeout(timer); };
+  }, [pipeline.id, pipeline.updated_at, flowVersion, projects]);
+  if (error) return <p className="small">读不到使用情况：{error}</p>;
+  if (!usage) return null;
+  return <section className="home-section pipe-usage"><h3>使用情况</h3>
+    <p className="small">{usage.projects.length ? `在用的项目：${usage.projects.map(p => p.name).join('、')}` : '还没有项目在用'}</p>
+    <p className="small">修改只影响之后新开的 lane，已经开始的按开始时的设置走完。</p>
+    {usage.recent.length > 0 ? <ul className="plainlist">{usage.recent.map(run => <li key={run.id} className="pipe-run">
+      <button type="button" className="linkrow" disabled={run.kind === 'lane' && !run.item_id}
+        onClick={() => (run.kind === 'train' ? openTrain(run.id) : openItem(run.item_id!))}>
+        <span className="tag">{run.kind === 'train' ? '班车' : 'lane'}</span><span className="cut">{run.title}</span></button>
+      <span className="small">{projects.find(p => p.id === run.project_id)?.name} · {formatWhen(run.at)}{run.outdated ? ' · 用的是修改前的设置' : ''}</span>
+      <Stages stages={run.stages} small />
+    </li>)}</ul> : <p className="small">还没有跑过。</p>}
   </section>;
 }
 
@@ -226,5 +266,6 @@ export function PipelineEditor() {
       <BlockColumn column="lane" blocks={shown.lane} readOnly={readOnly} onChange={lane => change({ lane })} />
       <BlockColumn column="train" blocks={shown.train} readOnly={readOnly} onChange={train => change({ train })} />
     </div>
+    <Usage key={`usage-${current.id}`} pipeline={current} />
   </div>;
 }

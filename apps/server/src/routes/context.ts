@@ -34,6 +34,7 @@ import type { ExecRemoteCommandOptions } from '../runners/remote/index.js';
 import { LimitsTracker } from '../runners/limits.js';
 import { SubagentTracker } from '../runners/subagents.js';
 import type { CronScheduler } from '../scheduler/cron.js';
+import type { Automation } from '../scheduler/automation.js';
 import type { FlowEngine } from '../scheduler/engine.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
@@ -67,6 +68,8 @@ export class RouteContext {
   public orchestrator!: TaskOrchestrator;
   public cronScheduler!: CronScheduler;
   public engine!: FlowEngine;
+  /** Set once Relay is up. */
+  public automation?: Automation;
 
   private static readonly TERMINAL_BUFFER_MAX_BYTES = 64 * 1024;
   /** SSH startup or a queued message can delay the transcript's echo by minutes. */

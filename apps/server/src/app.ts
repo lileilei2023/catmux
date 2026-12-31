@@ -15,6 +15,7 @@ import type { VerificationGateInput } from './gate/index.js';
 import type { CommandRunner, GhExecFn } from './git/index.js';
 import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
+import { registerDepartureRoutes } from './routes/departures.js';
 import { registerFlowRoutes } from './routes/flow.js';
 import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -39,6 +40,7 @@ import {
   type ExecRemoteCommandOptions,
 } from './runners/remote/index.js';
 import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
+import { Automation } from './scheduler/automation.js';
 import { CronScheduler, FlowEngine, TaskOrchestrator, type FlowEngineOptions } from './scheduler/index.js';
 import { SseHub } from './sse.js';
 
@@ -135,6 +137,7 @@ export interface RelayAppHandle {
   orchestrator: TaskOrchestrator;
   engine: FlowEngine;
   cronScheduler: CronScheduler;
+  automation: Automation;
   hookToken: string;
   reconcileResult: ReconcileResult;
   close: () => Promise<void>;
@@ -232,9 +235,12 @@ export async function createRelayApp(
   await ctx.reattachUnfinished();
   engine.start();
 
+  const automation = new Automation(ctx);
+  ctx.automation = automation;
   if (options.startCron !== false) {
     cronScheduler.syncSchedules();
     void cronScheduler.reconcileMissedWindows().catch(() => {});
+    automation.start();
   }
 
   const app = Fastify({
@@ -283,6 +289,7 @@ export async function createRelayApp(
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
   registerFlowRoutes(app, ctx);
+  registerDepartureRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerRunRoutes(app, ctx);
   registerToolRoutes(app, ctx);
@@ -328,6 +335,7 @@ export async function createRelayApp(
     ctx.isClosed = true;
     cronScheduler.stopAll();
     await engine.stop();
+    await Promise.race([automation.stop(), new Promise((r) => setTimeout(r, 3_000).unref())]);
     ctx.subagents.close();
     ctx.menus.close();
     ctx.limits.close();
@@ -366,6 +374,7 @@ export async function createRelayApp(
     orchestrator,
     engine,
     cronScheduler,
+    automation,
     hookToken,
     reconcileResult,
     close: async () => {

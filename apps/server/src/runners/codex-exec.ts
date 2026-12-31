@@ -49,6 +49,22 @@ ${o.resumeThread ? `mark start ${thread}\n` : ''}${run}
 code=$?; mark end "${thread}"; exit $code`;
 }
 
+/**
+ * Why Codex cannot work on this machine, or null when it can. Its sign-in does not matter to someone whose own
+ * settings name another provider. Nothing is sent to a model.
+ */
+export async function codexProblem(exec: HostExec): Promise<string | null> {
+  const res = await exec(`exec /bin/sh -c ${shellQuote(`command -v codex >/dev/null 2>&1 || { echo @missing; exit 0; }
+codex login status </dev/null 2>&1 | grep -qi 'not logged in' || { echo @ready; exit 0; }
+[ -n "$CODEX_API_KEY" ] && { echo @ready; exit 0; }
+sed '/^[[:space:]]*\\[/,$d' "\${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null | grep -E '^[[:space:]]*model_provider[[:space:]]*=' | grep -qv '"openai"' && { echo @ready; exit 0; }
+echo @signed_out`)}`);
+  if (/^@ready$/m.test(res.stdout)) return null;
+  if (/^@missing$/m.test(res.stdout)) return '这台设备上没有 Codex，请先装好再重试';
+  if (/^@signed_out$/m.test(res.stdout)) return '这台设备上的 Codex 没有登录，请在上面运行 codex login 再重试';
+  return `查不到这台设备上的 Codex 能不能用：${(res.stderr || res.stdout).trim().slice(-200) || `退出码 ${res.exitCode}`}`;
+}
+
 /** Starting the same id again changes nothing. */
 export async function startCodex(exec: HostExec, o: CodexJob): Promise<void> {
   await startDetached(exec, { id: o.id, cwd: o.cwd, command: codexCommand(o), stdin: o.prompt });

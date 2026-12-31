@@ -15,7 +15,7 @@ export function ItemStatusIcon({ status, needsYou = false }: { status: Item['sta
 }
 
 /** One requirement on one line; on a narrow screen the step goes under the title. */
-export function ItemRow({ entry, needsYou = false, project }: { entry: HomeEntry; needsYou?: boolean; project?: string }) {
+export function ItemRow({ entry, needsYou = false, project, tag }: { entry: HomeEntry; needsYou?: boolean; project?: string; tag?: string }) {
   const { openItem } = useRelay();
   const { item } = entry;
   const step = entry.step || ITEM_STATUS[item.status];
@@ -25,7 +25,7 @@ export function ItemRow({ entry, needsYou = false, project }: { entry: HomeEntry
     <span className="item-no">#{item.number}</span>
     <span className="item-main">
       <span className="item-title" title={item.title}>{item.title}</span>
-      <span className="item-step">{project && <span className="item-project">{project}</span>}{step}</span>
+      <span className="item-step">{project && <span className="item-project">{project}</span>}{tag && <span className="item-project">{tag}</span>}{entry.builder?.agent === 'codex' && !/Codex/.test(step) && <span className="item-project">Codex</span>}{step}</span>
     </span>
     {entry.unseen && <span className="dot blue" title="有新进展" />}
     <time title={formatWhen(item.updated_at)}>{formatAgo(item.updated_at)}</time>

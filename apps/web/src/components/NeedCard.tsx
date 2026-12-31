@@ -4,6 +4,7 @@ import { depart, retryLane, skipReview } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { needScope, needTask, needTasks, needTrain } from '../utils/home';
+import { BatchCard, TidyCard, TidyResult } from './Batch';
 import { DepartureCard } from './DepartureCard';
 import { PermissionCard } from './PermissionCard';
 import { Icon } from './Icon';
@@ -43,6 +44,11 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
 
   if (reason === 'confirm_departure' && trainId) return <DepartureCard trainId={trainId} titled={inChat}
     stopped={payload.stopped ? str(payload.detail) ?? need.title : null} />;
+
+  const later = () => resolveNeedsYou(need.id, { decision: 'dismiss' }, 'dismissed');
+  if (reason === 'batch_ready') return <BatchCard need={need} onIgnore={later} />;
+  if (reason === 'pool_tidy') return <TidyCard need={need} onIgnore={later} />;
+  if (reason === 'tidy_ready') return <TidyResult need={need} onIgnore={later} />;
 
   if (reason === 'terminal_menu') return <TerminalMenu need={need} inChat={inChat} />;
 
@@ -90,7 +96,8 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
     {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看日志</button>}
   </>;
   else if (reason === 'local_changes' && trainId && needScope(need) === 'train') actions = button('重试', () => depart(trainId), true);
-  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) actions = <>{button('重试', async () => { for (const id of needTasks(need)) await retryLane(id); }, true, '正在重试')}{payload.block === 'review' && button('不处理，继续', () => skipReview(taskId))}{chat}</>;
+  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) actions = <>{button('重试', async () => { for (const id of needTasks(need)) await retryLane(id); }, true, '正在重试')}{payload.block === 'review' && button('不处理，继续', () => skipReview(taskId))}
+    {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看输出</button>}{chat}</>;
   else if (need.kind === 'review') actions = <>{button('确认', () => resolveNeedsYou(need.id, { decision: 'accept' }), true)}{chat}{ignore}</>;
   else actions = <>
     {prUrl && <a className="btn primary" href={prUrl} target="_blank" rel="noreferrer">打开 PR</a>}

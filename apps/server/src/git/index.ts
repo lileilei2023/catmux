@@ -74,6 +74,8 @@ export {
   type PrSignalsResult,
 } from './pr.js';
 
+export { listOpenIssues, readIssue, type OpenIssue } from './issues.js';
+
 export {
   checkoutOf,
   commitTree,

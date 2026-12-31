@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { NeedsYouItem, TrainView } from '@relay/shared';
-import { createItem, importIssues, listOpenTrains, listTrains, startItems } from '../api/flowApi';
-import { errorText } from '../api/request';
+import { listOpenTrains, listTrains } from '../api/flowApi';
 import { HistoryList } from '../components/HistoryList';
 import { Icon } from '../components/Icon';
 import { ItemRow } from '../components/ItemRow';
 import { NeedCard, StuckLane } from '../components/NeedCard';
+import { Pool } from '../components/Pool';
 import { TrainCard } from '../components/TrainCard';
 import { useRelay } from '../store/RelayContext';
 import { formatAgo } from '../utils/format';
-import { groupHome, needScope, needTrain, splitIntake, type NeedBlock } from '../utils/home';
+import { groupHome, needScope, needTrain, type NeedBlock } from '../utils/home';
 
 const DONE_SHOWN = 3;
 
@@ -21,92 +21,6 @@ function Section({ title, count, children }: { title: string; count: number; chi
     <h3>{title}<span>{count}</span></h3>
     {children}
   </section>;
-}
-
-/** Write requirements down, pick some, start them together. */
-function Intake({ todo }: { todo: ReturnType<typeof groupHome>['todo'] }) {
-  const { activeProject, activeSession, reloadHome, openPromptDialog, showToast } = useRelay();
-  const [text, setText] = useState('');
-  const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [here, setHere] = useState(false);
-  const [busy, setBusy] = useState<'add' | 'start' | 'import' | null>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
-  const project = activeProject!;
-  const lines = splitIntake(text);
-  const ids = todo.filter(e => e.item.project_id === project.id && picked.has(e.item.id)).map(e => e.item.id);
-  // Requirements from one chat go on in it.
-  const home = new Set(todo.filter(e => ids.includes(e.item.id)).map(e => e.item.session_id));
-  const canUseChat = !(home.size === 1 && !home.has(null)) && activeSession && activeSession.project_id === project.id && !activeSession.archived && (activeSession.agent_cli ?? 'claude') === 'claude';
-
-  useEffect(() => {
-    if (!box.current) return;
-    box.current.style.height = 'auto';
-    box.current.style.height = `${Math.min(box.current.scrollHeight + 2, 180)}px`;
-  }, [text]);
-
-  async function run(kind: NonNullable<typeof busy>, work: () => Promise<void>) {
-    if (busy) return;
-    setBusy(kind);
-    try { await work(); } catch (err) { showToast(errorText(err)); } finally { setBusy(null); void reloadHome(); }
-  }
-  const add = (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!lines.length) return;
-    void run('add', async () => {
-      const left = [...lines];
-      try {
-        while (left.length) { await createItem(project.id, left[0]); left.shift(); }
-      } finally { setText(left.join('\n')); }   // what failed stays in the box
-      box.current?.focus();
-    });
-  };
-
-  return <div className="intake">
-    <form className="intake-box" onSubmit={add}>
-      <textarea ref={box} rows={1} value={text} onChange={e => setText(e.target.value)} aria-label="登记需求"
-        placeholder="记一条需求，回车登记"
-        onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) add(e); }} />
-      <button type="submit" className="btn primary" disabled={!lines.length || busy !== null}>
-        {busy === 'add' ? '登记中…' : lines.length > 1 ? `登记 ${lines.length} 条` : '登记'}
-      </button>
-    </form>
-    {todo.length > 0 && <ul className="intake-list" aria-label="还没开始的需求">
-      {todo.map(entry => <li key={entry.item.id}>
-        {entry.item.project_id === project.id && <input type="checkbox" aria-label={`选中 #${entry.item.number} ${entry.item.title}`}
-          checked={picked.has(entry.item.id)} onChange={e => setPicked(prev => {
-            const next = new Set(prev);
-            if (e.target.checked) next.add(entry.item.id); else next.delete(entry.item.id);
-            return next;
-          })} />}
-        <ItemRow entry={entry} />
-      </li>)}
-    </ul>}
-    <div className="row wrap intake-foot">
-      {todo.length > 0 && <>
-        {!ids.length ? <span className="small intake-hint">勾选后可以一起开始</span> : <button type="button" className="btn primary" disabled={busy !== null}
-          onClick={() => void run('start', async () => {
-            await startItems(ids, here && canUseChat ? activeSession.id : undefined);
-            setPicked(new Set());
-            showToast(`已开始 ${ids.length} 项`);
-          })}>
-          <Icon name={busy === 'start' ? 'LoaderCircle' : 'Play'} size={13} className={busy === 'start' ? 'spin' : ''} />
-          {`开始这 ${ids.length} 项`}
-        </button>}
-        {ids.length > 0 && canUseChat && <select aria-label="在哪里做" value={here ? 'here' : 'new'} onChange={e => setHere(e.target.value === 'here')}>
-          <option value="new">在新对话里做</option>
-          <option value="here">接着「{activeSession.title.slice(0, 18)}」做</option>
-        </select>}
-      </>}
-      <button type="button" className="textbtn push" disabled={busy !== null} onClick={() => openPromptDialog({
-        title: '从 GitHub Issue 导入', description: '导入还开着的 Issue，已经导入过的会跳过。', placeholder: '只要某个标签的，填标签名；留空导入全部',
-        confirmLabel: '导入',
-        onConfirm: label => run('import', async () => {
-          const res = await importIssues({ project_id: project.id, label: label.trim() || undefined, limit: 50 });
-          showToast(res.imported ? `导入了 ${res.imported} 个 Issue${res.skipped ? `，跳过 ${res.skipped} 个` : ''}` : res.skipped ? '都已经导入过了' : '没有符合条件的 Issue');
-        }),
-      })}>{busy === 'import' ? '正在导入…' : '从 GitHub Issue 导入'}</button>
-    </div>
-  </div>;
 }
 
 function NeedSection({ blocks, projectName, trainProject, chatName }: {
@@ -200,7 +114,10 @@ export function HomePage() {
     </div>
 
     {view === 'history' ? <HistoryList projectId={all ? null : activeProject.id} query={query} onQuery={text => show({ query: text })} projectName={projectName} /> : <>
-    <Intake todo={groups.todo} />
+    {groups.needs.length > 0 && <Section title="需要你" count={groups.needs.length}>
+      <NeedSection blocks={groups.needs} projectName={projectName} trainProject={id => projectName(trains[id]?.project_id ?? null)} chatName={id => sessionById.get(id)?.title} />
+    </Section>}
+    <Pool todo={groups.todo} projectName={projectName} />
 
     {!activeProject.config.commandsReviewed && homeState === 'ready' && <div className="notice row wrap">
       <span className="grow">「{activeProject.name}」还没确认检查和发布命令，确认前改动不会被检查。</span>
@@ -217,9 +134,6 @@ export function HomePage() {
       <button type="button" className="btn primary" onClick={() => void reloadHome()}>重试</button>
     </div>}
 
-    {groups.needs.length > 0 && <Section title="需要你" count={groups.needs.length}>
-      <NeedSection blocks={groups.needs} projectName={projectName} trainProject={id => projectName(trains[id]?.project_id ?? null)} chatName={id => sessionById.get(id)?.title} />
-    </Section>}
     {active.length > 0 && <Section title="进行中" count={active.length}>
       {active.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
     </Section>}

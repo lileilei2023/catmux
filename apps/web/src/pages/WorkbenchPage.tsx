@@ -113,7 +113,7 @@ export function WorkbenchPage() {
     setSending(true);
     try {
       const [title, ...rest] = (await attachments.prepare(draft.trim(), hostId)).split('\n').map(line => line.trim()).filter(Boolean);
-      const item = await createItem(target.id, title.slice(0, 200), rest);
+      const item = await createItem(target.id, title.slice(0, 200), rest, 'chat');
       clearSent();
       showToast(`已登记为 #${item.number}，在主页可以开始`);
       void reloadHome();

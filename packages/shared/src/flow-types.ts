@@ -2,7 +2,8 @@
 // A `Task` is one lane. Field names follow the database columns.
 
 import type { BlockKind, Caution } from './pipeline.js';
-import type { AgentCli, Artifact, NeedsYouItem, Task, Train } from './types.js';
+import type { ItemSource, Priority } from './pool.js';
+import type { AgentCli, Artifact, MissedPolicy, NeedsYouItem, Task, Train } from './types.js';
 
 /** ready: merged into the train, or its pull request waits for a person. */
 export type ItemStatus = 'todo' | 'doing' | 'blocked' | 'ready' | 'done' | 'cancelled';
@@ -24,6 +25,18 @@ export interface Item {
   note: string | null;
   verify: string | null;
   commit_sha: string | null;
+  priority: Priority;
+  /** Where the priority came from; one the user chose is never overwritten by labels. */
+  priority_by: 'user' | 'label' | 'default';
+  source: ItemSource;
+  issue_number: number | null;
+  issue_url: string | null;
+  issue_author: string | null;
+  labels: string[];
+  /** Written by somebody who does not belong to the repository. */
+  external: boolean;
+  /** When the user said that an outsider's issue may be worked on. */
+  confirmed_at: number | null;
   /** News after this moment is shown with a dot. */
   seen_at: number;
   created_at: number;
@@ -67,6 +80,8 @@ export interface Run {
   train_id: string | null;
   kind: 'block' | 'subagent' | 'agent';
   block: BlockKind | null;
+  /** Which custom step of the pipeline; null for every other block. */
+  block_id?: string | null;
   agent: AgentCli | null;
   model: string | null;
   title: string;
@@ -112,6 +127,17 @@ export interface RunLogResponse {
 
 export type HomeGroup = 'needs_you' | 'active' | 'ready' | 'done';
 
+/** Who builds a lane, and what that took so far. */
+export interface LaneBuilder {
+  agent: AgentCli;
+  /** null until it is known: Codex says it once it runs. */
+  model: string | null;
+  tokens: number;
+  cost_usd: number | null;
+  /** The latest job of an agent without a chat, to read what it did. */
+  run_id: string | null;
+}
+
 export interface HomeEntry {
   item: Item;
   group: HomeGroup;
@@ -119,6 +145,8 @@ export interface HomeEntry {
   step: string;
   unseen: boolean;
   needs_you: NeedsYouItem[];
+  /** null while nothing was started. */
+  builder?: Pick<LaneBuilder, 'agent' | 'model'> | null;
 }
 
 export interface ItemUsage {
@@ -144,11 +172,31 @@ export interface ItemDetail {
   usage: ItemUsage;
   /** Times its lane stopped for a person and was sent on again. */
   stops: NeedsYouItem[];
+  /** Name of the pipeline its lane started with; null while nothing was started. */
+  pipeline: string | null;
+}
+
+/** Who uses a pipeline, and how it went lately. */
+export interface PipelineUsage {
+  projects: Array<{ id: string; name: string }>;
+  recent: Array<{
+    kind: 'lane' | 'train';
+    id: string;
+    title: string;
+    project_id: string;
+    at: number;
+    stages: Stage[];
+    /** Set when the pipeline was changed after this one had started. */
+    outdated: boolean;
+    /** A requirement of the lane, to open it by. */
+    item_id: string | null;
+  }>;
 }
 
 /** One block of a pipeline as it went for a lane or a train. */
 export interface Stage {
   kind: BlockKind;
+  label: string;
   /** todo: not reached yet, or to be done again after a repair. */
   state: RunStatus | 'todo';
   summary: string | null;
@@ -181,6 +229,7 @@ export interface TrainLane {
   items: Item[];
   stages: Stage[];
   pull_request: PullRequest | null;
+  builder?: LaneBuilder;
 }
 
 /** A train as the home page shows it: where it is, what it carries, what to watch out for. */
@@ -196,6 +245,8 @@ export interface TrainView {
   cautions: Caution[];
   /** Since when it has been waiting for a person. */
   waiting_since: number | null;
+  /** All aboard, and held until the project's next departure time. */
+  timed?: boolean;
 }
 
 export interface TrainDetail extends TrainView {
@@ -237,6 +288,38 @@ export interface HistoryResponse {
   total: number;
 }
 
+/** When the trains of a project leave by themselves. */
+export interface DepartureTime {
+  id: string;
+  project_id: string;
+  cron_expr: string;
+  timezone: string;
+  /** What to do about a time at which Relay was not running. */
+  missed_policy: MissedPolicy;
+  enabled: boolean;
+  next_run_at: number | null;
+  created_at: number;
+}
+
+/** What became of one departure time. */
+export interface DepartureRun {
+  id: number;
+  departure_id: string;
+  project_id: string;
+  due_at: number;
+  at: number;
+  /** left: sent off. reminded: it waits for the user. skipped: nothing to take. missed: Relay was not running. */
+  outcome: 'left' | 'reminded' | 'skipped' | 'missed';
+  train_id: string | null;
+  note: string | null;
+}
+
+export interface DeparturesResponse {
+  times: DepartureTime[];
+  /** Newest first; `now` is where its train is by now. */
+  runs: Array<DepartureRun & { train_name: string | null; now: { phase: TrainPhase; step: string } | null }>;
+}
+
 /** Shown before a train leaves, so that one click is an informed one. */
 export interface Departure {
   train: Train;
@@ -251,6 +334,8 @@ export interface Departure {
   github: boolean;
   /** Reasons it cannot leave now. */
   problems: string[];
+  /** Why a P00 train asks although it would normally leave by itself. */
+  asks_because?: string[];
   /** Lanes that are not done yet; they take the next train if this one leaves now. */
   later: Array<{ task_id: string; title: string }>;
 }
