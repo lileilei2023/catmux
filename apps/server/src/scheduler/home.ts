@@ -86,7 +86,7 @@ export function itemDetail(e: FlowEngine, item: Item): ItemDetail {
   for (const x of [...(task ? e.store.listRuns({ taskId: task.id }) : []), ...(train ? e.store.listRuns({ trainId: train.id }).filter((x) => !x.task_id) : [])]) runs.set(x.id, x);
   const prs = r.prs.filter((x) => (task && x.task_id === task.id) || (train && x.train_id === train.id && x.kind === 'train'));
   return {
-    item, entry: entry(e, item, r), lane_items: task ? e.laneItems(task).filter((x) => x.id !== item.id) : [], task, train,
+    item, entry: entry(e, item, r), lane_items: task ? e.store.listItems({ taskId: task.id }).filter((x) => x.id !== item.id && x.status !== 'cancelled') : [], task, train,
     runs: [...runs.values()].sort((a, b) => a.started_at - b.started_at), pull_requests: prs,
     artifacts: task ? e.db.listArtifactsByTask(task.id) : [], usage: e.usage(item.task_id ?? ''),
     stops: task ? e.db.listNeedsYou({ status: 'resolved' }).filter((x) => x.task_id === task.id && x.payload.reason === 'lane_blocked') : [],

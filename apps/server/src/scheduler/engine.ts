@@ -50,7 +50,8 @@ import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { inPool } from './issues.js';
 import { splitKnown } from './known.js';
-import { finishTrain, noticeMerged, pollPullRequests } from './finish.js';
+import { finishTrain, pollPullRequests } from './finish.js';
+import { noticeMerged } from './reconcile.js';
 import { aboutLane } from './lane-name.js';
 
 /** Lanes the engine keeps moving; any other status waits for a person or is over. */
@@ -111,6 +112,8 @@ export class FlowEngine {
   private readonly walking = new Map<string, { done: Promise<void>; again: boolean }>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly timers = new Set<NodeJS.Timeout>();
+  /** The look at git that every start begins with. */
+  public recovering: Promise<void> = Promise.resolve();
   /** Runs that wait for their executor to come back. */
   private readonly offline = new Map<string, { since: number; summary: string; told: boolean; cardId?: string }>();
   private readonly github = new Map<string, { at: number; access: GitHubAccess }>();
@@ -150,6 +153,7 @@ export class FlowEngine {
     }
     for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
     const branches = new Map<string, string>();
+    this.recovering = noticeMerged(this, branches).catch(() => {});
     this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
       await pollPullRequests(this);
       await noticeMerged(this, branches);
@@ -160,7 +164,7 @@ export class FlowEngine {
     this.stopped = true;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
-    const all = Promise.allSettled([...this.walking.values()].map((x) => x.done));
+    const all = Promise.allSettled([this.recovering, ...[...this.walking.values()].map((x) => x.done)]);
     // A long check may still run; its result is dropped and the block runs again next time.
     await Promise.race([all, new Promise((r) => setTimeout(r, 3_000).unref())]);
   }
@@ -387,7 +391,10 @@ export class FlowEngine {
     return train.status === 'merged' && !this.lanesOf(train).some((x) => ABOARD.has(x.status));
   }
 
-  laneItems(task: Task): Item[] { return this.store.listItems({ taskId: task.id }).filter((x) => x.status !== 'cancelled'); }
+  /** What the lane still has to deliver. One that was finished on its own before the lane is no longer its business. */
+  laneItems(task: Task): Item[] {
+    return this.store.listItems({ taskId: task.id }).filter((x) => x.status !== 'cancelled' && (x.status !== 'done' || task.status === 'done'));
+  }
 
   lanesOf(train: Train): Task[] { return this.db.listTasks({ projectId: train.project_id, trainId: train.id }); }
 
@@ -499,6 +506,8 @@ export class FlowEngine {
       if (!now) return;
       if (out.do === 'wait') return;
       if (out.do === 'again') continue;
+      // Somebody took the lane away from this step while it ran; what it found no longer counts.
+      if (this.store.getRun(run.id)?.status === 'interrupted') continue;
       if (now.block_index !== at && !out.advanced) { this.setRun(run.id, { status: 'interrupted' }); continue; }
       if (out.do === 'next') {
         this.setRun(run.id, { status: out.skipped ? 'skipped' : 'passed', summary: out.summary });

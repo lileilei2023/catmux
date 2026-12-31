@@ -1465,6 +1465,11 @@ export class RelayDatabase {
     return this.getNeedsYou(id);
   }
 
+  /** The same question, now about another lane. */
+  public moveNeedsYou(id: string, taskId: string, payload: Record<string, unknown>): void {
+    this.db.prepare('UPDATE needs_you SET task_id = ?, payload_json = ? WHERE id = ?').run(taskId, JSON.stringify(payload), id);
+  }
+
   public resolveNeedsYou(
     id: string,
     resolution: NeedsYouResolution,

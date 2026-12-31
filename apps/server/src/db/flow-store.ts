@@ -51,6 +51,8 @@ function pipeline(row: Row): Pipeline {
 }
 
 export class FlowStore {
+  private inside = false;
+
   constructor(private readonly db: DatabaseSync) {}
 
   private rows<T>(sql: string, args: SQLInputValue[] = []): T[] {
@@ -279,7 +281,10 @@ export class FlowStore {
 
   /** Several changes that only make sense together. */
   atomic<T>(work: () => T): T {
+    // Part of a larger change: that one decides.
+    if (this.inside) return work();
     this.db.exec('BEGIN IMMEDIATE');
+    this.inside = true;
     try {
       const out = work();
       this.db.exec('COMMIT');
@@ -287,7 +292,7 @@ export class FlowStore {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
-    }
+    } finally { this.inside = false; }
   }
 
   // ---- Engine state ----

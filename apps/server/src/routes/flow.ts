@@ -108,7 +108,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (status && lane) {
       if (!engine.laneItems(lane).length) {
         // Nothing left to build; the worktree stays for whoever wants to look.
-        if (lane.status !== 'done') engine.setTask(lane.id, { status: 'interrupted' });
+        if (lane.status !== 'done') engine.setTask(lane.id, { status: store.listItems({ taskId: lane.id }).some((x) => x.status === 'done') ? 'done' : 'interrupted' });
         engine.settleCards({ taskId: lane.id });
         if (lane.train_id) void engine.kickTrain(lane.train_id);
       } else void engine.kickLane(lane.id);
