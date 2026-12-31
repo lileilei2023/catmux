@@ -86,7 +86,9 @@ export function useContextMenu(): {
 export function ContextMenu({
   menu,
   onClose,
+  className,
 }: {
+  className?: string;
   menu: ContextMenuState | null;
   onClose: () => void;
 }): JSX.Element | null {
@@ -219,7 +221,7 @@ export function ContextMenu({
   return createPortal(
     <div
       ref={menuRef}
-      className="ctx-menu"
+      className={`ctx-menu${className ? ` ${className}` : ''}`}
       role="menu"
       aria-label={menu.title || '上下文菜单'}
       style={{

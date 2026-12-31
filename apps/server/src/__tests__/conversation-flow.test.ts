@@ -166,6 +166,58 @@ it('refuses a hand check of an empty worktree, and takes work of one lane into a
   } finally { await t.done(); }
 }, 20000);
 
+it('tells Claude what each way of handling a message means', async () => {
+  const t = await setup();
+  try {
+    const session = await t.chat('先看看', 'auto');
+    const send = async (text: string, flow?: string) => {
+      const res = await t.post(`/api/sessions/${session.id}/messages`, { text, flow });
+      // Neither the stored message nor its echo shows the note.
+      expect(res.json().event.payload.text).toBe(text);
+      const users = t.handle.db.listEvents(session.id).filter(e => e.kind === 'user').map(e => e.payload.text);
+      expect(users.at(-1)).toBe(text);
+      expect(users.filter(x => x === text)).toHaveLength(1);
+      return t.runner.sent.at(-1)!;
+    };
+    expect(t.runner.sent[0]).toBe(withFlowNote('先看看', 'auto'));
+    expect(t.runner.sent[0]).toContain('只是提问、分析或闲聊就照常回答');
+    // The rules for splitting are still in the conversation, so "just talk" has to say otherwise, every time.
+    for (const text of ['改成蓝色好看吗', '那绿色呢']) {
+      expect(await send(text, 'plain')).toBe(withFlowNote(text, 'plain'));
+      expect(t.runner.sent.at(-1)).toContain('不要拆需求，不要输出 relay-plan');
+    }
+    // It holds for that message only, and "auto" was explained before.
+    expect(withFlowNote('', 'plain')).toContain('只管这一条消息');
+    expect(await send('改成蓝色', 'auto')).toBe('改成蓝色');
+    expect(await send('改成红色', 'train')).toBe(withFlowNote('改成红色', 'train'));
+    expect(t.runner.sent.at(-1)).toContain('用户要求动手改代码');
+
+    // Should Claude split it anyway, nothing starts.
+    await send('只是问问', 'plain');
+    t.runner.say(plan('改颜色'));
+    expect(t.notes(session.id).at(-1)).toContain('只聊天');
+    expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(0);
+    await send('做吧', 'train');
+    t.runner.say(plan('改颜色'));
+    await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1));
+  } finally { await t.done(); }
+}, 20000);
+
+it('explains "auto" in a chat that only had a message to build so far', async () => {
+  const t = await setup();
+  try {
+    const session = await t.chat('做这个', 'train');
+    await t.post(`/api/sessions/${session.id}/messages`, { text: '再改一下', flow: 'auto' });
+    expect(t.runner.sent.at(-1)).toBe(withFlowNote('再改一下', 'auto'));
+    // Where nothing is ever split there is nothing to call off.
+    t.handle.db.updateProject(t.project.id, { workflow_template: 'custom' });
+    await t.chat('你好', 'plain');
+    expect(t.runner.sent.at(-1)).toBe('你好');
+    await t.post(`/api/sessions/${session.id}/messages`, { text: '聊聊', flow: 'plain' });
+    expect(t.runner.sent.at(-1)).toBe(withFlowNote('聊聊', 'plain'));
+  } finally { await t.done(); }
+});
+
 it('leaves commands, other workflows and other agents alone', async () => {
   const t = await setup();
   try {
@@ -240,7 +292,10 @@ it('parses blocks strictly and ties pictures to their marks', () => {
   expect(planLanes([p('a'), p('b')], 3).map((x) => x.items.length)).toEqual([2]);
   const lanes = planLanes([p('a', 'A', ['x']), p('b', 'B', ['y']), p('c', 'C', ['z', 'y']), p('d', 'D')], 2);
   expect(lanes.map((x) => [x.key, x.items.map((i) => i.title)])).toEqual([['A', ['a', 'd']], ['B', ['b', 'c']]]);
-  expect(stripFlowNote(withFlowNote('正文\n第二行', 'auto'))).toBe('正文\n第二行');
+  for (const mode of ['auto', 'train', 'plain'] as const) {
+    expect(stripFlowNote(withFlowNote('正文\n第二行', mode))).toBe('正文\n第二行');
+    expect(messageKey(withFlowNote('正文 第二行', mode))).toBe(messageKey('正文\n第二行'));
+  }
   expect(messageKey('<pasted_content id="5">\na b\n</pasted_content id="5">')).toBe(messageKey('a\nb'));
 
   const sent = '颜色见 [图1]，报错见 [图2]\n\n附件（编号对应正文标记）：\n[图1] /tmp/relay-upload.Ab1/image.png\n[图2] /tmp/relay-upload.Cd2/image.png';

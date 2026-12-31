@@ -1281,9 +1281,10 @@ export class RelayDatabase {
       AND json_extract(payload_json, '$.code') = ? LIMIT 1`).get(sessionId, code));
   }
 
-  public hasFlowNote(sessionId: string): boolean {
+  /** `standing`: the one that holds for later messages too, not one that came with a single message. */
+  public hasFlowNote(sessionId: string, standing = true): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND kind = 'user'
-      AND json_extract(payload_json, '$.flow') IS NOT NULL LIMIT 1`).get(sessionId));
+      AND json_extract(payload_json, '$.flow') IN (${standing ? "'auto'" : "'auto', 'train'"}) LIMIT 1`).get(sessionId));
   }
 
   /** A chat that boards requirements repeatedly points at its latest task. */

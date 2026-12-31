@@ -389,7 +389,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
           {p.relay
             ? <details><summary>Relay 自动发送：{text.split('\n')[0]}</summary>{text}</details>
             : <MessageText text={text} />}
-          {p.flow && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
+          {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow)}</details>}
         </div>
         <MessageActions at={ev.created_at} busy={running}
           onCopy={() => void copyMessage(text)}

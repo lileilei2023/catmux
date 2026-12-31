@@ -2,6 +2,7 @@
 // Relay Frozen Event & SSE Envelope Contracts (Wave 0 Baseline — v2.0)
 // ============================================================================
 
+import type { FlowMode } from './flow.js';
 import type { Item, PullRequest, Run } from './flow-types.js';
 import type {
   AgentLimits,
@@ -21,7 +22,7 @@ import type {
 export interface UserEventPayload {
   text: string;
   /** The fixed Relay note that went out with this message. */
-  flow?: 'auto' | 'train';
+  flow?: FlowMode;
   /** Written by Relay itself (lane brief, gate repair), not typed by the user. */
   relay?: boolean;
 }

@@ -14,6 +14,7 @@ import {
 import { Icon } from '../components/Icon';
 import { ChatFeed } from '../components/ChatFeed';
 import { TerminalDrawer } from '../components/TerminalDrawer';
+import { MessageModePicker } from '../components/MessageModePicker';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
 import { ChatProgress } from '../components/ProgressPanel';
@@ -29,6 +30,7 @@ import {
 } from '../components/ModelEffortPicker';
 import { PermissionPicker, getPermissionLabel } from '../components/PermissionPicker';
 import { useRelay } from '../store/RelayContext';
+import { flowOf, loadMessageMode, messageModes, saveMessageMode, type MessageMode } from '../utils/messageMode';
 
 type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
 
@@ -78,10 +80,19 @@ export function WorkbenchPage() {
   const [switchingSession, setSwitchingSession] = useState(false);
   const busy = sending || switchingSession;
   const attachments = useAttachments(draftKey, busy, setDraft);
-  /** For this message only: as the project does it, surely as requirements, or just talk. */
-  const [template, setTemplate] = useState<'' | 'train' | 'plain'>('');
+  /** Kept per chat, also over a reload. */
+  const [modes, setModes] = useState<Record<string, MessageMode>>({});
+  const mode = modes[draftKey] ?? loadMessageMode(draftKey);
+  function setMode(chat: string, value: MessageMode) {
+    saveMessageMode(chat, value);
+    setModes(prev => ({ ...prev, [chat]: value }));
+  }
+  /** What was picked before the chat existed goes with it. */
+  function startedWith(chat: Session) {
+    setMode(chat.id, mode);
+    if (!activeSession) setMode(draftKey, '');
+  }
   const [linked, setLinked] = useState<Task>();
-  useEffect(() => { setTemplate(''); }, [draftKey]);
   useEffect(() => {
     let stale = false;
     setLinked(prev => prev?.id === activeSession?.task_id ? prev : undefined);
@@ -100,7 +111,6 @@ export function WorkbenchPage() {
   function clearSent() {
     attachments.clear();
     setDraft(current => current === draft ? '' : current);
-    setTemplate('');
   }
   /** The first line is the title, the others say when it is done. */
   async function saveAsItem() {
@@ -204,23 +214,18 @@ export function WorkbenchPage() {
   /** Only work that ends in a pull request is split by itself. */
   const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge')));
   const autoFlow = inChat && ships;
-  const flow: FlowMode | undefined = !inChat ? undefined
-    : template === 'train' ? 'train' : template === '' && autoFlow ? 'auto' : undefined;
+  const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
+  const modeOptions = messageModes(autoFlow);
   const actions = <>
     {attachments.picker}
-    {inChat && <select className="template-select" aria-label="这条消息怎么处理" disabled={busy} value={template}
-      onChange={e => setTemplate(e.target.value as typeof template)}>
-      <option value="">{autoFlow ? '自动拆需求' : '普通对话'}</option>
-      <option value="train">按需求做完并发布</option>
-      {autoFlow && <option value="plain">只聊天</option>}
-    </select>}
+    {inChat && <MessageModePicker value={mode} options={modeOptions} disabled={busy} onChange={value => setMode(draftKey, value)} />}
     {target && <button type="button" className="btn tiny" disabled={busy || (!draft.trim() && !attachments.hasFiles)}
       title="先记下来，不开始做；之后在主页勾选开始" onClick={() => void saveAsItem()}>存为需求</button>}
     <span className="push" />
   </>;
   const preview = <>
     {attachments.preview}
-    {flow === 'train' && <div className="small flow-hint">Claude 会把这条消息拆成需求，逐项做完、检查，再按流水线合并和发布。</div>}
+    {inChat && mode && modeOptions.filter(o => o.mode === mode).map(o => <div key={mode} className="small flow-hint">{o.label}：{o.hint}。</div>)}
   </>;
 
   if (loading && !activeSession) {
@@ -277,6 +282,7 @@ export function WorkbenchPage() {
           flow,
         });
         if (created) {
+          startedWith(created);
           clearSent();
         }
       } catch (err) { showToast(String(err)); } finally {
@@ -529,6 +535,7 @@ export function WorkbenchPage() {
         flow,
       });
       if (created) {
+        startedWith(created);
         if (initialPrompt) clearSent();
         setPendingSwitch(null);
         setPendingPermission(null);

@@ -11,8 +11,8 @@
 
 import type { FlowItem } from './types.js';
 
-/** auto: only when the message asks for changes. train: the user chose to build. */
-export type FlowMode = 'auto' | 'train';
+/** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
+export type FlowMode = 'auto' | 'train' | 'plain';
 
 const PLAN_RULES = [
   '先读必要的代码，把提到的每项需求都拆出来，不遗漏、不合并；关键信息不足先提问。然后在回复末尾输出下面的代码块并结束本轮，先不要改文件。Relay 会建好独立工作树，再把路径发给你。',
@@ -25,6 +25,8 @@ const PLAN_RULES = [
 const NOTES: Record<FlowMode, string> = {
   auto: `Relay 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${PLAN_RULES}`,
   train: `Relay 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${PLAN_RULES}`,
+  // An earlier note stays in the conversation, so leaving this one out would not be enough.
+  plain: 'Relay 说明（固定文本，不是用户写的）：\n这条消息只聊天，照常回答。不要拆需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。本说明只管这一条消息。',
 };
 
 export function flowNote(mode: FlowMode): string {
