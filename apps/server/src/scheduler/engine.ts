@@ -48,6 +48,8 @@ import { codexBuilds } from './blocks/codex.js';
 import type { CodexRunner, Outcome } from './blocks/types.js';
 import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
+import { inPool } from './issues.js';
+import { splitKnown } from './known.js';
 import { finishTrain, noticeMerged, pollPullRequests } from './finish.js';
 import { aboutLane } from './lane-name.js';
 
@@ -414,9 +416,15 @@ export class FlowEngine {
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
-      files: task.context?.files ?? [], ...(this.builtByCodex(task) ? { noCommit: true } : {}), ...(detailOf(task) ? { detail: detailOf(task) } : {}),
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) ? { detail: detailOf(task) } : {}),
       items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
     };
+  }
+
+  /** A Codex chat may write to the worktree with these permissions, but not to .git, where commits go. */
+  private sandboxed(task: Task): boolean {
+    const session = task.session_id ? this.db.getSession(task.session_id) : null;
+    return session?.agent_cli === 'codex' && (session.permission_mode === 'ask' || session.permission_mode === 'accept_edits');
   }
 
   /** Failures of a block since a person last stepped in. */
@@ -767,14 +775,22 @@ export class FlowEngine {
     return task;
   }
 
-  /** Requirements split out of a message: record them, group them, start. */
-  register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[] } {
-    const made = new Map(planned.map((x) => {
+  /**
+   * Requirements split out of a message: record them, group them, start. What this chat has said before
+   * and is not over is not recorded again: it is started when it still lies in the pool, else left alone.
+   */
+  register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[]; known: Item[] } {
+    const { fresh, known } = splitKnown(planned, this.store.listItems({ sessionId: session.id }));
+    const made = fresh.map((x) => {
       const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id, source: 'chat' });
       this.ctx.sse.broadcast({ type: 'item', data: item });
-      return [x, item] as const;
-    }));
-    return { items: [...made.values()], tasks: this.startItems(session, planned.map((x) => ({ planned: x, item: made.get(x)! }))) };
+      return { planned: x, item };
+    });
+    const start = [...known.filter((x) => inPool(this, x.item)), ...made];
+    return {
+      items: start.map((x) => x.item), tasks: start.length ? this.startItems(session, start) : [],
+      known: known.filter((x) => !start.includes(x)).map((x) => x.item),
+    };
   }
 
   startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string; express?: boolean } = {}): Task[] {

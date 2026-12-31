@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { ClaudeHookPayload } from '@relay/shared';
 import type { RouteContext } from './context.js';
 
@@ -16,17 +16,26 @@ function tokensEqual(provided: string, expected: string): boolean {
 }
 
 export function registerHookRoutes(app: FastifyInstance, ctx: RouteContext): void {
-  app.post<{ Body: ClaudeHookPayload }>('/api/hooks/claude', async (req, reply) => {
+  const refused = (req: FastifyRequest): { code: number; error: string } | null => {
     const remoteIp = req.ip ?? req.socket.remoteAddress;
-    if (!isLoopbackIp(remoteIp)) {
-      return reply.code(403).send({ error: 'Hooks endpoint only accepts loopback traffic' });
-    }
-
+    if (!isLoopbackIp(remoteIp)) return { code: 403, error: 'Hooks endpoint only accepts loopback traffic' };
     const headerToken = req.headers['x-relay-hook-token'];
     const token = Array.isArray(headerToken) ? headerToken[0] : headerToken;
-    if (typeof token !== 'string' || !tokensEqual(token, ctx.hookToken)) {
-      return reply.code(401).send({ error: 'Invalid or missing X-Relay-Hook-Token' });
-    }
+    return typeof token === 'string' && tokensEqual(token, ctx.hookToken) ? null : { code: 401, error: 'Invalid or missing X-Relay-Hook-Token' };
+  };
+
+  /** From the relay-items command. Answers in plain words, for the agent that ran it. */
+  app.post<{ Body: string }>('/api/hooks/items', async (req, reply) => {
+    const no = refused(req);
+    if (no) return reply.code(no.code).send({ error: no.error });
+    if (!ctx.intake) return reply.code(503).send({ error: 'Relay is starting' });
+    const { state, text } = ctx.intake.take(typeof req.body === 'string' ? req.body : '', { host: String(req.headers['x-relay-host'] ?? '') });
+    return reply.code(state === 'ok' ? 200 : state === 'bad' ? 400 : 404).type('text/plain; charset=utf-8').send(text);
+  });
+
+  app.post<{ Body: ClaudeHookPayload }>('/api/hooks/claude', async (req, reply) => {
+    const no = refused(req);
+    if (no) return reply.code(no.code).send({ error: no.error });
 
     const payload = req.body;
     if (!payload || typeof payload.hook_event_name !== 'string') {

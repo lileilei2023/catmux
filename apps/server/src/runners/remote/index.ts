@@ -20,6 +20,7 @@ import {
   withoutRelayHooks,
 } from '../native/hooks-bridge.js';
 import { claudeSettingsArg } from '../claude-settings.js';
+import { agyRecords } from '../agy-transcript.js';
 import { CodexSessionObserver, codexStatusCallbacks, codexTailCommand } from '../codex-transcript.js';
 import type { HookRoute } from '../hook-route.js';
 import {
@@ -90,7 +91,7 @@ interface ManagedRemoteSession {
   cwd: string;
   link: CliLink;
   observer: RemoteJsonlObserver | null;
-  /** Codex's own record of the conversation, on the executor. */
+  /** Codex's or Antigravity's own record of the conversation, on the executor. */
   codex: CodexSessionObserver | null;
   /** What Relay typed into this CLI. */
   sent: string[];
@@ -467,8 +468,9 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
     const knownId = input.forkFromClaudeSessionId ? undefined : input.claudeSessionId || undefined;
     const { tmux } = this.options;
     const exec = shellExec(host, this.sshOptions());
-    const codex = agentCli === 'codex'
+    const codex = agentCli === 'codex' || agentCli === 'agy'
       ? new CodexSessionObserver({
+        ...(agentCli === 'agy' ? { kind: agyRecords() } : {}),
         sessionId: input.sessionId,
         cwd,
         hostKey: host.id,
@@ -487,7 +489,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
         sent: () => managed.sent,
         catchUp: again || Boolean(knownId),
         pollIntervalMs: this.options.jsonlPollIntervalMs ?? 1000,
-      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again))
+      }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again, agentCli === 'agy' ? 'Antigravity' : 'Codex'))
       : null;
 
     const managed: ManagedRemoteSession = {

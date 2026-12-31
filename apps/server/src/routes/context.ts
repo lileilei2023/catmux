@@ -39,6 +39,7 @@ import { SubagentTracker } from '../runners/subagents.js';
 import type { CronScheduler } from '../scheduler/cron.js';
 import type { Automation } from '../scheduler/automation.js';
 import type { FlowEngine } from '../scheduler/engine.js';
+import type { Intake } from '../scheduler/intake.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
 
@@ -73,6 +74,7 @@ export class RouteContext {
   public engine!: FlowEngine;
   /** Set once Relay is up. */
   public automation?: Automation;
+  public intake?: Intake;
 
   private static readonly TERMINAL_BUFFER_MAX_BYTES = 64 * 1024;
   /** SSH startup or a queued message can delay the transcript's echo by minutes. */
@@ -216,8 +218,8 @@ export class RouteContext {
       permissionMode: session.permission_mode ?? undefined,
       claudeSessionId: session.claude_session_id ?? undefined,
       retryFailedStart: Boolean(remoteHost && session.last_active_at === null),
-      // A Codex chat from before its id was kept: what it said finds its record.
-      ...(session.agent_cli === 'codex' && !session.claude_session_id ? {
+      // A Codex or Antigravity chat whose id is not known yet: what it said finds its record.
+      ...((session.agent_cli === 'codex' || session.agent_cli === 'agy') && !session.claude_session_id ? {
         earlierMessages: this.db.listEvents(session.id, { limit: 200 })
           .filter((e) => e.kind === 'user' && typeof e.payload.text === 'string').map((e) => String(e.payload.text)).slice(-20),
       } : {}),
