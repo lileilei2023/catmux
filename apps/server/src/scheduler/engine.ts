@@ -41,6 +41,7 @@ import { execCommand, execGit, githubAccess, type CommandRunner, type GitHubAcce
 import { projectRunner, remoteGate } from '../git/remote.js';
 import type { RouteContext } from '../routes/context.js';
 import { hostExec, type HostExec } from '../runners/detached.js';
+import { shellQuoteRemotePath } from '../runners/remote/ssh-control.js';
 import { codexProblem, pollCodex, startCodex } from '../runners/codex-exec.js';
 import { laneUsage } from '../usage/items.js';
 import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
@@ -76,6 +77,8 @@ export interface FlowEngineOptions {
   pollJobsMs?: number;
   offlineRetryMs?: number;
   offlineTellMs?: number;
+  /** How often to check whether an existing execution has been removed. */
+  pollExecutionsMs?: number;
 }
 
 /** The executor cannot be reached right now; what runs there goes on. */
@@ -144,7 +147,13 @@ export class FlowEngine {
   start(): void {
     this.migrate();
     for (const task of this.db.listTasks()) {
-      if (task.block_index != null && LIVE.has(task.status)) this.resumeLane(task);
+      if (task.block_index != null && LIVE.has(task.status)) {
+        void this.reconcileExecution(task).then((gone) => {
+          if (gone || this.stopped) return;
+          const current = this.db.getTask(task.id);
+          if (current && LIVE.has(current.status)) this.resumeLane(current);
+        });
+      }
       // Boarded, but Relay went away before it wrote that on the requirements.
       if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
     }
@@ -154,6 +163,8 @@ export class FlowEngine {
       await pollPullRequests(this);
       await noticeMerged(this, branches);
     });
+    void this.reconcileExecutions().catch((err) => console.warn('[relay-server] execution reconciliation:', err));
+    this.every(this.options.pollExecutionsMs ?? 15_000, () => this.reconcileExecutions());
   }
 
   async stop(): Promise<void> {
@@ -640,6 +651,63 @@ export class FlowEngine {
   }
 
   // ---- Stopping, repairing, retrying ----
+
+  /** Only an affirmative answer from the execution host is evidence of loss.
+   * A removed worktree cannot be resumed in place, whatever the CLI did. */
+  private async checkWorktree(task: Task): Promise<boolean> {
+    if (!task.worktree_path || task.status === 'done' || ABOARD.has(task.status) || task.status === 'backlog') return false;
+    if (this.lanePullRequest(task)?.state === 'merged') return false;
+    try {
+      const project = this.project(task.project_id);
+      const exec = this.exec({ ...project, remote_host_id: task.context ? task.context.remoteHostId : project.remote_host_id });
+      const result = await exec(`cd ${shellQuoteRemotePath(task.context?.cwd ?? project.cwd)} || exit 3
+[ -r . ] && [ -x . ] || exit 3
+P=${shellQuoteRemotePath(task.worktree_path)}
+# A dangling symlink is not a worktree, but neither is an unreadable parent proof of loss.
+while [ ! -e "$P" ] && [ ! -L "$P" ]; do
+  Q=$(dirname "$P"); [ "$Q" != "$P" ] || exit 3
+  if [ -e "$Q" ] || [ -L "$Q" ]; then
+    [ -d "$Q" ] && [ -x "$Q" ] && [ -r "$Q" ] || exit 3
+    echo @removed; exit 0
+  fi
+  P=$Q
+done`, { timeoutMs: 5_000 });
+      if (result.exitCode !== 0 || result.stdout.trim() !== '@removed' || this.stopped) return false;
+      const current = this.db.getTask(task.id);
+      return !!current && current.worktree_path === task.worktree_path && this.abandonLostTask(current.id);
+    } catch { return false; }
+  }
+
+  abandonLostTask(taskId: string): boolean {
+    const task = this.db.getTask(taskId);
+    if (!task || task.status === 'done' || ABOARD.has(task.status) || this.lanePullRequest(task)?.state === 'merged') return false;
+    return this.abandonTask(taskId);
+  }
+
+  private async reconcileExecution(task: Task): Promise<boolean> {
+    // A missing local session record is definitive, unlike a network error or
+    // a missing transcript. Independent jobs can finish without their chats.
+    if (task.session_id && !this.db.getSession(task.session_id) && !this.usesCodex(task)
+      && (task.block_index == null || this.blockOf(task)?.kind === 'develop')) {
+      if (this.abandonLostTask(task.id)) return true;
+    }
+    return this.checkWorktree(task);
+  }
+
+  async reconcileExecutions(): Promise<void> {
+    for (const task of this.db.listTasks()) {
+      if (this.stopped) return;
+      await this.reconcileExecution(task);
+    }
+    if (this.stopped) return;
+    const ids = new Set(this.db.listTasks().map((task) => task.id));
+    for (const item of this.store.listItems()) {
+      if (!item.task_id || ids.has(item.task_id) || !['todo', 'doing', 'blocked'].includes(item.status)) continue;
+      if ((item.train_id && this.db.getTrain(item.train_id)?.merged_sha) ||
+          this.store.listPullRequests({ taskId: item.task_id }).some((pr) => pr.state === 'merged')) continue;
+      this.setItem(item.id, { task_id: null, train_id: null, status: 'todo', note: null, verify: null, commit_sha: null });
+    }
+  }
 
   /** Discard the execution, not its requirements or anything on disk. */
   abandonTask(taskId: string): boolean {

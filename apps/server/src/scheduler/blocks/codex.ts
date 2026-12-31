@@ -64,6 +64,13 @@ export async function runCodex(e: FlowEngine, job: CodexTask): Promise<CodexResu
     if (err instanceof HostOfflineError) throw err;
     return { do: 'stop', summary: `读不到 Codex 的状态：${errorText(err)}` };
   }
+  // An exit can be retried in the same lane. A previously started job whose
+  // directory was explicitly removed is different from an empty/missing log.
+  if (state.state === 'unknown' && task && e.blockOf(task)?.kind === 'develop') {
+    const proof = await exec(`D="$HOME/.relay/jobs/${id}"; B=$(dirname "$D")
+[ -r "$B" ] && [ -x "$B" ] && [ ! -e "$D" ] && [ ! -L "$D" ] && echo @removed || true`);
+    if (proof.exitCode === 0 && proof.stdout.trim() === '@removed' && e.abandonLostTask(task.id)) return { do: 'wait' };
+  }
   const { usage } = state;
   const over = state.state !== 'running';
   const interrupted = state.state === 'unknown' || (over && [129, 130, 137, 143].includes(state.exitCode ?? 0));

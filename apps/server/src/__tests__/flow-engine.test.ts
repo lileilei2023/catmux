@@ -5,6 +5,7 @@ import type { Departure, HomeEntry, ItemDetail } from '@relay/shared';
 import { execCommand, type CommandRunner } from '../git/index.js';
 import { attachScript, reportCodexEnd, reportEnd } from '../runners/tmux.js';
 import type { CodexState } from '../runners/codex-exec.js';
+import { hostExec } from '../runners/detached.js';
 import { done, plan, report, world, type World, type WorldOptions } from './flow-world.js';
 
 let w: World;
@@ -112,6 +113,48 @@ it('reports a tmux session gone only on a confirmed executor answer', async () =
     expect(result.stdout.includes('gone;')).toBe(gone);
     expect(result.exitCode).toBe(gone ? 0 : 1);
   }
+});
+
+it('returns an externally removed worktree to the pool and keeps branches and other jobs across restart', async () => {
+  await open();
+  await w.begin([item('删除执行现场', 'A'), item('仍在跑', 'B')]);
+  const missing = w.lane('A');
+  const running = w.lane('B');
+  w.git('worktree', 'remove', missing.worktree_path!);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(missing.id)).toBeNull();
+  expect(w.db.getTask(running.id)?.status).toBe('running');
+  expect(w.items().find(i => i.number === 1)).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.git('branch', '--list', missing.branch_name!)).toContain(missing.branch_name);
+  await w.restart();
+  expect(w.items().find(i => i.number === 1)).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.cards().some(card => card.task_id === missing.id)).toBe(false);
+});
+
+it('does not treat an unreachable executor as deleted, but reconciles a missing task or chat record', async () => {
+  let networkDown = false;
+  await open({ app: { engine: { hostExec: (host) => async (script, opts) =>
+    host && networkDown ? { exitCode: 255, stdout: '', stderr: 'SSH disconnected' } : hostExec(null)(script, opts) } } });
+  const chat = await w.begin([item('SSH 上的事项', 'A')]);
+  const task = w.lane('A');
+  const host = w.db.createRemoteHost({ name: 'SSH test', host: 'relay.invalid', username: 'test' });
+  w.db.updateTask(task.id, { context: { ...task.context!, remoteHostId: host.id } });
+  networkDown = true;
+  w.git('worktree', 'remove', task.worktree_path!);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(task.id)?.status).toBe('running');
+  expect(w.items()[0].task_id).toBe(task.id);
+  w.db.deleteSession(chat);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.db.getTask(task.id)).toBeNull();
+  expect(w.items()[0]).toMatchObject({ task_id: null, status: 'todo' });
+
+  await w.begin([item('外部删任务记录', 'B')]);
+  const other = w.lane('B');
+  w.db.deleteTask(other.id);
+  await w.handle.engine.reconcileExecutions();
+  expect(w.items()[1]).toMatchObject({ task_id: null, status: 'todo' });
+  expect(w.exists(other.worktree_path!)).toBe(true);
 });
 
 it('takes three requirements on two lanes from one message to main, without any GitHub', async () => {
