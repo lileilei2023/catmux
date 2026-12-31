@@ -4,7 +4,7 @@ import { deviceState } from '../components/DeviceChip';
 import {
   effortSteps, getDefaultModelForAgent, getEffortLabel, getModelDisplayLabel, modelsOn, modelUnavailable, onDevice, type ModelEffortValue,
 } from '../components/ModelEffortPicker';
-import { readChatModel, writeChatModel } from '../store/useChatDefaults';
+import { chatPermissionFor, readChatModel, readChatPermission, writeChatModel, writeChatPermission } from '../store/useChatDefaults';
 
 const model = (id: string, efforts: EffortLevel[]): AgentModelOption => ({ id, label: id, agent: 'codex', efforts });
 const device = (codex: Partial<AgentModels>): DeviceModels => ({
@@ -74,6 +74,21 @@ it('remembers an explicitly selected model even when it was the device default',
   expect(restored).toEqual(selected);
   expect(onDevice(restored, air).model).toBe('gpt-6.2-sol');
   expect(modelUnavailable(restored, device({ models: [model('a', ['low'])] }))).toBe(true);
+});
+
+it('restores the selected permission after reload and never escalates an incompatible permission', () => {
+  const memory = new Map<string, string>();
+  const storage = { getItem: (key: string) => memory.get(key) ?? null, setItem: (key: string, value: string) => { memory.set(key, value); } };
+  expect(readChatPermission(storage)).toBe('ask');
+  writeChatPermission('accept_edits', storage);
+  const restored = readChatPermission(storage);
+  expect(restored).toBe('accept_edits');
+  for (const agent of ['claude', 'codex', 'agy'] as const) expect(chatPermissionFor(agent, restored)).toBe('accept_edits');
+  expect(chatPermissionFor('custom', restored)).toBe('ask');
+  expect(chatPermissionFor('custom', 'auto')).toBe('ask');
+  expect(readChatPermission(storage)).toBe('accept_edits');
+  expect(readChatPermission({ ...storage, getItem: () => 'invalid-mode' })).toBe('ask');
+  expect(readChatModel(storage)).toBeNull();
 });
 
 it('says how a device is, and warns only when it does not answer', () => {

@@ -1,13 +1,7 @@
 import { useAttachments } from './Attachments';
 import { RemotePathField } from './RemotePathField';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import {
-  normalizePermissionModeForAgent,
-  type PermissionMode,
-  type RemoteHost,
-  type RunnerMode,
-  type Session,
-} from '@relay/shared';
+import type { RemoteHost, RunnerMode, Session } from '@relay/shared';
 import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
 import { DiffBlock } from './DiffBlock';
@@ -346,13 +340,13 @@ function NewSessionModal({
   const attachments = useAttachments(projectId + resolvedRemoteHostId, submitting, setPrompt);
   const resolvedHost = resolvedRemoteHostId ? hostById.get(resolvedRemoteHostId) ?? null : null;
 
-  const { model: pickerValue, setModel: setPickerValue } = useChatDefaults(resolvedHost?.default_agent ?? 'claude');
+  const { model: pickerValue, setModel: setPickerValue, permissionFor, setPermission } = useChatDefaults(resolvedHost?.default_agent ?? 'claude');
   const { device, busy: readingModels } = useDeviceModels(resolvedRemoteHostId);
   const picked = onDevice(pickerValue, device);
   const modelMissing = modelUnavailable(picked, device);
   const modelError = modelMissing ? `这台设备上的 ${AGENT_META[picked.agentCli].label} 没有模型 ${picked.model}，请重新选择。` : null;
 
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>('ask');
+  const permissionMode = permissionFor(pickerValue.agentCli);
 
   const apiSdkDisabled =
     !apiSdkAvailable || Boolean(resolvedRemoteHostId) || pickerValue.agentCli !== 'claude';
@@ -362,10 +356,6 @@ function NewSessionModal({
       setRunnerMode('native');
     }
   }, [apiSdkDisabled, runnerMode]);
-
-  useEffect(() => {
-    setPermissionMode((prev) => normalizePermissionModeForAgent(pickerValue.agentCli, prev));
-  }, [pickerValue.agentCli]);
 
   const handleDeviceChange = (next: string) => {
     setDeviceChoice(next);
@@ -399,7 +389,7 @@ function NewSessionModal({
         effort: picked.effort,
         fast_mode: pickerValue.fastMode,
         require_selected_model: true,
-        permission_mode: normalizePermissionModeForAgent(pickerValue.agentCli, permissionMode),
+        permission_mode: permissionMode,
         group_name: groupName.trim() || null,
         prompt: await attachments.prepare(prompt.trim(), resolvedRemoteHostId) || undefined,
       });
@@ -533,8 +523,9 @@ function NewSessionModal({
             <span className="field-label">权限等级（适配 {AGENT_META[pickerValue.agentCli].label}）</span>
             <PermissionPicker
               agentCli={pickerValue.agentCli}
-              value={normalizePermissionModeForAgent(pickerValue.agentCli, permissionMode)}
-              onChange={setPermissionMode}
+              value={permissionMode}
+              onChange={value => setPermission(pickerValue.agentCli, value)}
+              disabled={submitting}
               align="down"
               fullWidth
             />

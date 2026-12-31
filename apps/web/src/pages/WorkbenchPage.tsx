@@ -189,7 +189,7 @@ export function WorkbenchPage() {
   }, [activeProject, remoteHosts]);
 
   const { device, busy: readingModels } = useDeviceModels(hostId);
-  const { model: quickChoice, setModel: saveQuickModel } = useChatDefaults(projectDefaultAgent);
+  const { model: quickChoice, setModel: saveQuickModel, permissionFor, setPermission: saveNewPermission } = useChatDefaults(projectDefaultAgent);
 
   const quickPicker = onDevice(quickChoice, device);
   const quickModelMissing = modelUnavailable(quickPicker, device);
@@ -197,17 +197,10 @@ export function WorkbenchPage() {
     ? `这台设备上的 ${AGENT_META[quickPicker.agentCli].label} 没有模型 ${quickPicker.model}，请重新选择。`
     : null;
 
-  const [quickPerm, setQuickPerm] = useState<PermissionMode>('ask');
-
-  useEffect(() => {
-    setQuickPerm((prev) => normalizePermissionModeForAgent(projectDefaultAgent, prev));
-  }, [projectDefaultAgent]);
+  const quickPerm = permissionFor(quickPicker.agentCli);
 
   const handleQuickPickerChange = (next: ModelEffortValue, explicitModel?: boolean) => {
     saveQuickModel(explicitModel ? next : { ...next, model: quickChoice.model });
-    if (next.agentCli !== quickPicker.agentCli) {
-      setQuickPerm((prev) => normalizePermissionModeForAgent(next.agentCli, prev));
-    }
   };
 
   const sessionConfig: ModelEffortValue | null = useMemo(() => {
@@ -314,7 +307,7 @@ export function WorkbenchPage() {
             })),
             launch: {
               agent_cli: quickPicker.agentCli, model: quickPicker.model || null, effort: quickPicker.effort,
-              fast_mode: quickPicker.fastMode, permission_mode: normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm),
+              fast_mode: quickPicker.fastMode, permission_mode: quickPerm,
             },
           });
           if (result.failed.length) {
@@ -338,7 +331,7 @@ export function WorkbenchPage() {
           effort: quickPicker.effort,
           fast_mode: quickPicker.fastMode,
           require_selected_model: true,
-          permission_mode: normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm),
+          permission_mode: quickPerm,
           prompt: text,
           flow,
         });
@@ -434,8 +427,9 @@ export function WorkbenchPage() {
               />
               <PermissionPicker
                 agentCli={quickPicker.agentCli}
-                value={normalizePermissionModeForAgent(quickPicker.agentCli, quickPerm)}
-                onChange={setQuickPerm}
+                value={quickPerm}
+                onChange={value => saveNewPermission(quickPicker.agentCli, value)}
+                disabled={busy}
                 align="up"
                 compact
               />
@@ -513,7 +507,7 @@ export function WorkbenchPage() {
   const effectivePicker: ModelEffortValue = pendingSwitch ?? sessionPicker;
   const sessionPermissionMode: PermissionMode = normalizePermissionModeForAgent(
     effectivePicker.agentCli,
-    pendingPermission ?? activeSession.permission_mode ?? 'ask',
+    pendingPermission ?? (pendingSwitch ? permissionFor(pendingSwitch.agentCli) : activeSession.permission_mode) ?? 'ask',
   );
 
   /** One request at a time per chat; what is picked meanwhile goes out together afterwards. */
@@ -555,12 +549,7 @@ export function WorkbenchPage() {
   const handleSessionPickerChange = (next: ModelEffortValue) => {
     if (next.agentCli !== sessionPicker.agentCli) {
       setPendingSwitch(next);
-      setPendingPermission((prev) =>
-        normalizePermissionModeForAgent(
-          next.agentCli,
-          prev ?? activeSession.permission_mode ?? 'ask',
-        ),
-      );
+      if (next.agentCli !== pendingSwitch?.agentCli) setPendingPermission(null);
       return;
     }
     if (pendingSwitch) {
@@ -613,6 +602,7 @@ export function WorkbenchPage() {
         runner_mode: pendingSwitch.agentCli !== 'claude' ? 'native' : activeSession.runner_mode,
         agent_cli: pendingSwitch.agentCli,
         model: pendingSwitch.model || null,
+        require_selected_model: true,
         effort: pendingSwitch.effort,
         fast_mode: pendingSwitch.fastMode,
         permission_mode: sessionPermissionMode,
@@ -622,6 +612,8 @@ export function WorkbenchPage() {
         flow,
       });
       if (created) {
+        saveQuickModel(pendingSwitch);
+        if (pendingPermission) saveNewPermission(pendingSwitch.agentCli, pendingPermission);
         startedWith(created);
         if (initialPrompt) clearSent();
         setPendingSwitch(null);
