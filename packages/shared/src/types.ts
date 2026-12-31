@@ -417,6 +417,8 @@ export interface Session {
   total_cache_create: number;
   total_output_tokens: number;
   total_cost_usd: number;
+  /** Prompt tokens of the chat's lanes, already counted in the totals above; missing when it has none. */
+  lane_usage?: { input: number; cache_read: number; cache_create: number };
   created_at: number;
   updated_at: number;
 }
