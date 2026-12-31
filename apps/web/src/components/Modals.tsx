@@ -10,7 +10,7 @@ import {
   type Session,
 } from '@relay/shared';
 import { Icon } from './Icon';
-import { DiffBlock } from './Inspector';
+import { DiffBlock } from './DiffBlock';
 import { FilePreview } from './FilePreview';
 import {
   AGENT_META,
