@@ -10,6 +10,7 @@ import {
 } from '@relay/shared';
 import { createRelayApp } from '../app.js';
 import { RelayDatabase } from '../db/database.js';
+import { ClaudeTranscriptParser } from '../runners/transcript-parser.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 const options = { dbPath: ':memory:', seedDefaultProject: false, startCron: false, autoRegisterApiSdk: false };
@@ -175,6 +176,55 @@ it('leaves commands, other workflows and other agents alone', async () => {
     t.handle.db.updateProject(t.project.id, { workflow_template: 'custom' });
     await t.chat('改');
     expect(t.runner.sent.at(-1)).toBe('改');
+  } finally { await t.done(); }
+});
+
+it('shows a command once, and what Claude Code keeps for itself as notices', async () => {
+  const t = await setup();
+  try {
+    const { id } = await t.chat('/compact');
+    const parser = new ClaudeTranscriptParser({ sessionId: id }, t.runner.cb);
+    let at = Date.now();
+    const row = (content: unknown, extra = {}) => parser.parseLine(JSON.stringify({ type: 'user', timestamp: new Date(at += 1).toISOString(), message: { role: 'user', content }, ...extra }));
+    const tags = (name: string, args = '') => `<command-name>${name}</command-name>\n  <command-message>${name.slice(1)}</command-message>\n  <command-args>${args}</command-args>`;
+    const shown = () => t.handle.db.listEvents(id).map(e => [e.kind, e.payload.text ?? e.payload.message, ...(e.payload.detail ? [e.payload.detail] : [])]);
+    const send = (text: string) => t.handle.db.appendEvent({ session_id: id, kind: 'user', payload: { text } });
+    const base = shown().length;
+    expect(shown().filter(([kind]) => kind === 'user')).toEqual([['user', '/compact']]);
+
+    const intro = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.';
+    row(`${intro}\n\n<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>\n\nSummary: a`, { isCompactSummary: true });
+    row('<local-command-caveat>Caveat</local-command-caveat>', { isMeta: true });
+    // The runner's own echo has already claimed the first one, as after a second /compact.
+    send('/compact');
+    row(tags('/compact'));
+    row('<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m\n\u001b[2mPostCompact [if [ -x "h.sh" ]; then h.sh; fi] completed successfully: {}\u001b[22m</local-command-stdout>');
+    row(tags('/model', 'opus'));
+    row('<local-command-stdout>Set model to \u001b[1mopus\u001b[22m</local-command-stdout>');
+    row('<command-message>skill</command-message>\n<command-name>/skill</command-name>\n<command-args>do it</command-args>', { origin: { kind: 'human' } });
+    row('<bash-input>ls</bash-input>');
+    row('<bash-stdout>a\nb</bash-stdout><bash-stderr></bash-stderr>');
+    row('<local-command-stdout></local-command-stdout>');
+    row([{ type: 'text', text: '<system-reminder>\nnote\n</system-reminder>' }]);
+    expect(shown().slice(base)).toEqual([
+      ['system', '上下文已压缩', `${intro}\n\nSummary: a`],
+      ['user', '/compact'], ['system', '压缩完成'],
+      ['user', '/model opus'], ['system', 'Set model to opus'],
+      ['user', '/skill do it'],
+      ['user', '!ls'], ['system', '命令输出', 'a\nb'],
+      ['system', '系统提醒', 'note'],
+    ]);
+
+    // The user's own words stay, also when they are about these tags or consist of them.
+    const own = [
+      `为什么会显示 ${tags('/compact')}？`, '<local-command-stdout>x</local-command-stdout> 是什么', '<system-reminder>a</system-reminder> 不要显示',
+      'This session is being continued from a previous conversation 这句是哪来的',
+      tags('/compact'), '<local-command-stdout>Compacted</local-command-stdout>', '<system-reminder>a</system-reminder>',
+    ];
+    const count = shown().length;
+    for (const text of own) { send(text); row(text, { origin: { kind: 'human' } }); }
+    row(own[1]);
+    expect(shown().slice(count)).toEqual([...own, own[1]].map(text => ['user', text]));
   } finally { await t.done(); }
 });
 

@@ -23,7 +23,7 @@ import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
 import { ToolChecker } from '../runners/tools.js';
 import { shellExec } from '../runners/tmux.js';
-import { cutTranscript, isInterruptNote, type CutResult } from '../runners/transcript-cut.js';
+import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
 import { GitStates } from '../git/state.js';
@@ -527,12 +527,12 @@ export class RouteContext {
             this.db.listNeedsYou({ status: 'pending', sessionId }).length) return;
         if (event.payload?.code === 'cli_not_persistent' && this.db.hasEventCode(sessionId, 'cli_not_persistent')) return;
         if (event.kind === 'user') {
-          const key = typeof event.payload?.text === 'string' ? messageKey(event.payload.text) : '';
+          const key = typeof event.payload?.text === 'string' ? promptKey(event.payload.text) : '';
           if (key.length > 0) {
             const eventTs = event.createdAt ?? Date.now();
             const sent = this.db.listEvents(sessionId, { limit: 200 }).find((e) =>
               e.kind === 'user' && !this.echoed.has(e.id) &&
-              typeof e.payload?.text === 'string' && messageKey(e.payload.text) === key &&
+              typeof e.payload?.text === 'string' && promptKey(e.payload.text) === key &&
               // Without a restart in between, `echoed` is complete and the wait can be as long as it likes.
               (e.created_at >= this.startedAt || Math.abs(eventTs - e.created_at) <= RouteContext.USER_EVENT_DEDUP_WINDOW_MS));
             if (sent) {
