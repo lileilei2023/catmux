@@ -19,7 +19,7 @@ const PLAN_RULES = [
   '```relay-plan',
   '{"items":[{"title":"需求标题","accept":["可检查的验收标准"],"lane":"A","files":["要改的文件"]}]}',
   '```',
-  '会改同一批文件、或有先后依赖的需求放同一条 lane；能一起做就不要分。',
+  '互不相关的需求各放一条 lane，lane 越小越好；会改同一批文件、或有先后依赖的需求放同一条 lane。',
   '一条 lane 可以交给 Codex 做：给它的每一项加上 "agent":"codex"。只在用户点名要 Codex，或任务边界清楚、照标题和验收标准就能做、不需要本对话的上下文时才用；其他情况不写 agent。交给 Codex 的 lane 由 Relay 直接派给它，你不用做也不用回报。',
 ].join('\n');
 
@@ -156,8 +156,9 @@ export function parseReview(text: string): ReviewResult | null {
 export interface PlannedLane { key: string; files: string[]; items: PlannedItem[]; agent?: LaneAgent }
 
 /**
- * Groups by the agent's own lane names; what exceeds `max` joins the closest lane. A lane has one builder: the first
- * one named in it. What was meant for one builder never ends up with another, even if that takes one lane more.
+ * Groups by the agent's own lane names. Past `max`, an item joins a lane only when they change the same files:
+ * unrelated work never shares a lane, it waits for a free slot instead (see FlowEngine.flush). A lane has one
+ * builder: the first one named in it. What was meant for one builder never ends up with another.
  */
 export function planLanes(planned: PlannedItem[], max: number): PlannedLane[] {
   const lanes: PlannedLane[] = [];
@@ -167,12 +168,15 @@ export function planLanes(planned: PlannedItem[], max: number): PlannedLane[] {
   for (const item of planned) {
     const key = keyOf(item);
     const agent = builders.get(key);
-    const alike = lanes.filter((x) => x.agent === agent);
     let lane = lanes.find((x) => x.key === key);
-    if (!lane && (lanes.length < Math.max(1, max) || !alike.length)) lanes.push(lane = { key, files: [], items: [], ...(agent ? { agent } : {}) });
-    lane ??= alike
-      .map((x) => ({ x, shared: x.files.filter((f) => item.files?.includes(f)).length }))
-      .sort((a, b) => b.shared - a.shared || a.x.items.length - b.x.items.length)[0].x;
+    if (!lane && lanes.length >= Math.max(1, max)) {
+      lane = lanes
+        .filter((x) => x.agent === agent)
+        .map((x) => ({ x, shared: x.files.filter((f) => item.files?.includes(f)).length }))
+        .filter((x) => x.shared > 0)
+        .sort((a, b) => b.shared - a.shared || a.x.items.length - b.x.items.length)[0]?.x;
+    }
+    if (!lane) lanes.push(lane = { key, files: [], items: [], ...(agent ? { agent } : {}) });
     lane.items.push(item);
     lane.files = [...new Set([...lane.files, ...item.files ?? []])];
   }

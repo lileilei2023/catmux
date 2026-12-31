@@ -312,6 +312,26 @@ it('builds two chats at once, starts from the newest main, and starts a queued b
   expect(w.chat.to(two)[3]).toContain('#3 丙');
 }, 30_000);
 
+it('keeps unrelated requirements in lanes of their own, and starts the one past the limit when a slot is free', async () => {
+  await open({ config: { maxLanes: 1 } });
+  const chat = await w.begin([item('甲', 'A', ['a1.txt']), item('乙', 'B', ['b1.txt']), item('丙', 'C', ['a1.txt'])]);
+  // 丙 changes what 甲 changes and joins it; 乙 shares nothing and gets its own lane, which waits.
+  expect(w.lanes().map((x) => [x.lane_key, w.flow.listItems({ taskId: x.id }).map((i) => i.title)])).toEqual([['A', ['甲', '丙']], ['B', ['乙']]]);
+  const brief = w.chat.to(chat)[1];
+  expect(brief).toContain('#1 甲');
+  expect(brief).not.toContain('#2 乙');
+  await new Promise((r) => setTimeout(r, 300));
+  expect(w.chat.to(chat)).toHaveLength(2);
+
+  const a = w.lane('A');
+  w.commit(a, 'a1.txt', '1\n', 1);
+  w.commit(a, 'a2.txt', '3\n', 3);
+  w.chat.say(chat, report(done(1, 3), 'A'));
+  await w.wait(() => w.chat.to(chat).length === 3);
+  expect(w.chat.to(chat)[2]).toContain('#2 乙');
+  expect(w.chat.to(chat)[2]).toContain(w.lane('B').worktree_path!);
+}, 30_000);
+
 it('goes back over nothing after a restart in the middle of any block', async () => {
   let hang: ((args: string[]) => boolean) | null = null;
   let stuck = false;

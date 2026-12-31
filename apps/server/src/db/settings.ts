@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { RelaySettings } from '@relay/shared';
 
-const DEFAULTS: RelaySettings = { prompt_suggestions: true };
+const DEFAULTS: RelaySettings = { prompt_suggestions: true, auto_compact: true };
 
 /** What holds for all projects and chats. */
 export class SettingsStore {

@@ -6,10 +6,12 @@ export function registerSettingsRoutes(app: FastifyInstance, ctx: RouteContext):
   app.get('/api/settings', async (): Promise<RelaySettings> => ctx.settings.get());
 
   app.patch<{ Body: Partial<RelaySettings> }>('/api/settings', async (req, reply) => {
-    const on = req.body?.prompt_suggestions;
-    if (typeof on !== 'boolean') return reply.code(400).send({ error: 'prompt_suggestions must be true or false' });
-    const changed = ctx.settings.get().prompt_suggestions !== on;
-    const next = ctx.settings.update({ prompt_suggestions: on });
+    const body = req.body ?? {};
+    const keys = (['prompt_suggestions', 'auto_compact'] as const).filter((k) => k in body);
+    if (!keys.length) return reply.code(400).send({ error: 'nothing to change' });
+    for (const k of keys) if (typeof body[k] !== 'boolean') return reply.code(400).send({ error: `${k} must be true or false` });
+    const changed = keys.includes('prompt_suggestions') && ctx.settings.get().prompt_suggestions !== body.prompt_suggestions;
+    const next = ctx.settings.update(Object.fromEntries(keys.map((k) => [k, body[k]])));
     if (changed) {
       ctx.suggestions.clear();
       ctx.restartClaudeLater();
