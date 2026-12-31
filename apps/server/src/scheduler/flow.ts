@@ -69,6 +69,7 @@ export class ConversationFlow {
     const blocked = this.blocker(session);
     if (blocked) throw new Error(`需求没有登记：${blocked}`);
     const { items, tasks } = this.ctx.engine.register(session, planned);
-    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}，正在准备工作树。`);
+    const codex = tasks.filter((x) => this.ctx.engine.builtByCodex(x)).map((x) => x.lane_key ?? 'A');
+    this.ctx.engine.note(sessionId, `登记了 ${items.length} 项需求${tasks.length > 1 ? `，分成 ${tasks.length} 条 lane` : ''}${codex.length ? `，lane ${[...new Set(codex)].join('、')} 交给 Codex` : ''}，正在准备工作树。`);
   }
 }

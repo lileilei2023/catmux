@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { PullRequestRow, Row } from './ItemDetail';
 import { ItemStatusIcon } from './ItemRow';
+import { agentText } from './RunView';
 import { NeedCard } from './NeedCard';
 import { Cautions, Stages } from './Stages';
 
@@ -33,7 +34,8 @@ export const costText = (x: { cost_usd: number | null; tokens: number }) =>
 export const shortSha = (sha: string) => sha.slice(0, 7);
 
 function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onChanged: () => void }) {
-  const { openItem, selectSession, sessions } = useRelay();
+  const { openItem, openRun, selectSession, sessions } = useRelay();
+  const { builder } = lane;
   const state = LANE_STATE[lane.state];
   return <li className="train-lane">
     <div className="row wrap">
@@ -43,6 +45,8 @@ function Lane({ lane, only, onChanged }: { lane: TrainLane; only: boolean; onCha
       {lane.session_id && sessions.some(s => s.id === lane.session_id) &&
         <button type="button" className="textbtn push" onClick={() => selectSession(lane.session_id!, true)}>打开对话</button>}
     </div>
+    {builder && <p className="small row wrap">{[agentText(builder.agent, builder.model), costText(builder)].filter(Boolean).join(' · ')}
+      {builder.run_id && <button type="button" className="textbtn" onClick={() => openRun(builder.run_id!)}>看过程</button>}</p>}
     {lane.items.map(item => <button key={item.id} type="button" className="item-row" onClick={() => openItem(item.id)}>
       <ItemStatusIcon status={item.status} />
       <span className="item-no">#{item.number}</span>

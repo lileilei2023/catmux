@@ -4,7 +4,7 @@
 import { buildLaneContinuePrompt, buildLanesPrompt, parseFlowBlock, type Item, type Task } from '@relay/shared';
 import { commitCandidate, execGit, execGitOrThrow, laneCommits, revParse } from '../../git/index.js';
 import { commitWork } from '../../runners/codex-exec.js';
-import { codexRuns, runCodex } from './codex.js';
+import { codexBuilds, runCodex } from './codex.js';
 import { laneBase } from './prepare.js';
 import type { LaneBlock, LaneStep, Outcome } from './types.js';
 import type { FlowEngine } from '../engine.js';
@@ -100,7 +100,7 @@ function setApart(e: FlowEngine, task: Task, item: Item, note: string, shas: str
   if (!session) { e.setItem(item.id, { status: 'blocked', note }); return; }
   const linked = session.task_id;
   const lane = e.createLane(session, {
-    key: `${task.lane_key ?? 'A'}-${item.number}`, items: [item], files: task.context?.files ?? [], batch: task.batch_id ?? task.id, blocked: note,
+    key: `${task.lane_key ?? 'A'}-${item.number}`, agent: task.context?.builder, items: [item], files: task.context?.files ?? [], batch: task.batch_id ?? task.id, blocked: note,
     detail: shas.length ? `上次写到一半的提交已从原来的 lane 撤下，需要时可以 cherry-pick：${shas.map((x) => x.slice(0, 10)).join(' ')}` : undefined,
   });
   if (linked) e.db.linkSessionTask(session.id, linked);
@@ -113,9 +113,13 @@ function setApart(e: FlowEngine, task: Task, item: Item, note: string, shas: str
  */
 async function developWithCodex(e: FlowEngine, step: LaneStep): Promise<Outcome> {
   const { project, task, run } = step;
-  if (run.status === 'waiting') e.setRun(run.id, { status: 'running', agent: 'codex' });
+  if (run.status === 'waiting') {
+    e.setRun(run.id, { status: 'running', agent: 'codex' });
+    // The chat's own lanes were held back until the whole batch was prepared, and this one was.
+    if (task.session_id) void e.flush(task.session_id);
+  }
   const cwd = task.worktree_path!;
-  const thread = () => codexRuns(e, { task }).filter((x) => x.external_id).at(-1)?.external_id ?? undefined;
+  const thread = () => codexBuilds(e, task).filter((x) => x.external_id).at(-1)?.external_id ?? undefined;
   const box = e.store.outbox(task.id);
   if (box?.kind === 'text') {
     const out = await runCodex(e, { project, task, cwd, block: run, title: 'Codex 修复', sandbox: 'workspace-write', resumeThread: thread(), prompt: () => box.text });

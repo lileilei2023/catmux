@@ -114,6 +114,17 @@ export interface RunLogResponse {
 
 export type HomeGroup = 'needs_you' | 'active' | 'ready' | 'done';
 
+/** Who builds a lane, and what that took so far. */
+export interface LaneBuilder {
+  agent: AgentCli;
+  /** null until it is known: Codex says it once it runs. */
+  model: string | null;
+  tokens: number;
+  cost_usd: number | null;
+  /** The latest job of an agent without a chat, to read what it did. */
+  run_id: string | null;
+}
+
 export interface HomeEntry {
   item: Item;
   group: HomeGroup;
@@ -121,6 +132,8 @@ export interface HomeEntry {
   step: string;
   unseen: boolean;
   needs_you: NeedsYouItem[];
+  /** null while nothing was started. */
+  builder?: Pick<LaneBuilder, 'agent' | 'model'> | null;
 }
 
 export interface ItemUsage {
@@ -203,6 +216,7 @@ export interface TrainLane {
   items: Item[];
   stages: Stage[];
   pull_request: PullRequest | null;
+  builder?: LaneBuilder;
 }
 
 /** A train as the home page shows it: where it is, what it carries, what to watch out for. */

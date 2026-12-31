@@ -52,7 +52,8 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
     return item.status === 'doing' && x.session_id === (task?.session_id ?? item.session_id) && (x.kind === 'permission' || x.kind === 'question');
   });
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
-  return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you };
+  return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you,
+    builder: task?.block_index != null ? e.builderOf(task) : null };
 }
 
 function records(e: FlowEngine, projectId?: string): Records {

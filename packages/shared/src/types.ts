@@ -447,6 +447,8 @@ export interface TaskContext {
   effort?: EffortLevel;
   fast?: boolean;
   permission?: PermissionMode;
+  /** Who builds this lane, when the plan said so; otherwise its pipeline decides. */
+  builder?: 'claude' | 'codex';
 }
 
 export interface Task {

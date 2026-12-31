@@ -12,7 +12,7 @@ import { Icon } from './Icon';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { NeedCard, StuckLane } from './NeedCard';
 import { MarkdownLine } from './MarkdownBlock';
-import { RUN_STATUS, RunMeta, runTitle } from './RunView';
+import { RUN_STATUS, RunMeta, agentText, runTitle } from './RunView';
 import { needScope } from '../utils/home';
 
 /** "约 $1.20 · 缓存命中 96% · 平均上下文 210k"; tokens alone when the model has no known price. */
@@ -265,7 +265,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
           <button type="button" className="textbtn" onClick={() => selectSession(detail.task!.session_id!, true)}>开发对话</button>}
         {detail.train && <button type="button" className="textbtn" onClick={() => openTrain(detail.train!.id)}>
           <Icon name="GitMerge" size={13} />{detail.train.name}</button>}
-        {detail.pipeline && <span className="small">流水线「{detail.pipeline}」</span>}
+        {(detail.pipeline || entry.builder) && <span className="small">{[entry.builder && `由 ${agentText(entry.builder.agent, entry.builder.model)} 开发`, detail.pipeline && `流水线「${detail.pipeline}」`].filter(Boolean).join(' · ')}</span>}
       </div>
       {line && <p className="small" title={usage.before_first_edit !== null ? `第一次改文件之前花了 ${Math.round(usage.before_first_edit * 100)}%` : undefined}>
         {line}</p>}

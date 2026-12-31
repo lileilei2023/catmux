@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BLOCK_INFO, type Run, type RunLogEntry, type RunStatus } from '@relay/shared';
+import { BLOCK_INFO, type AgentCli, type Run, type RunLogEntry, type RunStatus } from '@relay/shared';
 import { getRunLog } from '../api/flowApi';
 import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -24,11 +24,15 @@ export const RUN_STATUS: Record<RunStatus, { label: string; icon: IconName; tone
 export const runTitle = (run: Run) =>
   (run.block ? (run.train_id && !run.task_id ? '班车' : '') + (run.block === 'custom' ? run.title : BLOCK_INFO[run.block].label) : run.title || '子任务');
 
+/** "Codex GPT-6.2 Sol": who does it, and with what. */
+export const agentText = (agent: AgentCli, model: string | null) =>
+  AGENT_META[agent].shortLabel + (model ? ` ${modelName(getModelDisplayLabel(agent, model))}` : '');
+
 export function RunMeta({ run }: { run: Run }) {
   const tokens = runTokens(run);
   return <span className="small">
     {[
-      run.agent && AGENT_META[run.agent].shortLabel + (run.model ? ` ${modelName(getModelDisplayLabel(run.agent, run.model))}` : ''),
+      run.agent && agentText(run.agent, run.model),
       run.ended_at && formatDuration(run.ended_at - run.started_at),
       tokens > 0 && `${formatTokens(tokens)} token`,
       run.cost_usd !== null && tokens > 0 && `约 $${run.cost_usd.toFixed(2)}`,

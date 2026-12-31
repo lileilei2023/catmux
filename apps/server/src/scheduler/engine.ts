@@ -16,7 +16,9 @@ import {
   type GateReport,
   type Item,
   type ItemUsage,
+  type LaneAgent,
   type LaneBrief,
+  type LaneBuilder,
   type NeedsYouItem,
   type Pipeline,
   type PipelineBlock,
@@ -39,9 +41,10 @@ import { execCommand, execGit, githubAccess, type CommandRunner, type GitHubAcce
 import { projectRunner, remoteGate } from '../git/remote.js';
 import type { RouteContext } from '../routes/context.js';
 import { hostExec, type HostExec } from '../runners/detached.js';
-import { pollCodex, startCodex } from '../runners/codex-exec.js';
+import { codexProblem, pollCodex, startCodex } from '../runners/codex-exec.js';
 import { laneUsage } from '../usage/items.js';
 import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
+import { codexBuilds } from './blocks/codex.js';
 import type { CodexRunner, Outcome } from './blocks/types.js';
 import { shipLane, syncTrainPullRequest } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
@@ -110,7 +113,7 @@ export class FlowEngine {
 
   constructor(public readonly ctx: RouteContext, private readonly options: FlowEngineOptions = {}) {
     this.hostExecFor = options.hostExec ?? ((host) => hostExec(host, ctx.remoteSshOpts));
-    this.codex = options.codex ?? { start: startCodex, poll: pollCodex };
+    this.codex = options.codex ?? { start: startCodex, poll: pollCodex, problem: codexProblem };
     this.pollJobsMs = options.pollJobsMs ?? 3_000;
   }
 
@@ -335,7 +338,12 @@ export class FlowEngine {
       ?? this.store.pipelineFor(this.project(task.project_id));
   }
 
-  blocksOf(task: Task): PipelineBlock[] { return enabled(this.pipelineOf(task).lane); }
+  /** The lane's own blocks: the pipeline's, with the builder its plan asked for. */
+  blocksOf(task: Task): PipelineBlock[] {
+    const builder = task.context?.builder;
+    const blocks = enabled(this.pipelineOf(task).lane);
+    return !builder ? blocks : blocks.map((x) => (x.kind !== 'develop' ? x : { ...x, agent: builder === 'codex' ? 'codex' as const : 'same' as const }));
+  }
 
   blockOf(task: Task): PipelineBlock | null { return task.block_index == null ? null : this.blocksOf(task)[task.block_index] ?? null; }
 
@@ -603,6 +611,8 @@ export class FlowEngine {
     });
     this.note(data.session_id, `lane ${data.lane_key ?? 'A'} 停下了，工作树已保留：${detail}`.slice(0, 600), 'warn');
     if (data.train_id) void this.kickTrain(data.train_id);
+    // The rest of its batch may have waited for it to be prepared.
+    if (data.session_id) void this.flush(data.session_id);
   }
 
   /** Back to the chat it came from; the fix is reported and checked like the first time. */
@@ -645,11 +655,13 @@ export class FlowEngine {
     if (block.kind === 'develop') {
       const run = this.store.listRuns({ taskId, status: 'running' }).find((x) => x.block === 'develop');
       if (run) this.setRun(run.id, { status: 'interrupted' });
-      if (!this.store.outbox(taskId) && this.store.listRuns({ taskId }).some((x) => x.block === 'develop')) {
+      // Codex gets the full brief again for whatever is open; only a lane with nothing open needs to be told more.
+      if ((!this.builtByCodex(task) || items.every((x) => x.verify)) && !this.store.outbox(taskId) && this.store.listRuns({ taskId }).some((x) => x.block === 'develop')) {
         const open = items.filter((x) => x.status === 'blocked' || !x.verify);
         this.store.setOutbox(taskId, { kind: 'text', text: buildLaneContinuePrompt(this.brief(task, open.length ? open : items)) });
       }
-      for (const x of items) if (x.status === 'blocked') this.setItem(x.id, { verify: null });
+      // Codex takes them one by one: what it has finished stays finished.
+      if (!this.builtByCodex(task)) for (const x of items) if (x.status === 'blocked') this.setItem(x.id, { verify: null });
     }
     for (const x of items) this.setItem(x.id, { status: 'doing', note: null });
     this.setTask(taskId, { status: block.kind === 'prepare' ? 'ready' : block.kind === 'develop' ? 'running' : 'verifying' });
@@ -700,12 +712,13 @@ export class FlowEngine {
       (LIVE.has(x.status) || (paused && (x.status === 'interrupted' || x.status === 'frozen'))) && this.blockOf(x)?.kind === 'develop') : [];
   }
 
-  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string }): Task {
+  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string; agent?: LaneAgent }): Task {
     const { items } = input;
     const context: TaskContext = {
       sourceSessionId: session.id, remoteHostId: session.remote_host_id ?? null, cwd: session.cwd, agent: session.agent_cli ?? 'claude',
       model: session.model, effort: session.effort, fast: session.fast_mode, permission: session.permission_mode,
       ...(input.files.length ? { files: input.files } : {}), ...(input.issueNumbers?.length ? { issueNumbers: input.issueNumbers } : {}),
+      ...(input.agent ? { builder: input.agent } : {}),
     };
     const created = this.db.createTask({
       project_id: session.project_id, train_id: input.train?.id ?? null, runner_mode: session.runner_mode, exec_mode: 'worktree', context,
@@ -739,11 +752,15 @@ export class FlowEngine {
     const room = max - current.length;
     const batch = randomUUID().slice(0, 8);
     const tasks: Task[] = [];
-    for (const lane of planLanes(entries.map((x) => x.planned), Math.max(1, room))) {
-      const items = lane.items.map((x) => entries.find((e) => e.planned === x)!.item);
+    const usual: LaneAgent = this.store.pipelineFor(project).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
+    // Naming the usual builder says nothing new.
+    const plans = entries.map(({ planned: { agent, ...x }, item }) => ({ item, planned: agent && agent !== usual ? { ...x, agent } : x }));
+    for (const lane of planLanes(plans.map((x) => x.planned), Math.max(1, room))) {
+      const items = lane.items.map((x) => plans.find((e) => e.planned === x)!.item);
+      const alike = current.filter((x) => this.builtByCodex(x) === ((lane.agent ?? usual) === 'codex'));
       // The same lane name while that lane is still being built means "add it there".
-      const joins = current.find((x) => x.lane_key === lane.key && this.store.outbox(x.id)?.kind !== 'text')
-        ?? (room <= 0 ? current.find((x) => x.context?.files?.some((f) => lane.files.includes(f))) ?? current[0] : undefined);
+      const joins = alike.find((x) => x.lane_key === lane.key && this.store.outbox(x.id)?.kind !== 'text')
+        ?? (room <= 0 ? alike.find((x) => x.context?.files?.some((f) => lane.files.includes(f))) ?? alike[0] : undefined);
       if (joins) {
         for (const x of items) this.setItem(x.id, { task_id: joins.id, train_id: joins.train_id, status: 'doing' });
         if (more.issueNumbers?.length || more.detail) {
@@ -753,7 +770,7 @@ export class FlowEngine {
         this.join(this.db.getTask(joins.id)!, items);
         tasks.push(joins);
       } else {
-        tasks.push(this.createLane(session, { key: lane.key, items, files: lane.files, batch, ...more }));
+        tasks.push(this.createLane(session, { key: lane.key, items, files: lane.files, batch, agent: lane.agent, ...more }));
       }
     }
     // The chat shows the files of the first lane.
@@ -768,6 +785,8 @@ export class FlowEngine {
     const all = this.laneItems(task);
     this.setTask(task.id, { title: `${all[0].title} 等 ${all.length} 项` });
     if (box?.kind === 'brief' && !box.items) return;
+    // Codex takes the requirements of its lane one by one, so it comes to these as well.
+    if (this.builtByCodex(task)) return;
     const numbers = [...(box?.kind === 'brief' ? box.items! : []), ...items.map((x) => x.number)];
     if (box?.kind === 'text') this.store.setOutbox(task.id, { kind: 'text', text: `${box.text}\n\n${buildLanesPrompt([this.brief(task, items)])}` });
     else this.store.setOutbox(task.id, { kind: 'brief', items: numbers });
@@ -834,7 +853,8 @@ export class FlowEngine {
 
   /** The agent's report for one lane, or for items of several. */
   report(sessionId: string, reported: ReportedItem[], laneKey?: string): boolean {
-    const lanes = this.developing(sessionId, true).filter((x) => !this.store.outbox(x.id));
+    // What Codex builds, Codex reports.
+    const lanes = this.developing(sessionId, true).filter((x) => !this.store.outbox(x.id) && !this.usesCodex(x));
     const touched = new Set<Task>();
     for (const r of reported) {
       const find = (tasks: Task[]) => tasks.map((task) => ({ task, item: this.matchItem(task, r.id) })).find((x) => x.item);
@@ -927,6 +947,18 @@ export class FlowEngine {
 
   /** Codex is building it right now. */
   usesCodex(task: Task): boolean { return this.blockOf(task)?.agent === 'codex'; }
+
+  /** Who builds it, and with which model. */
+  builderOf(task: Task): Pick<LaneBuilder, 'agent' | 'model'> {
+    if (this.builtByCodex(task)) return { agent: 'codex', model: codexBuilds(this, task).filter((x) => x.model).at(-1)?.model ?? null };
+    const session = task.session_id ? this.db.getSession(task.session_id) : null;
+    return { agent: session?.agent_cli ?? task.context?.agent ?? 'claude', model: session?.model ?? task.context?.model ?? null };
+  }
+
+  laneBuilder(task: Task): LaneBuilder {
+    const { tokens, cost_usd } = this.usage(task.id);
+    return { ...this.builderOf(task), tokens, cost_usd, run_id: codexBuilds(this, task).filter((x) => x.log_ref).at(-1)?.id ?? null };
+  }
 
   private resumeLane(task: Task): void {
     const block = this.blockOf(task);

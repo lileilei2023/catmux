@@ -53,7 +53,7 @@ function lanesOf(e: FlowEngine, train: Train, over: boolean): TrainLane[] {
   return e.lanesOf(train).sort((a, b) => a.created_at - b.created_at || (a.lane_key ?? '').localeCompare(b.lane_key ?? '')).map((task) => ({
     task_id: task.id, key: task.lane_key ?? 'A', title: task.title, session_id: task.session_id, state: laneState(task, train, over),
     items: e.store.listItems({ taskId: task.id }), stages: stagesOf(e.blocksOf(task), e.store.listRuns({ taskId: task.id }), task.block_index ?? null),
-    pull_request: e.lanePullRequest(task),
+    pull_request: e.lanePullRequest(task), builder: e.laneBuilder(task),
   }));
 }
 

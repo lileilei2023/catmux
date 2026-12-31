@@ -325,6 +325,7 @@ type Pipeline = { id: string; name: string; lane: Block[]; train: Block[] };
 2026-12-30 补。规则判断、分组、同步、定时发车都用代码做，不调模型。
 
 - [x] **6.1 自定义步骤**（#18）：在执行机上脱离连接运行，编号固定，重启后接着读；流水线页看得到谁在用、最近几次走得怎样。
+- [x] **6.2 按 lane 交给 Codex**（#19）：relay-plan 里给某条 lane 的事项写 `"agent":"codex"`；不写就按流水线。设备上没有 Codex 或没登录时停下，不换成 Claude。用真实 Codex 在测试仓库里走通过一次。
 
 ---
 
@@ -352,7 +353,7 @@ type Pipeline = { id: string; name: string; lane: Block[]; train: Block[] };
 - **有 GitHub，隔着 SSH，加 Codex 审查和发布命令**：三个 lane PR、一个班车 PR，合并后自动收尾。开发中和发布中各重启一次 Relay：任务说明没有重发，发布只跑了一次。
 - 演练里改掉的：Codex 审查太较真（现在只报正常使用会遇到的问题，复审只核对上次提的），审查卡住时看不到原因、也不能选择不处理。
 
-没有真实跑过：Codex 当开发者走完整流程、项目自带班车、桌面通知、Antigravity。
+没有真实跑过：项目自带班车、桌面通知、Antigravity。
 
 ---
 
