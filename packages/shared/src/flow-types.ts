@@ -2,6 +2,7 @@
 // A `Task` is one lane. Field names follow the database columns.
 
 import type { BlockKind, Caution } from './pipeline.js';
+import type { ItemSource, Priority } from './pool.js';
 import type { AgentCli, Artifact, NeedsYouItem, Task, Train } from './types.js';
 
 /** ready: merged into the train, or its pull request waits for a person. */
@@ -24,6 +25,18 @@ export interface Item {
   note: string | null;
   verify: string | null;
   commit_sha: string | null;
+  priority: Priority;
+  /** Where the priority came from; one the user chose is never overwritten by labels. */
+  priority_by: 'user' | 'label' | 'default';
+  source: ItemSource;
+  issue_number: number | null;
+  issue_url: string | null;
+  issue_author: string | null;
+  labels: string[];
+  /** Written by somebody who does not belong to the repository. */
+  external: boolean;
+  /** When the user said that an outsider's issue may be worked on. */
+  confirmed_at: number | null;
   /** News after this moment is shown with a dot. */
   seen_at: number;
   created_at: number;

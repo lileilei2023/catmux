@@ -2969,3 +2969,17 @@ label.field > * {
 .pipe-run .linkrow { display: flex; justify-content: flex-start; align-items: center; gap: 8px; max-width: 100%; min-width: 0; text-align: left; }
 .pipe-run .linkrow:hover .cut { text-decoration: underline; }
 .pipe-run .linkrow .tag { flex: none; padding: 0 6px; font-size: 11px; }
+
+/* The pool */
+.pool-filter { gap: 6px 18px; padding: 4px 12px 10px; }
+.pool-filter > span { gap: 6px; }
+.pool-filter .prompt-chip small { margin-left: 5px; color: var(--muted); }
+.pool .intake-list { max-height: 440px; }
+.pool .intake-list li { gap: 6px; }
+.pool .intake-list .item-step { display: block; }
+.prio { flex: none; width: auto; height: 27px; padding: 0 4px; border-radius: 8px; font-size: 12px; font-weight: 600; }
+.prio.is-P00 { color: #b42318; }
+.prio.is-P0 { color: #b7600a; }
+.prio.is-P2 { color: var(--muted); font-weight: 400; }
+.issue-text { max-height: 320px; overflow: auto; margin: 8px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: white; font: inherit; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.home-section > p a { color: var(--accent-text); }

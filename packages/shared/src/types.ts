@@ -293,6 +293,11 @@ export interface ProjectConfig {
   testCmd?: string;
   allowedBashPrefixes?: string[];
   trustedPrReviewers?: string[];
+  /** Look at the open GitHub issues every issueSyncMinutes and keep the pool in step. */
+  issueSync?: boolean;
+  issueSyncMinutes?: number;
+  /** Beside members of the repository: whose issues may set rules in motion. */
+  trustedIssueAuthors?: string[];
   dailyBudgetUsd?: number;
   forbiddenPaths?: string[];
   maxBinaryBytes?: number;

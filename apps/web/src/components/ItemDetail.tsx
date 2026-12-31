@@ -10,6 +10,7 @@ import { ContextMenu, useContextMenu } from './ContextMenu';
 import { DiffBlock, GateCheckCard } from './Inspector';
 import { Icon } from './Icon';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
+import { IssueText } from './Pool';
 import { NeedCard, StuckLane } from './NeedCard';
 import { MarkdownLine } from './MarkdownBlock';
 import { RUN_STATUS, RunMeta, agentText, runTitle } from './RunView';
@@ -279,6 +280,7 @@ export function ItemDetail({ itemId, back }: { itemId: string; back: string }) {
       <NeedCard need={need} /></div>)}
     {stuck && <div className="need-block is-own"><StuckLane taskId={item.task_id} sessionId={item.session_id} note={item.note} /></div>}
 
+    {item.issue_number !== null && <IssueText item={item} task={detail.task} onChanged={() => { void load(); void reloadHome(); }} />}
     {(item.accept.length > 0 || item.verify) && <section className="home-section"><h3>验收</h3>
       <ul className="accept">{item.accept.map((a, i) => <li key={i}>{a}</li>)}</ul>
       {item.verify && <p className="verify"><Icon name="CheckCheck" size={14} className="green" /><span>{item.verify}</span></p>}

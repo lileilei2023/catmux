@@ -47,7 +47,10 @@ export class GitHub {
   labels = new Set<string>();
   /** Set to make `gh pr merge` refuse, as a protected branch does. */
   refuses: string | null = null;
-  issues: object[] = [];
+  /** `state`, `user` and `author_association` only matter to those that ask over the REST API. */
+  issues: Array<{ number: number; title?: string; body?: string; labels?: object[]; state?: string; user?: object; author_association?: string; pull_request?: object }> = [];
+  /** Set to make GitHub unreachable for issues. */
+  down: string | null = null;
   comments: Array<{ author: { login: string }; body: string }> = [];
   /** Runs once a command has done its work, before the caller hears of it. */
   after: ((args: string[]) => Promise<void>) | null = null;
@@ -88,12 +91,21 @@ export class GitHub {
     const no = (stderr: string) => ({ exitCode: 1, stderr, stdout: '' });
     const arg = (name: string) => args[args.indexOf(name) + 1];
     const pr = this.prs.find((x) => x.number === Number(args[2]));
+    const issues = args[0] === 'api' ? args.find((x) => x.startsWith('repos/{owner}/{repo}/issues')) : undefined;
+    if (issues) {
+      if (this.down) return no(this.down);
+      const one = this.issues.find((x) => issues.endsWith(`/issues/${x.number}`));
+      if (one) return ok(one);
+      if (!issues.includes('?')) return no('Not Found');
+      const query = new URLSearchParams(issues.split('?')[1]); const size = Number(query.get('per_page')); const page = Number(query.get('page'));
+      return ok(this.issues.filter((x) => x.state !== 'closed').slice(size * (page - 1), size * page));
+    }
     if (args[0] === 'api') {
       const target = this.prs.find((x) => args.some((a) => a.endsWith(`/pulls/${x.number}`)))!;
       for (const a of args) for (const key of ['title', 'body', 'base'] as const) if (a.startsWith(`${key}=`)) target[key] = a.slice(key.length + 1);
       return ok();
     }
-    if (args[0] === 'issue') return ok(this.issues);
+    if (args[0] === 'issue') return ok(this.issues.filter((x) => !x.pull_request && x.state !== 'closed'));
     switch (args[1]) {
       case 'list': {
         const rows = this.prs.filter((x) => (!args.includes('--head') || x.head === arg('--head')) && (!args.includes('--label') || x.labels.includes(arg('--label'))) &&

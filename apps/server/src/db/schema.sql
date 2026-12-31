@@ -252,6 +252,14 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at          INTEGER NOT NULL,
   ended_at            INTEGER
 );
+-- Small things Relay has to remember about a project, such as the last look at its issues.
+CREATE TABLE IF NOT EXISTS project_state (
+  project_id          TEXT NOT NULL,
+  key                 TEXT NOT NULL,
+  value_json          TEXT NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (project_id, key)
+);
 -- Newest known limits of the account behind a CLI. host_id is '' for this machine.
 CREATE TABLE IF NOT EXISTS agent_limits (
   host_id             TEXT NOT NULL,

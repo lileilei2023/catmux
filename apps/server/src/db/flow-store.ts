@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import {
   BUILTIN_PIPELINES,
+  DEFAULT_PRIORITY,
   pipelineIdForTemplate,
   type Item,
   type Pipeline,
@@ -25,7 +26,8 @@ export type OutboxEntry = { kind: 'brief'; items?: number[] } | { kind: 'text'; 
 const newId = (prefix: string) => `${prefix}_${randomUUID().slice(0, 8)}`;
 
 const ITEM_COLUMNS = ['title', 'accept', 'session_id', 'task_id', 'train_id', 'status', 'note', 'verify',
-  'commit_sha', 'seen_at', 'closed_at'] as const;
+  'commit_sha', 'seen_at', 'closed_at', 'priority', 'priority_by', 'source', 'issue_number', 'issue_url', 'issue_author', 'labels',
+  'external', 'confirmed_at'] as const;
 const PR_COLUMNS = ['title', 'body', 'head_branch', 'base_branch', 'state', 'head_sha', 'merge_sha', 'pushed_sha',
   'remote_url', 'remote_number', 'sync_error', 'merged_at', 'task_id', 'train_id'] as const;
 const RUN_COLUMNS = ['block_id', 'session_id', 'task_id', 'train_id', 'agent', 'model', 'title', 'status', 'summary', 'log_ref',
@@ -33,8 +35,12 @@ const RUN_COLUMNS = ['block_id', 'session_id', 'task_id', 'train_id', 'agent', '
   'requests', 'cost_usd', 'before_edit_cost_usd', 'first_edit_at', 'log_bytes', 'started_at', 'ended_at'] as const;
 
 function item(row: Row): Item {
-  const { accept_json, ...rest } = row;
-  return { ...rest, accept: JSON.parse(String(accept_json)) } as unknown as Item;
+  const { accept_json, labels_json, ...rest } = row;
+  return {
+    ...rest, accept: JSON.parse(String(accept_json)), labels: labels_json ? JSON.parse(String(labels_json)) : [], external: Boolean(rest.external),
+    // Written down before there were priorities and sources.
+    priority: rest.priority ?? DEFAULT_PRIORITY, priority_by: rest.priority_by ?? 'default', source: rest.source ?? (rest.session_id ? 'chat' : 'manual'),
+  } as unknown as Item;
 }
 
 function pipeline(row: Row): Pipeline {
@@ -52,8 +58,9 @@ export class FlowStore {
   /** Only the columns named in `patch` change. */
   private patch(table: string, id: string, columns: readonly string[], patch: Row, stamp: boolean): void {
     const keys = columns.filter((c) => patch[c] !== undefined);
-    const sets = keys.map((k) => `${k === 'accept' ? 'accept_json' : k} = ?`);
-    const values = keys.map((k) => (k === 'accept' ? JSON.stringify(patch[k]) : patch[k]) as SQLInputValue);
+    const json = (k: string) => k === 'accept' || k === 'labels';
+    const sets = keys.map((k) => `${json(k) ? `${k}_json` : k} = ?`);
+    const values = keys.map((k) => (json(k) ? JSON.stringify(patch[k]) : typeof patch[k] === 'boolean' ? Number(patch[k]) : patch[k]) as SQLInputValue);
     if (stamp) { sets.push('updated_at = ?'); values.push(Date.now()); }
     if (sets.length) this.db.prepare(`UPDATE ${table} SET ${sets.join(', ')} WHERE id = ?`).run(...values, id);
   }
@@ -142,6 +149,8 @@ export class FlowStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, this.nextNumber('items', input.project_id), input.project_id, input.title,
       JSON.stringify(input.accept ?? []), input.session_id ?? null, input.task_id ?? null, input.train_id ?? null,
       input.status ?? 'todo', now, now, now);
+    const { priority, priority_by, source, issue_number, issue_url, issue_author, labels, external, confirmed_at } = input;
+    this.patch('items', id, ITEM_COLUMNS, { priority, priority_by, source, issue_number, issue_url, issue_author, labels, external, confirmed_at }, false);
     return this.getItem(id)!;
   }
 
@@ -150,6 +159,12 @@ export class FlowStore {
       : { closed_at: patch.status === 'done' || patch.status === 'cancelled' ? Date.now() : null, ...patch };
     this.patch('items', id, ITEM_COLUMNS, closed as Row, true);
     return this.getItem(id);
+  }
+
+  /** Issues imported before the pool kept their numbers. Who wrote them is not known until the next look. */
+  adoptIssues(): void {
+    this.db.exec(`UPDATE items SET source = 'issue', external = 1, issue_number = (SELECT github_issue_num FROM tasks WHERE tasks.id = items.task_id)
+      WHERE issue_number IS NULL AND task_id IN (SELECT id FROM tasks WHERE github_issue_num IS NOT NULL)`);
   }
 
   /** Looking at an item is not news about it, so updated_at stays. */
@@ -216,6 +231,18 @@ export class FlowStore {
     return this.getRun(id);
   }
 
+  // ---- What is remembered about a project ----
+
+  getState<T>(projectId: string, key: string): T | null {
+    const row = this.rows<{ value_json: string }>('SELECT value_json FROM project_state WHERE project_id = ? AND key = ?', [projectId, key])[0];
+    return row ? JSON.parse(row.value_json) as T : null;
+  }
+
+  setState(projectId: string, key: string, value: unknown): void {
+    this.db.prepare(`INSERT INTO project_state VALUES (?, ?, ?, ?) ON CONFLICT(project_id, key)
+      DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`).run(projectId, key, JSON.stringify(value), Date.now());
+  }
+
   // ---- Engine state ----
 
   /** The pipeline a lane or train started with; later edits apply to new ones only. */
@@ -240,7 +267,7 @@ export class FlowStore {
   }
 
   deleteProject(projectId: string): void {
-    for (const table of ['items', 'pull_requests', 'runs', 'pipelines']) {
+    for (const table of ['items', 'pull_requests', 'runs', 'pipelines', 'project_state']) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
     }
   }

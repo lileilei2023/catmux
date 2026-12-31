@@ -738,7 +738,7 @@ export class FlowEngine {
   /** Requirements split out of a message: record them, group them, start. */
   register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[] } {
     const made = new Map(planned.map((x) => {
-      const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id });
+      const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id, source: 'chat' });
       this.ctx.sse.broadcast({ type: 'item', data: item });
       return [x, item] as const;
     }));
@@ -1019,6 +1019,7 @@ export class FlowEngine {
 
   /** Records from before items, pull requests and block positions existed. */
   private migrate(): void {
+    this.store.adoptIssues();
     for (const task of this.db.listTasks()) {
       this.ensureItems(task);
       if (task.block_index == null && task.worktree_path && ['interrupted', 'frozen'].includes(task.status)) {

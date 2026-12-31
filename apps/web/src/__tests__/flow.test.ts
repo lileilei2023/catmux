@@ -10,11 +10,13 @@ import { buildProjectTree, projectBadge } from '../utils/projects';
 import { groupSteps, joinSubagents } from '../utils/steps';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
 import { buildTimeline, buildTrainTimeline } from '../utils/timeline';
+import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
   id: `i${number}`, number, project_id: 'p', title: `t${number}`, accept: [], session_id: 's', task_id: null, train_id: null, status: 'doing',
-  note: null, verify: null, commit_sha: null, seen_at: 0, created_at: 100, updated_at: number, closed_at: null, ...extra,
+  note: null, verify: null, commit_sha: null, seen_at: 0, created_at: 100, updated_at: number, closed_at: null,
+  priority: 'P2', priority_by: 'default', source: 'manual', issue_number: null, issue_url: null, issue_author: null, labels: [], external: false, confirmed_at: null, ...extra,
 });
 const entry = (it: Item, group: HomeEntry['group'], needs: NeedsYouItem[] = []): HomeEntry => ({ item: it, group, step: '', unseen: false, needs_you: needs });
 const need = (id: string, payload: Record<string, unknown>, extra: Partial<NeedsYouItem> = {}): NeedsYouItem => ({
@@ -170,6 +172,16 @@ describe('calling the user back', () => {
   it('knows no context size when the server does not send one', () => {
     expect(contextTokens(session())).toBeNull();
     expect(contextTokens({ ...session(), context_tokens: 210_000 } as Session)).toBe(210_000);
+  });
+});
+
+describe('the pool', () => {
+  it('lists the urgent first and filters by priority and source', () => {
+    const list = [item(1), item(2, { priority: 'P0', source: 'chat' }), item(3, { priority: 'P00', source: 'issue' }), item(4, { priority: 'P0', created_at: 50 })].map(x => entry(x, 'active'));
+    expect(ids(filterPool(list, { priority: null, source: null }))).toEqual(['i3', 'i4', 'i2', 'i1']);
+    expect(ids(filterPool(list, { priority: 'P0', source: null }))).toEqual(['i4', 'i2']);
+    expect(ids(filterPool(list, { priority: 'P0', source: 'chat' }))).toEqual(['i2']);
+    expect(ids(filterPool(list, { priority: 'P1', source: null }))).toEqual([]);
   });
 });
 

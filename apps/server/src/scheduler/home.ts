@@ -1,6 +1,6 @@
 // What the home page says about each requirement, worked out from the records.
 
-import { blockLabel, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
+import { blockLabel, isTrustedItem, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
 
 const LANE_STEP: Record<string, string> = {
@@ -15,7 +15,8 @@ function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | 
   if (item.status === 'done') return train?.released_at ? '已发布' : '已完成';
   if (item.status === 'cancelled') return item.note ?? '已取消';
   if (item.status === 'blocked') return item.note ?? '停下了';
-  if (item.status === 'todo') return task?.block_index != null ? '排队中' : '还没开始';
+  if (item.status === 'todo' && task?.block_index != null) return '排队中';
+  if (item.status === 'todo') return isTrustedItem(item, e.project(item.project_id).config) ? '还没开始' : '外部的人提的，等你确认';
   if (item.status === 'ready') {
     if (train && !e.trainOver(train)) {
       const others = e.pendingLanes(train).length;

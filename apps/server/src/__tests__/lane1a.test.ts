@@ -83,6 +83,7 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         'needs_you',
         'outbox',
         'pipelines',
+        'project_state',
         'projects',
         'pull_requests',
         'remote_hosts',

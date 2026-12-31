@@ -2,18 +2,20 @@
 
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { BLOCK_INFO, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PlannedItem } from '@relay/shared';
+import { BLOCK_INFO, PRIORITIES, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PlannedItem, type PoolState, type Priority } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest } from '../scheduler/finish.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
+import { inPool, lastSync, syncIssues } from '../scheduler/issues.js';
 import { TaskAdmissionError } from '../scheduler/index.js';
 import type { RouteContext } from './context.js';
 
 const MAX_DIFF = 1_000_000;
 
+const isPriority = (x: unknown): x is Priority => PRIORITIES.includes(x as Priority);
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
 
 function draftOf(body: unknown): PipelineDraft | null {
@@ -70,24 +72,29 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     return item;
   });
 
-  app.post<{ Body: { project_id?: string; title?: string; accept?: unknown } }>('/api/items', async (req, reply) => {
-    const { project_id, title, accept } = req.body ?? {};
+  app.post<{ Body: { project_id?: string; title?: string; accept?: unknown; source?: unknown; priority?: unknown } }>('/api/items', async (req, reply) => {
+    const { project_id, title, accept, source, priority } = req.body ?? {};
     if (!project_id || !db.getProject(project_id)) return missing(reply, '项目');
     if (typeof title !== 'string' || !title.trim() || (accept !== undefined && !strings(accept))) return reply.code(400).send({ error: '请填写标题' });
-    const item = store.createItem({ project_id, title: title.trim().slice(0, 200), accept: strings(accept) ? accept.map((x) => x.trim()).filter(Boolean) : [] });
+    if (priority !== undefined && !isPriority(priority)) return reply.code(400).send({ error: '优先级只能是 P00、P0、P1、P2' });
+    const item = store.createItem({ project_id, title: title.trim().slice(0, 200), source: source === 'chat' ? 'chat' : 'manual',
+      ...(priority ? { priority, priority_by: 'user' as const } : {}), accept: strings(accept) ? accept.map((x) => x.trim()).filter(Boolean) : [] });
     ctx.sse.broadcast({ type: 'item', data: item });
     return reply.code(201).send(item);
   });
 
-  app.patch<{ Params: { id: string }; Body: { title?: unknown; accept?: unknown; status?: unknown } }>('/api/items/:id', async (req, reply) => {
+  app.patch<{ Params: { id: string }; Body: { title?: unknown; accept?: unknown; status?: unknown; priority?: unknown; confirmed?: unknown } }>('/api/items/:id', async (req, reply) => {
     const item = store.getItem(req.params.id);
     if (!item) return missing(reply, '事项');
-    const { title, accept, status } = req.body ?? {};
+    const { title, accept, status, priority, confirmed } = req.body ?? {};
+    if (priority !== undefined && !isPriority(priority)) return reply.code(400).send({ error: '优先级只能是 P00、P0、P1、P2' });
+    if ((priority !== undefined || confirmed) && !inPool(engine, item)) return reply.code(409).send({ error: '已经开始了，不能再改优先级或确认' });
     if ((title !== undefined && (typeof title !== 'string' || !title.trim())) || (accept !== undefined && !strings(accept)) ||
         (status !== undefined && status !== 'cancelled' && status !== 'todo')) return reply.code(400).send({ error: '标题、验收标准或状态不对' });
     if (status && (item.status === 'ready' || item.status === 'done')) return reply.code(409).send({ error: '已经上车或完成，不能取消' });
     if (status === 'todo' && item.status === 'doing') return reply.code(409).send({ error: '正在做，请先取消' });
     const patch: Partial<Item> = {
+      ...(isPriority(priority) ? { priority, priority_by: 'user' as const } : {}), ...(confirmed === true && item.external ? { confirmed_at: Date.now() } : {}),
       ...(typeof title === 'string' ? { title: title.trim().slice(0, 200) } : {}), ...(strings(accept) ? { accept } : {}),
       ...(status === 'cancelled' ? { status, note: '你取消了' } : status === 'todo' ? { status, task_id: null, train_id: null, note: null, verify: null, commit_sha: null } : {}),
     };
@@ -102,6 +109,20 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
       } else void engine.kickLane(lane.id);
     }
     return next;
+  });
+
+  // ---- The pool ----
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/pool', async (req, reply): Promise<PoolState | undefined> => {
+    if (!db.getProject(req.params.id)) return missing(reply, '项目');
+    return { sync: lastSync(engine, req.params.id) };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/projects/:id/sync-issues', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    const result = await syncIssues(engine, project);
+    return result.error ? reply.code(502).send({ error: result.error }) : result;
   });
 
   app.post<{ Body: { ids?: unknown; session_id?: string } }>('/api/items/start', async (req, reply) => {

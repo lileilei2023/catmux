@@ -29,6 +29,9 @@ function Form({ project }: { project: Project }) {
   const [commands, setCommands] = useState(() => commandsOf(project));
   const [lanes, setLanes] = useState(String(project.config.maxLanes ?? 3));
   const [prefixes, setPrefixes] = useState((project.config.allowedBashPrefixes ?? []).join(', '));
+  const [sync, setSync] = useState(project.config.issueSync ?? false);
+  const [minutes, setMinutes] = useState(String(project.config.issueSyncMinutes ?? 10));
+  const [authors, setAuthors] = useState((project.config.trustedIssueAuthors ?? []).join(', '));
   const [pipelines, setPipelines] = useState<Pipeline[]>([]);
   const [looked, setLooked] = useState<'looking' | 'found' | 'none' | { error: string }>('looking');
   const [saving, setSaving] = useState(false);
@@ -58,6 +61,8 @@ function Form({ project }: { project: Project }) {
         ...Object.fromEntries(COMMANDS.map(({ key }) => [key, commands[key].trim()])),
         maxLanes: Math.min(8, Math.max(1, Math.round(Number(lanes)) || 3)),
         allowedBashPrefixes: prefixes.split(/[\n,，]/).map(x => x.trim()).filter(Boolean),
+        issueSync: sync, issueSyncMinutes: Math.min(1440, Math.max(1, Math.round(Number(minutes)) || 10)),
+        trustedIssueAuthors: authors.split(/[\s,，]+/).map(x => x.replace(/^@/, '')).filter(Boolean),
         commandsReviewed: true,
       },
     });
@@ -89,6 +94,15 @@ function Form({ project }: { project: Project }) {
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane
         <input type="number" min={1} max={8} value={lanes} onChange={e => setLanes(e.target.value)} /></label>
+    </section>
+    <section>
+      <h3>GitHub Issue</h3>
+      <label className="option"><input type="checkbox" checked={sync} onChange={e => setSync(e.target.checked)} /><span>自动同步到需求池</span></label>
+      {sync && <label className="field">每隔几分钟看一次<input type="number" min={1} max={1440} value={minutes} onChange={e => setMinutes(e.target.value)} /></label>}
+      <p className="small">只读取，不花 token。标签 P00、P0、P1、P2 对应优先级，没有标签的算 P2。</p>
+      <label className="field">信任名单（仓库成员之外）
+        <input type="text" spellCheck={false} value={authors} placeholder="GitHub 用户名，用逗号分开" onChange={e => setAuthors(e.target.value)} /></label>
+      <p className="small">其他人提的 Issue 只进需求池，要你确认后才会按优先级处理。</p>
     </section>
     <section>
       <h3>项目</h3>
