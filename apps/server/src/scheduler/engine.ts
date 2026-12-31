@@ -497,6 +497,8 @@ export class FlowEngine {
         this.settleCards({ taskId });
         if (!out.advanced) this.setTask(taskId, { block_index: at + 1 });
         else if (now.train_id) void this.kickTrain(now.train_id);
+        // A slot for building is free: a lane that waited for one can start.
+        if (block.kind === 'develop' && now.session_id) void this.flush(now.session_id);
         continue;
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
@@ -791,7 +793,8 @@ export class FlowEngine {
       const alike = more.express ? [] : current.filter((x) => !x.context?.express && this.builtByCodex(x) === ((lane.agent ?? usual) === 'codex'));
       // The same lane name while that lane is still being built means "add it there".
       const joins = alike.find((x) => x.lane_key === lane.key && this.store.outbox(x.id)?.kind !== 'text')
-        ?? (room <= 0 ? alike.find((x) => x.context?.files?.some((f) => lane.files.includes(f))) ?? alike[0] : undefined);
+        // Past the limit only related work is added to a running lane; the rest waits for a free slot in flush.
+        ?? (room <= 0 ? alike.find((x) => x.context?.files?.some((f) => lane.files.includes(f))) : undefined);
       if (joins) {
         for (const x of items) this.setItem(x.id, { task_id: joins.id, train_id: joins.train_id, status: 'doing' });
         if (more.issueNumbers?.length || more.detail) {
@@ -867,7 +870,12 @@ export class FlowEngine {
         return;
       }
       const early = new Set(mine.filter((x) => this.blockOf(x)?.kind === 'prepare').map((x) => x.batch_id));
-      const lanes = waiting.filter((x) => !early.has(x.batch_id) || this.store.outbox(x.id)!.kind === 'text');
+      // At most maxLanes lanes are built at once; a lane that has not started yet waits for one to finish.
+      const fresh = (x: Task) => { const box = this.store.outbox(x.id); return box?.kind === 'brief' && !box.items; };
+      const busy = mine.filter((x) => !this.usesCodex(x) && this.blockOf(x)?.kind === 'develop' && !fresh(x)).length;
+      let room = Math.max(1, this.project(session.project_id).config.maxLanes ?? DEFAULT_MAX_LANES) - busy;
+      const lanes = waiting.filter((x) => !early.has(x.batch_id) || this.store.outbox(x.id)!.kind === 'text')
+        .filter((x) => !fresh(x) || room-- > 0);
       if (!lanes.length) return;
       this.justSent.set(sessionId, Date.now());
       try {

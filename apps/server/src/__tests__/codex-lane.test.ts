@@ -114,7 +114,9 @@ it('reads who builds a lane from the plan and never mixes builders to save a lan
   expect(read([item('甲', 'A', 'Codex'), item('乙', 'B', 'gemini')]).map((x) => x.agent)).toEqual(['codex', undefined]);
   // One lane, one builder: the first that is named counts for all of it.
   expect(planLanes(read([item('甲'), item('乙', 'A', 'codex')]), 3)).toMatchObject([{ key: 'A', agent: 'codex', items: [{}, {}] }]);
-  expect(planLanes(read([item('甲'), item('乙', 'B', 'codex'), item('丙', 'C'), item('丁', 'D', 'codex')]), 1).map((x) => [x.key, x.agent, x.items.length]))
+  // Past the limit, work that shares files joins a lane of its own builder, never one of the other.
+  const files = (x: object, ...f: string[]) => ({ ...x, files: f });
+  expect(planLanes(read([files(item('甲'), 'a'), files(item('乙', 'B', 'codex'), 'b'), files(item('丙', 'C'), 'a', 'b'), files(item('丁', 'D', 'codex'), 'a', 'b')]), 1).map((x) => [x.key, x.agent, x.items.length]))
     .toEqual([['A', undefined, 2], ['B', 'codex', 2]]);
 });
 
