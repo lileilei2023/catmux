@@ -42,6 +42,7 @@ export {
   DEFAULT_MAX_FILE_BYTES,
   isProtectedName,
   isSafeRelativePath,
+  readBytesSafe,
   readFileSafe,
   getGitChanges,
   getGitDiff,

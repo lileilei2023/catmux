@@ -43,6 +43,9 @@ export interface DirectoryPreview {
   truncated: boolean;
 }
 
+/** Whose folder a file is in: a chat may work in a worktree of its own. */
+export type FileScope = 'sessions' | 'projects';
+
 export class RelayApiClient {
   async previewDirectories(
     request: Omit<CreateRemoteHostRequest, 'name'> & { path: string }, signal: AbortSignal,
@@ -291,9 +294,9 @@ export class RelayApiClient {
     return { ok: res.ok ?? true, id: res.id ?? artifactId };
   }
 
-  async readSessionFile(sessionId: string, filePath: string): Promise<ReadFileResponse> {
+  async readFile(scope: FileScope, id: string, filePath: string, root?: 'main'): Promise<ReadFileResponse> {
     return requestJson<ReadFileResponse>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(filePath)}`,
+      `/api/${scope}/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}${root ? `&root=${root}` : ''}`,
     );
   }
 

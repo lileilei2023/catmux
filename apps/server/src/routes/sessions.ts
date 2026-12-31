@@ -45,7 +45,7 @@ import {
   getGitDiff,
   isProtectedName,
   isSafeRelativePath,
-  readFileSafe,
+  readBytesSafe,
 } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import {
@@ -301,6 +301,41 @@ function normalizeRemoteWorkspacePath(
     }
   }
   return normalized;
+}
+
+const PICTURE_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
+/** Text that the preview shows rendered. */
+const RENDERED_RE = /\.(html?|md|markdown|svg)$/i;
+const MAX_RAW_BYTES = 10 * 1024 * 1024;
+
+const RAW_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.map': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.avif': 'image/avif', '.bmp': 'image/bmp', '.ico': 'image/x-icon', '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.wasm': 'application/wasm',
+};
+
+/**
+ * A file of the workspace is not trusted. "sandbox" without allow-same-origin gives it an origin
+ * of its own, in a new tab as well, so it can neither read nor change anything in Relay. From
+ * this server it may load files below its own root only; the web stays open for CDNs.
+ */
+const previewPolicy = (root: string) => [
+  'sandbox allow-scripts allow-popups',
+  `default-src ${root} https: data: blob: 'unsafe-inline' 'unsafe-eval'`,
+  "connect-src https: wss: data: blob:",
+  "form-action 'none'",
+].join('; ');
+
+function fileError(err: unknown): { status: number; message: string } {
+  const message = err instanceof Error ? err.message : 'Unable to read file';
+  if (err instanceof WorkspacePathError) return { status: err.statusCode, message };
+  if (message.startsWith('File not found:') || message.startsWith('Remote host not found:')) return { status: 404, message };
+  return { status: message.startsWith('Not a regular file:') ? 400 : 403, message };
 }
 
 const branchLabel = (state: GitState) => state.branch ?? (state.detached ? 'HEAD' : undefined);
@@ -1610,6 +1645,29 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     },
   );
 
+  /** Up to maxBytes + 1 bytes of a file on whichever machine holds the workspace, after every path check. */
+  async function readWorkspaceFile(
+    place: { cwd: string; remote_host_id?: string | null }, requested: string, maxBytes: number,
+  ): Promise<{ path: string; bytes: Buffer }> {
+    if (!place.remote_host_id) {
+      const { relPath } = normalizeWorkspacePath(place.cwd, requested);
+      return { path: relPath, bytes: readBytesSafe(place.cwd, relPath, maxBytes) };
+    }
+    const host = ctx.db.getRemoteHost(place.remote_host_id);
+    if (!host) throw new Error(`Remote host not found: ${place.remote_host_id}`);
+    const relPath = normalizeRemoteWorkspacePath(place.cwd, requested, { checkProtected: true });
+    const parts = relPath.split('/');
+    const guards = parts.map((_, i) => 'test ! -L ' + shellQuote('./' + parts.slice(0, i + 1).join('/'))).join(' && ');
+    const quotedPath = shellQuote('./' + relPath);
+    const res = await execRemoteCommand(
+      host,
+      `cd ${shellQuoteRemotePath(place.cwd)} && ${guards} && test -f ${quotedPath} && head -c ${maxBytes + 1} < ${quotedPath}`,
+      { ...ctx.remoteSshOpts, timeoutMs: 30_000 },
+    );
+    if (res.exitCode !== 0) throw new Error(`File not found: "${relPath}"`);
+    return { path: relPath, bytes: res.stdoutBuffer };
+  }
+
   for (const scope of ['projects', 'sessions'] as const) {
     // An absolute path from the chat may point at either the worktree or the main checkout.
     const workspace = (id: string, file?: unknown) => {
@@ -1618,6 +1676,11 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       if (!session) return null;
       const work = ctx.withWorkRoot(session);
       return typeof file === 'string' && file.startsWith('/') && !file.startsWith(work.cwd + '/') ? session : work;
+    };
+    const checkout = (id: string, root: 'work' | 'main') => {
+      if (scope === 'projects') return ctx.db.getProject(id);
+      const session = ctx.db.getSession(id);
+      return session && root === 'work' ? ctx.withWorkRoot(session) : session;
     };
     app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
       `/api/${scope}/:id/tree`, async (req, reply) => {
@@ -1661,10 +1724,10 @@ with os.scandir(fd) as it:
       },
     );
 
-    app.get<{ Params: { id: string }; Querystring: { path?: string } }>(
+    app.get<{ Params: { id: string }; Querystring: { path?: string; root?: string } }>(
       `/api/${scope}/:id/file`,
       async (req, reply): Promise<ReadFileResponse | undefined> => {
-        const session = workspace(req.params.id, req.query.path);
+        const session = req.query.root === 'main' ? checkout(req.params.id, 'main') : workspace(req.params.id, req.query.path);
         if (!session) {
           reply.code(404).send({ error: 'Session not found' });
           return;
@@ -1676,84 +1739,56 @@ with os.scandir(fd) as it:
           return;
         }
 
-        if (session.remote_host_id) {
-          const remoteHost = ctx.db.getRemoteHost(session.remote_host_id);
-          if (!remoteHost) {
-            reply.code(404).send({ error: `Remote host not found: ${session.remote_host_id}` });
-            return;
-          }
-          let relPath: string;
-          try {
-            relPath = normalizeRemoteWorkspacePath(session.cwd, requestedPath, {
-              checkProtected: true,
-            });
-          } catch (err) {
-            if (err instanceof WorkspacePathError) {
-              reply.code(err.statusCode).send({ error: err.message });
-              return;
-            }
-            throw err;
-          }
-          const quotedCwd = shellQuoteRemotePath(session.cwd);
-          const parts = relPath.split('/');
-          const guards = parts.map((_, i) => 'test ! -L ' + shellQuote('./' + parts.slice(0, i + 1).join('/'))).join(' && ');
-          const quotedPath = shellQuote('./' + relPath);
-          const maxBytes = DEFAULT_MAX_FILE_BYTES;
-          const readRes = await execRemoteCommand(
-            remoteHost,
-            `cd ${quotedCwd} && ${guards} && test -f ${quotedPath} && head -c ${maxBytes + 1} < ${quotedPath}`,
-            ctx.remoteSshOpts,
-          );
-          if (readRes.exitCode !== 0) {
-            reply.code(404).send({ error: `File not found: "${relPath}"` });
-            return;
-          }
-          if (readRes.stdoutBuffer.includes(0)) {
-            reply.code(400).send({ error: `Binary file cannot be read as UTF-8 text: "${relPath}"` });
-            return;
-          }
-          const truncated = readRes.stdoutBuffer.length > maxBytes;
-          const finalBuf = truncated
-            ? readRes.stdoutBuffer.subarray(0, maxBytes)
-            : readRes.stdoutBuffer;
+        try {
+          const picture = PICTURE_RE.test(requestedPath.trim());
+          // Of a picture one byte is enough to know that it is there and may be read.
+          const { path: relPath, bytes } = await readWorkspaceFile(session, requestedPath, picture ? 1 : DEFAULT_MAX_FILE_BYTES);
+          const root = checkout(req.params.id, 'work')?.cwd === session.cwd ? 'work' : 'main';
+          const raw_url = `/api/${scope}/${encodeURIComponent(req.params.id)}/raw/${root}/${relPath.split('/').map(encodeURIComponent).join('/')}`;
+          if (picture) return { path: relPath, content: '', raw_url };
+          if (bytes.includes(0)) throw new WorkspacePathError(`Binary file cannot be read as UTF-8 text: "${relPath}"`, 400);
+          const truncated = bytes.length > DEFAULT_MAX_FILE_BYTES;
           return {
             path: relPath,
-            content: finalBuf.toString('utf8'),
+            content: (truncated ? bytes.subarray(0, DEFAULT_MAX_FILE_BYTES) : bytes).toString('utf8'),
             ...(truncated ? { truncated: true } : {}),
-          };
-        }
-
-        try {
-          const { relPath } = normalizeWorkspacePath(session.cwd, requestedPath);
-          const res = readFileSafe(session.cwd, relPath);
-          return {
-            path: res.path,
-            content: res.content,
-            ...(res.truncated ? { truncated: true } : {}),
+            ...(RENDERED_RE.test(relPath) ? { raw_url } : {}),
           };
         } catch (err) {
-          if (err instanceof WorkspacePathError) {
-            reply.code(err.statusCode).send({ error: err.message });
-            return;
-          }
-          const message = err instanceof Error ? err.message : 'Unable to read file';
-          if (message.startsWith('File not found:')) {
-            reply.code(404).send({ error: message });
-            return;
-          }
-          if (
-            message.startsWith('Not a regular file:') ||
-            message.startsWith('Binary file')
-          ) {
-            reply.code(400).send({ error: message });
-            return;
-          }
-          reply.code(403).send({ error: message });
+          const { status, message } = fileError(err);
+          reply.code(status).send({ error: message });
           return;
         }
       },
     );
 
+    // A file as it is, at a path of its own, so that a page finds its styles, scripts and pictures beside it.
+    app.get<{ Params: { id: string; root: string; '*': string } }>(
+      `/api/${scope}/:id/raw/:root/*`,
+      async (req, reply) => {
+        const { id, root } = req.params;
+        const place = root === 'work' || root === 'main' ? checkout(id, root) : null;
+        if (!place) return reply.code(404).send({ error: 'Session not found' });
+        const host = /^[\w.-]+(:\d+)?$/.test(req.headers.host ?? '') ? req.headers.host! : `127.0.0.1:${ctx.port}`;
+        reply.headers({
+          'Content-Security-Policy': previewPolicy(`http://${host}/api/${scope}/${encodeURIComponent(id)}/raw/${root}/`),
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
+          Vary: 'Origin',
+        });
+        try {
+          const { path: relPath, bytes } = await readWorkspaceFile(place, req.params['*'], MAX_RAW_BYTES);
+          if (bytes.length > MAX_RAW_BYTES) return reply.code(413).send({ error: '文件超过 10 MB，无法预览' });
+          // Module scripts, their style sheets and fonts are always asked for with CORS; app.ts lets nothing else through.
+          if (req.headers.origin === 'null') reply.header('Access-Control-Allow-Origin', 'null');
+          return reply.type(RAW_TYPES[path.posix.extname(relPath).toLowerCase()] ?? 'application/octet-stream').send(bytes);
+        } catch (err) {
+          const { status, message } = fileError(err);
+          return reply.code(status).send({ error: message });
+        }
+      },
+    );
   }
 
   app.get<{ Params: { id: string }; Querystring: { screen?: string } }>(

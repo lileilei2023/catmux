@@ -95,7 +95,8 @@ export interface Run {
 }
 
 export interface RunLogEntry {
-  kind: 'text' | 'tool' | 'result' | 'output';
+  /** "task" is what the subagent was told, "note" something that happened around it, such as a compaction. */
+  kind: 'text' | 'task' | 'note' | 'tool' | 'result' | 'output';
   text: string;
   /** Tool name for kind "tool". */
   name?: string;

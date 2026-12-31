@@ -38,7 +38,7 @@ import type {
   UpdateSessionRequest,
   FlowMode,
 } from '@relay/shared';
-import { apiClient, type SseConnectionState } from '../api/client';
+import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { onceStore } from '../utils/attention';
@@ -61,6 +61,10 @@ export interface FilePreviewModalData {
   path: string;
   content: string;
   truncated?: boolean;
+  raw_url?: string;
+  /** Where it was opened from; links inside it lead to files of the same place. */
+  scope: FileScope;
+  id: string;
 }
 
 export interface PromptDialogState {
@@ -215,7 +219,7 @@ interface RelayContextValue {
   createArtifact: (sessionId: string, req: CreateArtifactRequest) => Promise<Artifact | null>;
   updateArtifact: (artifactId: number, req: UpdateArtifactRequest) => Promise<Artifact | null>;
   deleteArtifact: (sessionId: string, artifactId: number) => Promise<boolean>;
-  openFilePreview: (sessionId: string, path: string) => Promise<void>;
+  openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main') => Promise<void>;
 }
 
 const RelayContext = createContext<RelayContextValue | null>(null);
@@ -1349,10 +1353,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   );
 
   const openFilePreview = useCallback(
-    async (sessionId: string, path: string) => {
+    async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main') => {
       try {
-        const res = await apiClient.readSessionFile(sessionId, path);
-        setFilePreview({ path: res.path, content: res.content, truncated: res.truncated });
+        setFilePreview({ ...await apiClient.readFile(scope, id, path, root), scope, id });
       } catch (err) {
         showToast(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
       }

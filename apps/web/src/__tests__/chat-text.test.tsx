@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@relay/shared';
-import { MarkdownBlock } from '../components/MarkdownBlock';
+import { MarkdownBlock, MarkdownLine } from '../components/MarkdownBlock';
+import { linkedPath, previewKind, siblingUrl } from '../utils/preview';
 import { splitRow } from '../utils/markdown';
 import { describeTool, groupSteps, summarizeSteps } from '../utils/steps';
 
@@ -45,10 +46,43 @@ describe('rich text of a reply', () => {
     expect(html('[点](javascript:alert(1))')).not.toContain('href');
     expect(html('<img src=x onerror=alert(1)>')).not.toContain('<img');
   });
+  it('puts one line into a button, marks kept and links as text', () => {
+    expect(renderToStaticMarkup(<MarkdownLine text="## **好** `a` [文档](https://a.example)" />)).toBe('<strong>好</strong> <code>a</code> <span>文档</span>');
+  });
   it('is quick with text made to be slow', () => {
     const t = performance.now();
     html('**'.repeat(4000)); html('*a '.repeat(4000)); html('|'.repeat(8000) + '\n' + '|-'.repeat(4000)); html('[' .repeat(4000)); html('`a'.repeat(4000));
     expect(performance.now() - t).toBeLessThan(3000);
+  });
+});
+
+describe('preview of a file', () => {
+  const files = { image: (src: string) => (src === 'a.png' ? '/raw/a.png' : null), link: (to: string) => (to === 'b.md' ? () => {} : null) };
+  const file = (text: string) => renderToStaticMarkup(<MarkdownBlock text={text} files={files} />).replace(/<\/?span>/g, '');
+  it('knows what it can show', () => {
+    expect(['a/README.md', 'x.HTML', 'p.svg', 'p.JPG', 'a.ts', 'md'].map(previewKind)).toEqual(['markdown', 'page', 'image', 'image', 'source', 'source']);
+  });
+  it('follows links to files around it and never out of the workspace', () => {
+    expect(linkedPath('docs/guide.md', '../site/a%20b.html?x#y')).toBe('site/a b.html');
+    expect(linkedPath('docs/guide.md', './install.md')).toBe('docs/install.md');
+    expect(linkedPath('docs/guide.md', '/README.md')).toBe('README.md');
+    for (const bad of ['../../etc/passwd', '%2e%2e/%2e%2e/x', '#here', 'javascript:alert(1)', 'data:text/html,x', '//evil.example/x', 'file:///etc/passwd', '%ff', 'a\\b']) {
+      expect(linkedPath('docs/guide.md', bad), bad).toBeNull();
+    }
+    expect(siblingUrl('/api/sessions/s1/raw/main/docs/guide.md', 'a b/#1.png')).toBe('/api/sessions/s1/raw/main/a%20b/%231.png');
+  });
+  it('shows pictures of the workspace, and makes no request for others', () => {
+    expect(file('![图](a.png)')).toContain('<img src="/raw/a.png" alt="图" loading="lazy"/>');
+    expect(file('![外](https://x.example/a.png)')).toContain('<a href="https://x.example/a.png" target="_blank" rel="noopener noreferrer">外</a>');
+    expect(file('![x](javascript:alert(1))')).toBe('<div class="md"><p>x</p></div>');
+    expect(file('[![徽章](https://x.example/b.svg)](https://x.example)')).toBe('<div class="md"><p><a href="https://x.example" target="_blank" rel="noopener noreferrer">徽章</a></p></div>');
+    expect(html('![图](a.png)')).toBe('<div class="md"><p>图</p></div>');
+  });
+  it('turns links to files into buttons, and only those', () => {
+    expect(file('[装](b.md)')).toContain('<button type="button" class="md-filelink" title="b.md">装</button>');
+    expect(file('[坏](c.md) [坏](javascript:alert(1))')).toBe('<div class="md"><p>坏 坏</p></div>');
+    expect(html('[装](b.md)')).toBe('<div class="md"><p>装</p></div>');
+    expect(file('<script>alert(1)</script> 好！')).not.toContain('<script');
   });
 });
 

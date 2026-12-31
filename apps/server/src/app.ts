@@ -75,6 +75,16 @@ export function isAllowedOrigin(originHeader: string | undefined): boolean {
   return ALLOWED_ORIGIN_RE.test(originHeader.trim());
 }
 
+/**
+ * A previewed page has the origin "null". Browsers ask for module scripts, style sheets with
+ * "crossorigin" and fonts with that origin; those load, and nothing else does. The page cannot
+ * pretend: Sec-Fetch-Dest is set by the browser, and for fetch() it is "empty".
+ */
+function isPreviewAsset(req: { method: string; url: string; headers: Record<string, string | string[] | undefined> }): boolean {
+  return req.method === 'GET' && req.headers.origin === 'null' && /^\/api\/(?:sessions|projects)\/[^/?]+\/raw\//.test(req.url)
+    && ['script', 'style', 'font'].includes(String(req.headers['sec-fetch-dest']));
+}
+
 function resolveWebDistDir(): string | null {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -237,7 +247,7 @@ export async function createRelayApp(
       return reply.code(403).send({ error: 'Forbidden host: only 127.0.0.1 and localhost are allowed' });
     }
     const origin = req.headers.origin;
-    if (typeof origin === 'string' && !isAllowedOrigin(origin)) {
+    if (typeof origin === 'string' && !isAllowedOrigin(origin) && !isPreviewAsset(req)) {
       return reply.code(403).send({
         error: 'Forbidden origin: only http://127.0.0.1:* and http://localhost:* are allowed',
       });

@@ -280,8 +280,11 @@ export interface SessionDiffResponse {
 
 export interface ReadFileResponse {
   path: string;
+  /** Empty for pictures, which are shown from raw_url. */
   content: string;
   truncated?: boolean;
+  /** Where a page, a picture or a Markdown file is served as it is, for the preview. */
+  raw_url?: string;
 }
 
 export interface ArtifactsListResponse {

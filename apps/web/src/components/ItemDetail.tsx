@@ -11,6 +11,7 @@ import { DiffBlock, GateCheckCard } from './Inspector';
 import { Icon } from './Icon';
 import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { NeedCard, StuckLane } from './NeedCard';
+import { MarkdownLine } from './MarkdownBlock';
 import { RUN_STATUS, RunMeta, runTitle } from './RunView';
 import { needScope } from '../utils/home';
 
@@ -93,15 +94,15 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
 /** Plans, documents and pictures; edited files are in the pull request already. */
 function ArtifactRow({ art }: { art: Artifact }) {
-  const { openFilePreview, showToast } = useRelay();
+  const { openFilePreview } = useRelay();
   const [large, setLarge] = useState(false);
   const name = basename(art.path_or_ref);
   if (IMAGE.test(name)) {
     const url = splitAttachments(art.path_or_ref).files[0]?.url;
     return <li className="product">
-      <button type="button" className="product-main" onClick={async () => {
+      <button type="button" className="product-main" onClick={() => {
         if (url) setLarge(true);
-        else showToast(await copyToClipboard(art.path_or_ref) ? '已复制图片路径' : '复制失败');
+        else void openFilePreview(art.session_id, art.path_or_ref);
       }}>
         {url ? <img src={url} alt="" loading="lazy" /> : <Icon name="Image" size={16} className="blue" />}
         <span className="cut">{art.summary || name}</span>
@@ -154,7 +155,7 @@ function Row({ row }: { row: TimelineRow }) {
       <span className="tl-main">
         <span className="tl-title"><b>{isSubtask(run) ? run.title || '子任务' : runTitle(run)}</b>
           <span className="small">{[isSubtask(run) && '子任务', status.label, !isSubtask(run) && run.ended_at && run.ended_at - run.started_at >= 1000 && formatDuration(run.ended_at - run.started_at)].filter(Boolean).join(' · ')}</span></span>
-        {run.summary && <span className="tl-note">{run.summary}</span>}
+        {run.summary && <span className="tl-note"><MarkdownLine text={run.summary} /></span>}
         {isSubtask(run) && <RunMeta run={run} />}
       </span>
       <time>{formatWhen(row.at)}</time>

@@ -118,22 +118,13 @@ function isInsideRoot(realRoot: string, realTarget: string): boolean {
 }
 
 /**
- * Safely read a UTF-8 text file located within `rootCwd`.
+ * Safely resolve a regular file located within `rootCwd`.
  * Strictly defends against:
  * - Path traversal (`..`, absolute paths, control bytes)
  * - Symlink escape (verifies every symlink target via `fs.realpathSync` stays inside `realpath(rootCwd)`)
  * - Sensitive files (`.env*`, private keys `*.pem`/`*.key`/`id_rsa*`, `.ssh`, `.git`, etc.)
- * - Binary files (NUL byte detection) and oversized reads (`maxBytes` cap)
  */
-export function readFileSafe(
-  rootCwd: string,
-  relPath: string,
-  maxBytes = DEFAULT_MAX_FILE_BYTES,
-): ReadFileResponse {
-  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
-    throw new Error('maxBytes must be a positive number');
-  }
-
+function resolveFileSafe(rootCwd: string, relPath: string): { path: string; realTarget: string; size: number } {
   if (typeof relPath !== 'string' || relPath.length === 0 || relPath.length > 4096) {
     throw new Error('Invalid relative path');
   }
@@ -208,11 +199,19 @@ export function readFileSafe(
   if (!stat.isFile()) {
     throw new Error(`Not a regular file: "${relPath}"`);
   }
+  return { path: normalizedRel, realTarget, size: stat.size };
+}
 
+/** The bytes of a file as they are, one more than `maxBytes` at most. Same path checks as readFileSafe. */
+export function readBytesSafe(rootCwd: string, relPath: string, maxBytes: number): Buffer {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new Error('maxBytes must be a positive number');
+  }
+  const { realTarget, size } = resolveFileSafe(rootCwd, relPath);
   const fd = fs.openSync(realTarget, 'r');
   try {
     const readCap = Math.floor(maxBytes) + 1;
-    const buf = Buffer.allocUnsafe(Math.min(readCap, Math.max(1, stat.size + 1)));
+    const buf = Buffer.allocUnsafe(Math.min(readCap, Math.max(1, size + 1)));
     let totalRead = 0;
     while (totalRead < readCap) {
       const chunk = fs.readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
@@ -220,22 +219,28 @@ export function readFileSafe(
       totalRead += chunk;
       if (totalRead >= buf.length) break;
     }
-
-    const slice = buf.subarray(0, totalRead);
-    if (slice.includes(0)) {
-      throw new Error(`Binary file cannot be read as UTF-8 text: "${relPath}"`);
-    }
-
-    const truncated = totalRead > maxBytes;
-    const finalBuf = truncated ? slice.subarray(0, maxBytes) : slice;
-    return {
-      path: normalizedRel,
-      content: finalBuf.toString('utf8'),
-      truncated,
-    };
+    return buf.subarray(0, totalRead);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Safely read a UTF-8 text file within `rootCwd`; binary files are refused, long ones cut at `maxBytes`. */
+export function readFileSafe(
+  rootCwd: string,
+  relPath: string,
+  maxBytes = DEFAULT_MAX_FILE_BYTES,
+): ReadFileResponse {
+  const slice = readBytesSafe(rootCwd, relPath, maxBytes);
+  if (slice.includes(0)) {
+    throw new Error(`Binary file cannot be read as UTF-8 text: "${relPath}"`);
+  }
+  const truncated = slice.length > maxBytes;
+  return {
+    path: relPath.replace(/\\/g, '/'),
+    content: (truncated ? slice.subarray(0, maxBytes) : slice).toString('utf8'),
+    truncated,
+  };
 }
 
 interface PorcelainEntry {

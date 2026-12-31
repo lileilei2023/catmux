@@ -143,7 +143,7 @@ export function Topbar() {
         title="展开侧栏"
         onClick={() => setSidebarFolded(false)}
       >
-        <Icon name="PanelLeft" size={18} />
+        <Icon name="PanelLeft" size={16} />
       </button>
 
       <h1
@@ -211,7 +211,7 @@ export function Topbar() {
                 openMenuAt(rect.right - 4, rect.bottom + 4, buildSessionQuickMenu());
               }}
             >
-              <Icon name="MoreHorizontal" size={18} />
+              <Icon name="MoreHorizontal" size={16} />
             </button>
             <button
               type="button"
@@ -221,7 +221,7 @@ export function Topbar() {
               title={terminalOpen ? '收起原生终端抽屉' : '展开原生终端抽屉'}
               onClick={() => setTerminalOpen((v) => !v)}
             >
-              <Icon name="Terminal" size={18} />
+              <Icon name="Terminal" size={16} />
             </button>
           </>
         )}
@@ -233,7 +233,7 @@ export function Topbar() {
               title={inspectorHidden ? '展开右侧检视栏' : '收起右侧检视栏'}
               onClick={() => setInspectorHidden((v) => !v)}
             >
-              <Icon name="PanelRight" size={19} />
+              <Icon name="PanelRight" size={16} />
             </button>
         )}
       </div>

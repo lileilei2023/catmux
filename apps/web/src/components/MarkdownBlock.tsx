@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from 'react';
+import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
 import { parseFlowBody } from '@relay/shared';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 import { parseInline, parseMarkdown, type Block, type Inline } from '../utils/markdown';
@@ -7,21 +7,46 @@ import { FlowBlockCard } from './FlowBlockCard';
 interface MarkdownBlockProps {
   text: string;
   onCopy?: (msg: string) => void;
+  /** Given for a file of the workspace: pictures and links in it lead to the files around it. */
+  files?: MarkdownFiles;
+}
+
+export interface MarkdownFiles {
+  /** Where the picture is served, or null when it is not a file of the workspace. */
+  image: (src: string) => string | null;
+  /** Opens a linked file, or null when the target is none. */
+  link: (to: string) => (() => void) | null;
+}
+
+const Files = createContext<MarkdownFiles | null>(null);
+
+function FileLink({ to, children }: { to: string; children: ReactNode }) {
+  const open = useContext(Files)?.link(to);
+  return open ? <button type="button" className="md-filelink" title={to} onClick={open}>{children}</button> : <span>{children}</span>;
+}
+
+/** Only pictures of the workspace are loaded; one from the web stays a link, so that opening a file tells nobody. */
+function Picture({ src, alt, links }: { src: string; alt: string; links: boolean }) {
+  const url = useContext(Files)?.image(src);
+  if (url) return <img src={url} alt={alt} loading="lazy" />;
+  return links && /^https?:\/\//i.test(src) ? <a href={src} target="_blank" rel="noopener noreferrer">{alt || src}</a> : <span>{alt || src}</span>;
 }
 
 const inline = (text: string) => nodes(parseInline(text));
 
-function nodes(list: Inline[]): ReactNode[] {
+function nodes(list: Inline[], links = true): ReactNode[] {
   return list.map((n, i) => {
     switch (n.type) {
       case 'text': return n.text;
       case 'code': return <code key={i}>{n.text}</code>;
-      case 'strong': return <strong key={i}>{nodes(n.children)}</strong>;
-      case 'em': return <em key={i}>{nodes(n.children)}</em>;
-      case 'del': return <del key={i}>{nodes(n.children)}</del>;
-      case 'link': return n.href
-        ? <a key={i} href={n.href} target="_blank" rel="noopener noreferrer">{nodes(n.children)}</a>
-        : <span key={i}>{nodes(n.children)}</span>;
+      case 'strong': return <strong key={i}>{nodes(n.children, links)}</strong>;
+      case 'em': return <em key={i}>{nodes(n.children, links)}</em>;
+      case 'del': return <del key={i}>{nodes(n.children, links)}</del>;
+      case 'link': return n.href && links
+        ? <a key={i} href={n.href} target="_blank" rel="noopener noreferrer">{nodes(n.children, false)}</a>
+        : n.to && links ? <FileLink key={i} to={n.to}>{nodes(n.children, false)}</FileLink>
+        : <span key={i}>{nodes(n.children, links)}</span>;
+      case 'image': return <Picture key={i} src={n.src} alt={n.alt} links={links} />;
     }
   });
 }
@@ -84,8 +109,14 @@ function render(blocks: Block[], onCopy?: (msg: string) => void): ReactNode[] {
 const lines = (list: string[]) => list.map((l, i) => <span key={i}>{i > 0 && <br />}{inline(l)}</span>);
 const cell = (text: string) => lines(text.split(/<br\s*\/?>/i));
 
-/** Markdown of a reply as React elements; HTML in the text stays text, and only http(s) links are links. */
-export const MarkdownBlock = memo(function MarkdownBlock({ text, onCopy }: MarkdownBlockProps) {
+/** Markdown of a reply as React elements; HTML in the text stays text, and only http(s) links are links, unless `files` says where others lead. */
+export const MarkdownBlock = memo(function MarkdownBlock({ text, onCopy, files }: MarkdownBlockProps) {
   const blocks = useMemo(() => parseMarkdown(text), [text]);
-  return <div className="md">{render(blocks, onCopy)}</div>;
+  const body = <div className="md">{render(blocks, onCopy)}</div>;
+  return files ? <Files.Provider value={files}>{body}</Files.Provider> : body;
 });
+
+/** One line of Markdown inside a button or a row, where a link of its own cannot be. */
+export function MarkdownLine({ text }: { text: string }) {
+  return <>{nodes(parseInline(text.replace(/^\s*(?:#{1,6}|>|[-*+])\s+/, '')), false)}</>;
+}
