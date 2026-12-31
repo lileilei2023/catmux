@@ -9,11 +9,16 @@ export interface ClaudeSettingsParts {
   hooks?: HookRoute;
   /** Keeps the plan's limits for Relay. */
   statusLine?: boolean;
+  /** Said either way, so that the chat's switch wins over the user's own default. */
+  fastMode?: boolean;
 }
 
 /** Value for `claude --settings`, or null when there is nothing to set. */
 export function claudeSettingsArg(parts: ClaudeSettingsParts): string | null {
-  const own = parts.hooks ? { hooks: parts.hooks.settings() } : {};
+  const own = {
+    ...(parts.hooks ? { hooks: parts.hooks.settings() } : {}),
+    ...(parts.fastMode === undefined ? {} : { fastMode: parts.fastMode }),
+  };
   const settings = parts.statusLine ? withStatusLine(own) : own;
   return Object.keys(settings).length ? JSON.stringify(settings) : null;
 }

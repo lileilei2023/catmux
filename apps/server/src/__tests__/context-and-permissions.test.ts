@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Options as SdkQueryOptions } from '@anthropic-ai/claude-agent-sdk';
+import { AGENT_MODEL_CATALOG } from '@relay/shared';
 import type {
   Artifact,
   CreateSessionResponse,
@@ -25,6 +26,7 @@ import {
   ApiSdkRunner,
   type ApiSdkQueryFn,
 } from '../runners/api-sdk/index.js';
+import { claudeSettingsArg } from '../runners/claude-settings.js';
 import { buildNativeAgentInvocation } from '../runners/native/index.js';
 import { buildRemoteAgentCliCommand } from '../runners/remote/index.js';
 
@@ -1133,5 +1135,123 @@ describe('BE-Core — 3: DELETE /api/projects/:id and DELETE /api/tasks/:id', ()
       url: `/api/projects/${project.id}`,
     });
     expect(delProjAgain.statusCode).toBe(404);
+  });
+});
+
+// ============================================================================
+// 4. Models
+// ============================================================================
+
+describe('BE-Core — 4: Models', () => {
+  it('starts a model from "more models" under its full id, and keeps the usual ones first', () => {
+    const claude = AGENT_MODEL_CATALOG.filter((m) => m.agent === 'claude');
+    expect(claude.filter((m) => !m.more).map((m) => m.id)).toEqual(['opus', 'fable', 'sonnet', 'haiku']);
+    const picked = claude.find((m) => m.label === 'Opus 5.5')!;
+    expect(picked.more).toBe(true);
+    const { args } = buildNativeAgentInvocation(
+      { sessionId: 's', cwd: '/w', agentCli: 'claude', model: picked.id }, 'new-id',
+    );
+    expect(args).toEqual(['--session-id', 'new-id', '--model', 'claude-opus-5-5']);
+
+    const names = AGENT_MODEL_CATALOG.flatMap((m) => [m.id, ...(m.fullId ? [m.fullId] : [])]);
+    expect(new Set(names).size).toBe(names.length);
+    // A usual model after one of the others could take over as the default of its agent.
+    for (const m of AGENT_MODEL_CATALOG) {
+      expect(AGENT_MODEL_CATALOG.find((x) => x.agent === m.agent)!.more).toBeUndefined();
+    }
+  });
+
+  async function openChat() {
+    const stub = createStubRunner();
+    const handle = await createRelayApp({
+      dbPath: path.join(makeTempDir('relay-switch-db-'), 'relay.sqlite'),
+      runners: { native: stub.runner },
+      seedDefaultProject: false,
+    });
+    handles.push(handle);
+    const project = handle.db.createProject({ name: 'Switch', cwd: makeTempDir('relay-switch-') });
+    const res = await handle.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: { project_id: project.id, agent_cli: 'claude', model: 'opus', effort: 'high', prompt: 'first' },
+    });
+    const { id, claude_session_id: claudeId } = (res.json() as CreateSessionResponse).session!;
+    expect(claudeId).toBeTruthy();
+    const call = (method: 'PATCH' | 'POST', payload: Record<string, unknown>) =>
+      handle.app.inject({ method, url: `/api/sessions/${id}${method === 'POST' ? '/messages' : ''}`, payload });
+    return {
+      stub, id, claudeId: claudeId!, call,
+      setStatus: (status: Session['status']) => handle.db.updateSession(id, { status }),
+      chats: () => handle.db.listSessions({ projectId: project.id }),
+    };
+  }
+
+  it('goes on in the same conversation with a model picked while the chat is idle', async () => {
+    const { stub, id, claudeId, call, setStatus, chats } = await openChat();
+    setStatus('idle');
+
+    const patched = await call('PATCH', { model: 'claude-opus-5-5', effort: 'low', fast_mode: true });
+    expect(patched.statusCode).toBe(200);
+    expect(patched.json()).toMatchObject({ id, model: 'claude-opus-5-5', effort: 'low', fast_mode: true });
+    expect(stub.disposes).toEqual([id]);
+    expect(stub.starts).toHaveLength(1);
+
+    expect((await call('POST', { text: 'second' })).statusCode).toBe(200);
+    expect(stub.starts).toHaveLength(2);
+    const next = stub.starts[1]!;
+    expect(next).toMatchObject({
+      sessionId: id, claudeSessionId: claudeId, model: 'claude-opus-5-5', effort: 'low', fastMode: true,
+    });
+    expect(buildNativeAgentInvocation(next, 'unused').args.slice(0, 6)).toEqual(
+      ['--resume', claudeId, '--model', 'claude-opus-5-5', '--effort', 'low'],
+    );
+    expect(stub.messages).toEqual([{ sessionId: id, text: 'second' }]);
+    expect(chats()).toHaveLength(1);
+  });
+
+  it('leaves the running turn alone and uses the last of several choices for the next one', async () => {
+    const { stub, id, claudeId, call, setStatus } = await openChat();
+    setStatus('running');
+    await call('PATCH', { model: 'claude-opus-5-5' });
+    await call('PATCH', { model: 'sonnet' });
+    expect(stub.disposes).toEqual([]);
+    expect(stub.aborts).toEqual([]);
+
+    // Said into the running turn: it still goes to the CLI that is working.
+    await call('POST', { text: 'also this' });
+    expect(stub.starts).toHaveLength(1);
+    expect(stub.disposes).toEqual([]);
+
+    setStatus('idle');
+    await call('POST', { text: 'next turn' });
+    expect(stub.disposes).toEqual([id]);
+    expect(stub.starts).toHaveLength(2);
+    expect(stub.starts[1]).toMatchObject({ claudeSessionId: claudeId, model: 'sonnet', effort: 'high' });
+    expect(stub.messages.map((m) => m.text)).toEqual(['also this', 'next turn']);
+  });
+
+  it('does not cut off a turn that waits for an answer', async () => {
+    const { stub, id, claudeId, call, setStatus } = await openChat();
+    setStatus('needs_you');
+    expect((await call('PATCH', { model: 'sonnet' })).statusCode).toBe(200);
+    expect(stub.disposes).toEqual([]);
+    setStatus('idle');
+    await call('POST', { text: 'next turn' });
+    expect(stub.disposes).toEqual([id]);
+    expect(stub.starts[1]).toMatchObject({ claudeSessionId: claudeId, model: 'sonnet' });
+  });
+
+  it('passes fast mode to Claude at start, on or off', () => {
+    expect(JSON.parse(claudeSettingsArg({ fastMode: true })!)).toEqual({ fastMode: true });
+    expect(JSON.parse(claudeSettingsArg({ fastMode: false, statusLine: true })!)).toMatchObject({ fastMode: false, statusLine: {} });
+    expect(claudeSettingsArg({})).toBeNull();
+  });
+
+  it('changes nothing when a choice is refused', async () => {
+    const { stub, id, call, setStatus, chats } = await openChat();
+    setStatus('idle');
+    expect((await call('PATCH', { model: 'sonnet', effort: 'enormous' })).statusCode).toBe(400);
+    expect(chats().find((s) => s.id === id)).toMatchObject({ model: 'opus', effort: 'high' });
+    expect(stub.disposes).toEqual([]);
   });
 });

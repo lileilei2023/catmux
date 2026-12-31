@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useRelay } from '../store/RelayContext';
-import { AgentIcon } from './ModelEffortPicker';
+import { AgentIcon, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import { formatAgo } from '../utils/format';
 
@@ -34,7 +34,7 @@ export function HistoryPanel() {
           <AgentIcon agent={s.agent_cli ?? 'claude'} size={13} />
           {all && <span className="cut">{projects.find(p => p.id === s.project_id)?.name}</span>}
           <span>{formatAgo(s.last_active_at ?? s.updated_at)}</span>
-          {s.model && <span className="cut">{s.model}</span>}
+          {s.model && <span className="cut">{getModelDisplayLabel(s.agent_cli, s.model)}</span>}
           {s.archived && <span>已归档</span>}
         </small>
       </button>)}

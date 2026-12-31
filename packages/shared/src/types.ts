@@ -209,24 +209,50 @@ export interface AgentModelOption {
   label: string;
   agent: AgentCli;
   description?: string;
+  /** Another name of the same model, for example what an alias stands for. */
+  fullId?: string;
+  /** Listed under "more models" instead of among the usual ones. */
+  more?: boolean;
 }
 
+/**
+ * The first model of an agent is its default. Ids are checked against the vendors'
+ * model pages: platform.claude.com/docs/en/models/overview (without retired ones),
+ * learn.chatgpt.com/docs/models and antigravity.google/docs/models.
+ */
 export const AGENT_MODEL_CATALOG: AgentModelOption[] = [
   // Claude Code
-  { id: 'opus', label: 'Opus 5.6', agent: 'claude', description: '深度架构与复杂推理' },
-  { id: 'fable', label: 'Fable 5.2', agent: 'claude', description: '均衡推理与编码' },
-  { id: 'sonnet', label: 'Sonnet 5.6', agent: 'claude', description: '日常高速全栈开发' },
-  { id: 'haiku', label: 'Haiku 5.5', agent: 'claude', description: '轻量快速问答与检索' },
+  { id: 'opus', fullId: 'claude-opus-5-6', label: 'Opus 5.6', agent: 'claude', description: '深度架构与复杂推理' },
+  { id: 'fable', fullId: 'claude-fable-5-2', label: 'Fable 5.2', agent: 'claude', description: '均衡推理与编码' },
+  { id: 'sonnet', fullId: 'claude-sonnet-5-6', label: 'Sonnet 5.6', agent: 'claude', description: '日常高速全栈开发' },
+  { id: 'haiku', fullId: 'claude-haiku-5-5', label: 'Haiku 5.5', agent: 'claude', description: '轻量快速问答与检索' },
+  { id: 'claude-opus-5-5', label: 'Opus 5.5', agent: 'claude', more: true },
+  { id: 'claude-opus-5', label: 'Opus 5', agent: 'claude', more: true },
+  { id: 'claude-opus-4-8', label: 'Opus 4.8', agent: 'claude', more: true },
+  { id: 'claude-opus-4-7', label: 'Opus 4.7', agent: 'claude', more: true },
+  { id: 'claude-opus-4-6', label: 'Opus 4.6', agent: 'claude', more: true },
+  { id: 'claude-fable-5-1', label: 'Fable 5.1', agent: 'claude', more: true },
+  { id: 'claude-fable-5', label: 'Fable 5', agent: 'claude', more: true },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', agent: 'claude', more: true },
+  { id: 'claude-sonnet-5', label: 'Sonnet 5', agent: 'claude', more: true },
+  { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', agent: 'claude', more: true },
+  { id: 'claude-haiku-4-5', fullId: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5', agent: 'claude', more: true },
   // Codex
   { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', agent: 'codex', description: 'Codex 旗舰编码与代理' },
   { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', agent: 'codex', description: '高性价比主力编码' },
-  { id: 'gpt-5.4', label: 'GPT-5.4', agent: 'codex', description: '通用推理与重构' },
-  { id: 'o3', label: 'o3', agent: 'codex', description: '强逻辑与算法推演' },
+  { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', agent: 'codex', more: true },
+  { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', agent: 'codex', more: true },
+  { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', agent: 'codex', more: true },
+  { id: 'gpt-6-astra', label: 'GPT-6 Astra', agent: 'codex', more: true },
+  { id: 'gpt-6-luna', label: 'GPT-6 Luna', agent: 'codex', more: true },
+  { id: 'gpt-5.5', label: 'GPT-5.5', agent: 'codex', description: '仅限 API Key 登录', more: true },
+  { id: 'gpt-5.4', label: 'GPT-5.4', agent: 'codex', description: '仅限 API Key 登录', more: true },
   // Antigravity (agy)
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', agent: 'agy', description: 'Antigravity 旗舰多模态编码' },
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', agent: 'agy', description: '均衡高效工程执行' },
-  { id: 'gemini-4-helium', label: 'Gemini 4 Helium', agent: 'agy', description: '轻快高并发响应' },
+  { id: 'gemini-helium', label: 'Gemini Helium', agent: 'agy', description: '轻快高并发响应' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', agent: 'agy', description: '极速轻量任务' },
+  { id: 'gemini-pro-orchestrator', label: 'Orchestrator', agent: 'agy', description: '规划与执行分用两个模型', more: true },
   // Custom CLI
   { id: 'custom-default', label: '自定义命令默认模型', agent: 'custom', description: '使用自定义远端/本地 CLI 默认配置' },
 ];

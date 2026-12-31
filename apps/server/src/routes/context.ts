@@ -228,7 +228,7 @@ export class RouteContext {
 
   private isBusy(sessionId: string): boolean {
     const now = this.db.getSession(sessionId);
-    return Boolean(now && (now.status === 'running' || now.active_subagents > 0));
+    return Boolean(now && (now.status === 'running' || now.status === 'needs_you' || now.active_subagents > 0));
   }
 
   /** Ends the CLI for good, attached or not. */

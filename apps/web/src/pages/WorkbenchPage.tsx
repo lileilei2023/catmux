@@ -8,6 +8,8 @@ import {
   pipelineIdForTemplate,
   type AgentCli,
   type PermissionMode,
+  type Session,
+  type UpdateSessionRequest,
 } from '@relay/shared';
 import { Icon } from '../components/Icon';
 import { ChatFeed } from '../components/ChatFeed';
@@ -20,19 +22,23 @@ import {
   AgentBadge,
   ModelEffortPicker,
   getDefaultModelForAgent,
+  getEffortLabel,
+  getModelDisplayLabel,
   normalizeEffort,
   type ModelEffortValue,
 } from '../components/ModelEffortPicker';
 import { PermissionPicker, getPermissionLabel } from '../components/PermissionPicker';
 import { useRelay } from '../store/RelayContext';
 
-function isSameModelConfig(a: ModelEffortValue, b: ModelEffortValue): boolean {
-  return (
-    a.agentCli === b.agentCli &&
-    a.model === b.model &&
-    normalizeEffort(a.effort) === normalizeEffort(b.effort) &&
-    a.fastMode === b.fastMode
-  );
+type ModelPatch = Pick<UpdateSessionRequest, 'model' | 'effort' | 'fast_mode'>;
+
+/** Only what differs, so that a chat on its CLI's own default model stays there when its effort changes. */
+function modelPatch(from: ModelEffortValue, to: ModelEffortValue): ModelPatch {
+  return {
+    ...(to.model !== from.model ? { model: to.model || null } : {}),
+    ...(normalizeEffort(to.effort) !== normalizeEffort(from.effort) ? { effort: to.effort } : {}),
+    ...(to.fastMode !== from.fastMode ? { fast_mode: to.fastMode } : {}),
+  };
 }
 
 /** Kept over a visit to another page. */
@@ -174,7 +180,11 @@ export function WorkbenchPage() {
     };
   }, [activeSession]);
 
+  /** Another agent was picked, which needs a new chat. */
   const [pendingSwitch, setPendingSwitch] = useState<ModelEffortValue | null>(null);
+  /** Choices for a chat that the server has not confirmed yet. */
+  const [savingModel, setSavingModel] = useState<Record<string, ModelEffortValue>>({});
+  const modelSaves = useRef(new Map<string, { next: ModelPatch | null; done: Promise<boolean> }>());
   const [pendingPermission, setPendingPermission] = useState<PermissionMode | null>(null);
 
   useEffect(() => {
@@ -388,6 +398,9 @@ export function WorkbenchPage() {
     if (!draft.trim() && !attachments.hasFiles) return;
     setSending(true);
     try {
+      // The message is meant for the model on display; when that was refused, it stays in the box.
+      const saved = await modelSaves.current.get(activeSession.id)?.done;
+      if (saved === false) return;
       const text = await attachments.prepare(draft.trim(), hostId);
       if (await sendMessage(activeSession.id, text, flow)) clearSent();
     } catch (err) { showToast(String(err));
@@ -403,17 +416,51 @@ export function WorkbenchPage() {
     }
   };
 
-  const effectivePicker: ModelEffortValue = pendingSwitch ?? sessionConfig!;
+  const sessionPicker: ModelEffortValue = savingModel[activeSession.id] ?? sessionConfig!;
+  const effectivePicker: ModelEffortValue = pendingSwitch ?? sessionPicker;
   const sessionPermissionMode: PermissionMode = normalizePermissionModeForAgent(
     effectivePicker.agentCli,
     pendingPermission ?? activeSession.permission_mode ?? 'ask',
   );
 
+  /** One request at a time per chat; what is picked meanwhile goes out together afterwards. */
+  const saveModel = (sessionId: string, patch: ModelPatch): void => {
+    const running = modelSaves.current.get(sessionId);
+    if (running) {
+      running.next = { ...running.next, ...patch };
+      return;
+    }
+    const entry = { next: patch as ModelPatch | null, done: Promise.resolve(true) };
+    const work = async () => {
+      let ok = true;
+      let updated: Session | null = null;
+      while (entry.next) {
+        const body = entry.next;
+        entry.next = null;
+        updated = await updateSession(sessionId, body);
+        ok = ok && updated !== null;
+      }
+      modelSaves.current.delete(sessionId);
+      // Back to what the chat really has: the new choice, or the old one after a failure.
+      setSavingModel(({ [sessionId]: _, ...rest }) => rest);
+      if (ok && updated) {
+        const label = [
+          getModelDisplayLabel(updated.agent_cli, updated.model),
+          `推理力度${getEffortLabel(updated.effort)}`,
+          ...(updated.fast_mode ? ['快速'] : []),
+        ].join(' · ');
+        showToast(updated.status === 'running' || updated.status === 'needs_you' || updated.active_subagents > 0
+          ? `已切换为「${label}」；当前回合不受影响，下一回合生效`
+          : `已切换为「${label}」，下一条消息起生效`);
+      }
+      return ok;
+    };
+    modelSaves.current.set(sessionId, entry);
+    entry.done = work();
+  };
+
   const handleSessionPickerChange = (next: ModelEffortValue) => {
-    if (sessionConfig && isSameModelConfig(next, sessionConfig)) {
-      setPendingSwitch(null);
-      setPendingPermission(null);
-    } else {
+    if (next.agentCli !== sessionPicker.agentCli) {
       setPendingSwitch(next);
       setPendingPermission((prev) =>
         normalizePermissionModeForAgent(
@@ -421,7 +468,23 @@ export function WorkbenchPage() {
           prev ?? activeSession.permission_mode ?? 'ask',
         ),
       );
+      return;
     }
+    if (pendingSwitch) {
+      setPendingSwitch(null);
+      setPendingPermission(null);
+    }
+    const patch = modelPatch(sessionPicker, next);
+    if (Object.keys(patch).length === 0) return;
+    const agent = AGENT_META[next.agentCli].label;
+    const said = eventsBySession[activeSession.id]?.some((e) => e.kind === 'user') ?? true;
+    if (activeSession.runner_mode === 'native' && next.agentCli !== 'claude' && !activeSession.claude_session_id && said) {
+      // Without the CLI's own id there is nothing to resume: a restart would start from nothing.
+      showToast(`没有切换：Relay 没有这条 ${agent} 对话的会话编号，重启会丢掉上下文。可以在下方终端里用 /model 切换`);
+      return;
+    }
+    setSavingModel((prev) => ({ ...prev, [activeSession.id]: next }));
+    saveModel(activeSession.id, patch);
   };
 
   const handlePermissionChange = async (next: PermissionMode) => {
@@ -506,7 +569,9 @@ export function WorkbenchPage() {
             {preview}
             {pendingSwitch && (
               <div className="model-switch-banner row wrap">
-                <span className="small">已切换目标配置：</span>
+                <span className="small">
+                  {AGENT_META[sessionPicker.agentCli].shortLabel} 和 {AGENT_META[pendingSwitch.agentCli].shortLabel} 的会话记录不能互通，换智能体要新建对话：
+                </span>
                 <AgentBadge
                   agentCli={pendingSwitch.agentCli}
                   model={pendingSwitch.model}
@@ -525,15 +590,15 @@ export function WorkbenchPage() {
                   {switchingSession
                     ? '创建中…'
                     : draft.trim()
-                      ? '以新模型新建并发送'
-                      : '以新模型新建对话'}
+                      ? '新建对话并发送'
+                      : '新建对话'}
                 </button>
                 <button
                   type="button"
                   className="icon"
                   style={{ width: 24, height: 24 }}
-                  aria-label="取消模型切换"
-                  title="还原为当前会话模型"
+                  aria-label="取消切换智能体"
+                  title="继续用当前对话的智能体"
                   onClick={() => {
                     setPendingSwitch(null);
                     setPendingPermission(null);
@@ -551,18 +616,19 @@ export function WorkbenchPage() {
               onKeyDown={handleKeyDown}
               placeholder={
                 pendingSwitch
-                  ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${pendingSwitch.model}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`
+                  ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${getModelDisplayLabel(pendingSwitch.agentCli, pendingSwitch.model)}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`
                   : isRunning
                     ? '补充要求…（回车发送，Shift+回车换行）'
                     : `给 ${AGENT_META[sessionConfig!.agentCli].label} 发消息…（回车发送，Shift+回车换行）`
               }
-              aria-label={pendingSwitch ? '以新模型新建对话并发送' : '发送消息'}
+              aria-label={pendingSwitch ? '新建对话并发送' : '发送消息'}
             />
             <div className="row bottom">
               {actions}
               <ModelEffortPicker
                 value={effectivePicker}
                 onChange={handleSessionPickerChange}
+                disabled={busy}
                 align="up"
                 compact
               />
@@ -601,8 +667,8 @@ export function WorkbenchPage() {
                   <button
                     type="button"
                     className="icon send"
-                    aria-label={pendingSwitch ? '以新模型新建并发送' : '发送消息'}
-                    title={pendingSwitch ? '以新模型新建对话并发送 (Enter)' : '发送消息 (Enter)'}
+                    aria-label={pendingSwitch ? '新建对话并发送' : '发送消息'}
+                    title={pendingSwitch ? '新建对话并发送 (Enter)' : '发送消息 (Enter)'}
                     disabled={pendingSwitch ? busy : (!draft.trim() && !attachments.hasFiles) || busy}
                     onClick={() => void (handleSend())}
                   >
