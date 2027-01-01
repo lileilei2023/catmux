@@ -6,6 +6,19 @@ export interface Nestable {
   origin_session_id?: string | null;
 }
 
+interface Beside extends Nestable { side?: boolean; archived?: boolean }
+
+/** The chat whose tabs this one is shown in: itself, or the one it was opened next to. */
+export function rootOf<T extends Beside>(list: readonly T[], chat: T): T {
+  if (!chat.side || !chat.origin_session_id) return chat;
+  const root = list.find((x) => x.id === chat.origin_session_id);
+  return root && !root.side && root.project_id === chat.project_id && Boolean(root.archived) === Boolean(chat.archived) ? root : chat;
+}
+
+/** The chats opened next to this one, oldest first. */
+export const sidesOf = <T extends Beside & { created_at: number }>(list: readonly T[], root: T): T[] =>
+  list.filter((x) => x.id !== root.id && x.origin_session_id === root.id && rootOf(list, x).id === root.id).sort((a, b) => a.created_at - b.created_at);
+
 /** Why `id` cannot be put under `origin`, in words for people; null when it can. null for `origin` means back to the top. */
 export function originProblem(list: readonly Nestable[], id: string, origin: string | null): string | null {
   if (origin === null) return null;

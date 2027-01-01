@@ -617,9 +617,14 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     }
     const pinned = body.pinned === true;
 
+    let originId = body.origin_session_id ?? null;
+    const side = body.side === true;
+    if (side && !originId) return reply.code(400).send({ error: '没有说要开在哪条对话旁边' });
     if (body.origin_session_id !== undefined) {
       const origin = typeof body.origin_session_id === 'string' ? ctx.db.getSession(body.origin_session_id) : null;
       if (!origin || origin.project_id !== project.id) return reply.code(400).send({ error: '要放到的那条对话不存在，或不在这个项目里' });
+      // Tabs of a tab would be out of sight.
+      if (side && origin.side && origin.origin_session_id) originId = origin.origin_session_id;
     }
 
     // Red Line 4: Cold-cache Fork protection
@@ -699,7 +704,8 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       pinned,
       claude_session_id: body.claude_session_id ?? null,
       parent_session_id: body.parent_session_id ?? null,
-      origin_session_id: body.origin_session_id ?? null,
+      origin_session_id: originId,
+      side,
       title,
       cwd,
       status: 'idle',

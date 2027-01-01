@@ -246,7 +246,6 @@ export function buildNativeAgentInvocation(
   if (effort) {
     args.push('--effort', effort);
   }
-  if (input.relayOut) args.push('--add-dir', input.relayOut);
   args.push(...resolveNativePermissionArgs('claude', input.permissionMode));
   return {
     agentCli: 'claude',
@@ -318,7 +317,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       agyBinary: this.options.agyBinary,
       customBinary: this.options.customBinary,
     });
-    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode, promptSuggestions: cb.promptSuggestions }) : null;
+    const settings = invocation.agentCli === 'claude' ? claudeSettingsArg({ ...this.options, relayOut: input.relayOut, fastMode: input.fastMode, promptSuggestions: cb.promptSuggestions }) : null;
     if (settings) invocation.args.push('--settings', settings);
     return invocation;
   }

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type FormEvent, type MouseEvent } from 'react';
+import { Fragment, useEffect, useMemo, useState, type FormEvent, type MouseEvent, type ReactNode } from 'react';
 import type {
   Artifact,
   ArtifactKind,
@@ -20,6 +20,7 @@ import { FilesPanel } from './FilesPanel';
 import { GateReportView, NoGateReport } from './GateReport';
 import { HistoryPanel } from './HistoryPanel';
 import { ProgressPanel } from './ProgressPanel';
+import { artifactSections } from '../utils/artifacts';
 import { isLive, isSubtask } from '../utils/timeline';
 import {
   basename,
@@ -144,9 +145,9 @@ export function Inspector({
   const [collapsedFolders, setCollapsedFolders] = useKept<Record<string, boolean>>(`relay_diff_closed:${session.id}`, {});
 
   // Artifact state
-  const [artGrouped, setArtGrouped] = useState(true);
   const [artQuery, setArtQuery] = useState('');
-  const [collapsedArtGroups, setCollapsedArtGroups] = useState<Record<string, boolean>>({});
+  /** What was opened or closed by hand; only what was made for the user starts open. */
+  const [artOpen, setArtOpen] = useKept<Record<string, boolean>>(`relay_art_open:${session.id}`, {});
   const [addingArt, setAddingArt] = useState(false);
   const [newArtKind, setNewArtKind] = useState<ArtifactKind>('doc');
   const [newArtRef, setNewArtRef] = useState('');
@@ -212,24 +213,7 @@ export function Inspector({
     });
   }, [artifacts, artQuery]);
 
-  const artifactsByGroup = useMemo(() => {
-    const map = new Map<string, { label: string; isCustom: boolean; items: Artifact[] }>();
-    for (const art of filteredArtifacts) {
-      const customGroup = getArtifactCustomGroup(art);
-      const key = customGroup ? `custom:${customGroup}` : `kind:${art.kind}`;
-      const label = customGroup || ARTIFACT_META[art.kind]?.label || art.kind;
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(art);
-      } else {
-        map.set(key, { label, isCustom: Boolean(customGroup), items: [art] });
-      }
-    }
-    return Array.from(map.entries()).sort(([, a], [, b]) => {
-      if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1;
-      return a.label.localeCompare(b.label, 'zh-CN');
-    });
-  }, [filteredArtifacts]);
+  const artSections = useMemo(() => artifactSections(filteredArtifacts, [worktree, session.cwd].filter((x): x is string => Boolean(x))), [filteredArtifacts, worktree, session.cwd]);
 
   const latestGateReport: GateReport | null = useMemo(() => {
     if (propGateReport) return propGateReport;
@@ -478,13 +462,6 @@ export function Inspector({
         onSelect: () => setAddingArt(true),
       },
       {
-        id: 'toggle-art-group',
-        label: '分组显示',
-        icon: 'FolderTree',
-        checked: artGrouped,
-        onSelect: () => setArtGrouped((v) => !v),
-      },
-      {
         id: 'refresh-art',
         label: '刷新产物列表',
         icon: 'RotateCcw',
@@ -565,66 +542,35 @@ export function Inspector({
     );
   };
 
-  const renderArtifactCard = (art: Artifact) => {
-    const meta = ARTIFACT_META[art.kind] ?? {
-      label: art.kind,
-      icon: 'Files' as IconName,
-    };
-    const isReadableFile =
-      (art.kind === 'file_create' ||
-        art.kind === 'file_edit' ||
-        art.kind === 'doc' ||
-        art.kind === 'plan') &&
-      looksLikeFilePath(art.path_or_ref);
-    const customGroup = getArtifactCustomGroup(art);
+  const artRow = (art: Artifact, depth: number, where: boolean) => {
     const report = reportOf(art);
-
-    return (
-      <div
-        key={art.id}
-        className={`art-row${report && !report.passed ? ' is-fail' : ''}`}
-        onContextMenu={(e) => {
-          e.stopPropagation();
-          openMenu(e, buildArtifactMenu(art));
-        }}
-      >
-        <button
-          type="button"
-          className="art box"
-          onClick={() => openArtifactAction(art)}
-          title={`${art.path_or_ref}（右键编辑/分组/删除）`}
-        >
-          <Icon name={!report ? meta.icon : report.passed ? 'CircleCheck' : 'CircleX'} size={18} className={!report ? 'blue' : report.passed ? 'green' : 'red'} />
-          <span className="cut grow">
-            <span className="row" style={{ gap: 6 }}>
-              <b className="cut">
-                {reportTitle(art) ?? (isReadableFile ? basename(art.path_or_ref) : art.path_or_ref || meta.label)}
-              </b>
-              {report && <time className="small">{formatWhen(report.checkedAt || art.created_at)}</time>}
-              {!artGrouped && customGroup && (
-                <span className="art-group-pill">{customGroup}</span>
-              )}
-            </span>
-            <small className="cut">{report
-              ? [art.summary, COMMIT.test(art.path_or_ref) && `提交 ${art.path_or_ref.slice(0, 7)}`].filter(Boolean).join(' · ')
-              : art.summary || art.path_or_ref}</small>
-          </span>
-        </button>
-        <button
-          type="button"
-          className="icon file-more-btn art-more-btn"
-          aria-label="产物操作"
-          title="产物操作"
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = e.currentTarget.getBoundingClientRect();
-            openMenuAt(rect.right - 4, rect.bottom + 4, buildArtifactMenu(art));
-          }}
-        >
-          <Icon name="MoreHorizontal" size={14} />
-        </button>
-      </div>
-    );
+    const isFile = looksLikeFilePath(art.path_or_ref);
+    const name = reportTitle(art) ?? (isFile ? basename(art.path_or_ref) : art.path_or_ref || ARTIFACT_META[art.kind]?.label);
+    const more = report ? formatWhen(report.checkedAt || art.created_at) : where ? basename(dirname(art.path_or_ref)) : art.summary && art.summary !== art.path_or_ref ? art.summary : '';
+    return <div key={art.id} className="art-line" onContextMenu={e => { e.stopPropagation(); openMenu(e, buildArtifactMenu(art)); }}>
+      <button type="button" className="tree-row" style={{ paddingLeft: 8 + depth * 15 }} title={[art.path_or_ref, art.summary].filter(Boolean).join('\n')} onClick={() => openArtifactAction(art)}>
+        <span className="tree-caret" />
+        {report ? <Icon name={report.passed ? 'CircleCheck' : 'CircleX'} size={16} className={report.passed ? 'green' : 'red'} />
+          : isFile ? <FileTypeBadge filename={art.path_or_ref} /> : <Icon name={ARTIFACT_META[art.kind]?.icon ?? 'FileText'} size={16} className="dim" />}
+        <span className="cut">{name}</span>{more && <small className="cut art-more">{more}</small>}
+      </button>
+      <button type="button" className="icon" aria-label={`「${name}」的更多操作`} onClick={e => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        openMenuAt(rect.right - 4, rect.bottom + 4, buildArtifactMenu(art));
+      }}><Icon name="MoreHorizontal" size={14} /></button>
+    </div>;
+  };
+  /** A folder that stays shut until it is clicked, except what was made for the user and what a search found. */
+  const artFolder = (id: string, label: string, n: number, depth: number, starts: boolean, body: () => ReactNode) => {
+    const open = artQuery.trim() !== '' || (artOpen[id] ?? starts);
+    return <div key={id}>
+      <button type="button" className={`tree-row ${depth ? '' : 'art-head'}`} style={{ paddingLeft: 8 + depth * 15 }} aria-expanded={open} title={label} onClick={() => setArtOpen({ ...artOpen, [id]: !open })}>
+        <span className="tree-caret"><Icon name={open ? 'ChevronDown' : 'ChevronRight'} size={13} /></span>
+        <Icon name={open ? 'FolderOpen' : 'Folder'} size={16} className="dim" />
+        <span className="cut">{label}</span><span className="tree-count push">{n}</span>
+      </button>
+      {open && body()}
+    </div>;
   };
 
   return (
@@ -824,20 +770,11 @@ export function Inspector({
             <div className="row ins-toolbar">
               <button
                 type="button"
-                className={`btn tiny ${addingArt ? 'tint' : 'primary'}`}
+                className="btn tiny"
                 onClick={() => setAddingArt((v) => !v)}
               >
                 <Icon name={addingArt ? 'X' : 'FilePlus'} size={12} />
                 {addingArt ? '取消' : '新建产物'}
-              </button>
-              <button
-                type="button"
-                className={`btn tiny ${artGrouped ? 'tint' : ''}`}
-                title="按自定义分组或产物类型折叠展示"
-                onClick={() => setArtGrouped((v) => !v)}
-              >
-                <Icon name="FolderTree" size={12} />
-                分组视图
               </button>
               <button
                 type="button"
@@ -949,49 +886,10 @@ export function Inspector({
             )}
 
             {filteredArtifacts.length > 0 ? (
-              artGrouped ? (
-                <div className="stack" style={{ gap: 10 }}>
-                  {artifactsByGroup.map(([groupKey, group]) => {
-                    const collapsed = Boolean(collapsedArtGroups[groupKey]);
-                    return (
-                      <div key={groupKey} className="ins-group">
-                        <button
-                          type="button"
-                          className="ins-group-head"
-                          onClick={() =>
-                            setCollapsedArtGroups((prev) => ({
-                              ...prev,
-                              [groupKey]: !prev[groupKey],
-                            }))
-                          }
-                        >
-                          <Icon
-                            name={collapsed ? 'ChevronRight' : 'ChevronDown'}
-                            size={12}
-                            className="dim"
-                          />
-                          <Icon
-                            name={group.isCustom ? (collapsed ? 'Folder' : 'FolderOpen') : 'Files'}
-                            size={13}
-                            className={group.isCustom ? 'blue' : 'muted'}
-                          />
-                          <span className="cut grow">{group.label}</span>
-                          <span className="tree-count">{group.items.length}</span>
-                        </button>
-                        {!collapsed && (
-                          <div className="stack ins-group-items" style={{ gap: 8 }}>
-                            {group.items.map(renderArtifactCard)}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="stack" style={{ gap: 8 }}>
-                  {filteredArtifacts.map(renderArtifactCard)}
-                </div>
-              )
+              <div className="art-tree">{artSections.map(section => artFolder(section.id, section.label, section.count, 0, section.key === 'out' || section.key === 'group', () =>
+                section.folders.map(folder => (folder.name
+                  ? artFolder(`${section.id}/${folder.name}`, folder.name, folder.items.length, 1, section.key === 'out', () => folder.items.map(art => artRow(art, 2, false)))
+                  : folder.items.map(art => artRow(art, 1, section.key === 'sent'))))))}</div>
             ) : (
               <div className="box">
                 <h3>{artQuery ? '未匹配到产物' : '暂无产物'}</h3>

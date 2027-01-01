@@ -9,6 +9,8 @@ export interface ClaudeSettingsParts {
   hooks?: HookRoute;
   /** Keeps the plan's limits for Relay. */
   statusLine?: boolean;
+  /** The chat's folder for deliverables. Only files in it may be read and written: as an added directory Claude asks about it every time, and would load what lies there. */
+  relayOut?: string;
   /** Said either way, so that the chat's switch wins over the user's own default. */
   fastMode?: boolean;
   /** Grey text on the input line after a turn. Only the variable turns it on; the setting of that name is not enough. */
@@ -17,7 +19,10 @@ export interface ClaudeSettingsParts {
 
 /** Value for `claude --settings`, or null when there is nothing to set. */
 export function claudeSettingsArg(parts: ClaudeSettingsParts): string | null {
+  // "//" stands for the root of the disk in these rules; a name with pattern characters is left to Claude to ask about.
+  const out = parts.relayOut?.startsWith('/') && !/[*?[\]{}()!\\]/.test(parts.relayOut) ? parts.relayOut : null;
   const own = {
+    ...(out ? { permissions: { allow: [`Read(/${out}/**)`, `Edit(/${out}/**)`] } } : {}),
     ...(parts.hooks ? { hooks: parts.hooks.settings() } : {}),
     ...(parts.fastMode === undefined ? {} : { fastMode: parts.fastMode }),
     ...(parts.promptSuggestions === undefined ? {} : { env: { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: parts.promptSuggestions ? '1' : '0' } }),

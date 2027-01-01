@@ -156,8 +156,9 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
     expect(journal().find(e => e.got === long)?.wireText).toBe(withOutputNote(long));
     const started = journal().find(e => e.start)!;
     expect(started.relayOut).toMatch(new RegExp(`/out/${s.id}$`));
-    expect(started.start?.slice(started.start.indexOf('--add-dir'), started.start.indexOf('--add-dir') + 2))
-      .toEqual(['--add-dir', started.relayOut]);
+    // As an added directory Claude would ask about it in every new chat; only its files are let through.
+    expect(started.start).not.toContain('--add-dir');
+    expect(JSON.parse(started.start![started.start!.indexOf('--settings') + 1]).permissions.allow).toEqual([`Read(/${started.relayOut}/**)`, `Edit(/${started.relayOut}/**)`]);
     expect(journal().find((e) => e.start)?.tmux).toBeNull();
 
     await call('POST', `/api/sessions/${s.id}/messages`, { text: 'slow 1500 a' });

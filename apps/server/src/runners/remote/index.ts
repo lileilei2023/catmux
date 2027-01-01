@@ -278,7 +278,6 @@ export function buildRemoteAgentCliCommand(
   if (effort) {
     claudeArgs.push('--effort', shellQuote(effort));
   }
-  if (input.relayOut) claudeArgs.push('--add-dir', shellQuote(input.relayOut));
   claudeArgs.push(...resolveRemotePermissionArgs('claude', input.permissionMode));
 
   return `cd ${shellQuoteRemotePath(cwd)} && exec ${shellQuoteRemotePath(claudeBin)} ${claudeArgs.join(' ')}`;
@@ -385,7 +384,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
 
   private cliCommand(input: StartSessionInput, managed: ManagedRemoteSession): string {
     const { host, cwd, agentCli, claudeSessionId } = managed;
-    const json = agentCli === 'claude' ? claudeSettingsArg({ ...this.options, fastMode: input.fastMode, promptSuggestions: managed.callbacks.promptSuggestions }) : null;
+    const json = agentCli === 'claude' ? claudeSettingsArg({ ...this.options, relayOut: input.relayOut, fastMode: input.fastMode, promptSuggestions: managed.callbacks.promptSuggestions }) : null;
     const settings = json ? ` --settings ${shellQuote(json)}` : '';
     const line = (resume: boolean) => buildRemoteAgentCliCommand(
       host, { ...input, cwd, agentCli, ...(resume ? {} : { claudeSessionId: undefined }) }, claudeSessionId,

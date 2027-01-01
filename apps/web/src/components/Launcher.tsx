@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { FLOW_AGENTS, parseLocalAddress, type AgentCli, type Session } from '@relay/shared';
+import { FLOW_AGENTS, parseLocalAddress, rootOf, type AgentCli, type Session } from '@relay/shared';
 import { findFiles } from '../api/tabsApi';
 import { closeLauncher, openLauncher, openShortcutHelp, useLauncher, type LauncherMode, type LauncherState } from '../store/launcher';
 import { useRelay, type PageKey } from '../store/RelayContext';
@@ -50,6 +50,7 @@ function Palette({ mode, at }: LauncherState) {
   const before = useRef(document.activeElement);
   const id = useId();
   const open = chat && !chat.archived ? chat : null;
+  const root = open && rootOf(sessions, open);
   const hostId = chat ? chat.remote_host_id : activeProject?.remote_host_id;
   const { device } = useDeviceModels(hostId);
   const { modelFor, permissionFor } = useChatDefaults('claude');
@@ -63,7 +64,10 @@ function Palette({ mode, at }: LauncherState) {
     void createSession({
       project_id: projectId, remote_host_id: hostId ?? null, cwd: chat?.cwd, runner_mode: 'native', agent_cli: agent, model: picked.model || null,
       effort: picked.effort, fast_mode: picked.fastMode, require_selected_model: true, permission_mode: permissionFor(agent),
+      // Next to the chat on screen, as one more of its tabs; 更多设置 makes one of its own.
+      ...(root ? { side: true, origin_session_id: root.id, group_name: root.group_name ?? null } : {}),
     });
+    if (root) showTab(root.id, 'chat');
   }
 
   const groups = useMemo((): Group[] => {
@@ -82,7 +86,7 @@ function Palette({ mode, at }: LauncherState) {
     ] : [];
     const openFile: Row[] = chat ? [{ id: 'files', icon: icon('FolderSearch'), label: '打开文件…', shortcut: 'files', run: () => openLauncher('files', at) }] : [];
     const agents: Row[] = chat || activeProject ? FLOW_AGENTS.map(agent => (
-      { id: `new:${agent}`, icon: <AgentIcon agent={agent} size={16} />, label: AGENT_META[agent].label, hint: '新对话', run: () => newChat(agent) })) : [];
+      { id: `new:${agent}`, icon: <AgentIcon agent={agent} size={16} />, label: AGENT_META[agent].label, hint: root ? '在旁边开' : '新对话', run: () => newChat(agent) })) : [];
     const more: Row = { id: 'more', icon: icon('SlidersHorizontal'), label: '更多设置…', shortcut: 'chat', run: () => openNewSessionModal(null) };
     const pages: Row[] = PAGES.map(([key, label, name]) => ({ id: `page:${key}`, icon: icon(name), label, run: () => setActivePage(key) }));
     const help: Row = { id: 'help', icon: icon('Keyboard'), label: SHORTCUTS.help.label, shortcut: 'help', run: openShortcutHelp };
@@ -96,7 +100,7 @@ function Palette({ mode, at }: LauncherState) {
         : [{ id: 'chats', name: '最近的对话', rows: chats.slice(0, 6).map(chatRow) }, { id: 'pages', name: '前往', rows: pages }, { id: 'do', name: '操作', rows: [...openFile, ...tabs, more, help] }];
     }
     const address = open && parseLocalAddress(query);
-    const opened = (chat && tabsBySession[chat.id]) ?? [];
+    const opened = (chat && tabsBySession[rootOf(sessions, chat).id]) ?? [];
     return [
       { id: 'web', rows: address ? [{ id: 'web', icon: icon('Globe'), label: '打开网页', hint: new URL(address).host + new URL(address).pathname.replace(/^\/$/, ''), run: inChat(() => void openTab(open.id, 'browser', address)) }] : [] },
       { id: 'opened', name: '打开的标签', rows: rank(opened, query, t => `${t.title} ${t.path ?? t.url ?? ''}`).map(t => (

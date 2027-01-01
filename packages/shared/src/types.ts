@@ -404,6 +404,8 @@ export interface Session {
   parent_session_id: string | null;
   /** The chat this one was sent out from as a lane; the side bar shows it under that one. */
   origin_session_id?: string | null;
+  /** Opened next to the chat in origin_session_id: a tab of it, not a row of its own in the side bar. */
+  side?: boolean;
   title: string;
   cwd: string;
   status: SessionStatus;

@@ -3338,3 +3338,18 @@ code { font-size: .9em; background: var(--hover); }
 .settings-tabs [aria-selected="true"] { border-color: var(--ink); }
 input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .option:has(:checked), .prompt-checkbox, .ins-add-form, .model-switch-banner { background: var(--surface); }
+
+/* Which agents work in a chat, in the side bar */
+.tree-agents { flex: none; display: inline-flex; align-items: center; gap: 3px; }
+.tree-agents small { font-size: 12px; color: var(--soft); }
+/* What a chat left behind, folded by what it is for and where it lies */
+.art-tree { margin: 0 -6px; }
+.art-tree .art-head { font-weight: 500; }
+.art-tree .tree-row > .cut { flex: 0 1 auto; }
+.art-tree .tree-count { font-weight: 400; }
+.art-line { position: relative; display: flex; }
+.art-line > .tree-row { flex: 1; min-width: 0; padding-right: 32px; }
+.art-line > .icon { position: absolute; right: 3px; top: 2px; width: 24px; height: 24px; opacity: 0; }
+.art-line:hover > .icon, .art-line > .icon:focus-visible { opacity: 1; }
+.art-more { flex: 1 1 0 !important; color: var(--soft); }
+@media (hover: none) { .art-line > .icon { opacity: 1; } }

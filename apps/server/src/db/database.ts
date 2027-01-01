@@ -89,6 +89,7 @@ export interface CreateSessionRecordInput {
   claude_session_id?: string | null;
   parent_session_id?: string | null;
   origin_session_id?: string | null;
+  side?: boolean;
   title: string;
   cwd: string;
   status?: SessionStatus;
@@ -228,6 +229,7 @@ function mapSession(row: RawRow): Session {
     claude_session_id: asNullableString(row.claude_session_id),
     parent_session_id: asNullableString(row.parent_session_id),
     origin_session_id: asNullableString(row.origin_session_id),
+    side: asNumber(row.side, 0) === 1,
     title: asString(row.title),
     cwd: asString(row.cwd),
     status: asString(row.status, 'idle') as SessionStatus,
@@ -491,6 +493,7 @@ export class RelayDatabase {
     this.ensureColumnExists('remote_hosts', 'default_agent', "TEXT NOT NULL DEFAULT 'claude'");
     this.ensureColumnExists('sessions', 'context_tokens', 'INTEGER');
     this.ensureColumnExists('sessions', 'origin_session_id', 'TEXT');
+    this.ensureColumnExists('sessions', 'side', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumnExists('sessions', 'context_window', 'INTEGER');
     this.ensureColumnExists('sessions', 'context_model', 'TEXT');
     this.ensureColumnExists('sessions', 'usage_priced', 'INTEGER NOT NULL DEFAULT 0');
@@ -902,11 +905,11 @@ export class RelayDatabase {
         `INSERT INTO sessions (
           id, project_id, task_id, remote_host_id, runner_mode, agent_cli, model, effort, fast_mode,
           permission_mode, group_name, pinned, archived,
-          claude_session_id, parent_session_id, origin_session_id,
+          claude_session_id, parent_session_id, origin_session_id, side,
           title, cwd, status, active_subagents, context_pct, cache_ttl_sec,
           last_active_at, last_cache_hit_rate, total_input_tokens, total_cache_read,
           total_cache_create, total_output_tokens, total_cost_usd, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
       )
       .run(
         id,
@@ -925,6 +928,7 @@ export class RelayDatabase {
         input.claude_session_id ?? null,
         input.parent_session_id ?? null,
         input.origin_session_id ?? null,
+        input.side && input.origin_session_id ? 1 : 0,
         input.title,
         input.cwd,
         input.status ?? 'idle',
@@ -1201,7 +1205,7 @@ export class RelayDatabase {
 
   /** Puts a chat under another one in the side bar, or back on top with null. Checks nothing: see originProblem. */
   public setSessionOrigin(id: string, origin: string | null): Session | null {
-    this.db.prepare('UPDATE sessions SET origin_session_id = ?, updated_at = ? WHERE id = ?').run(origin, Date.now(), id);
+    this.db.prepare('UPDATE sessions SET origin_session_id = ?, side = 0, updated_at = ? WHERE id = ?').run(origin, Date.now(), id);
     return this.getSession(id);
   }
 
@@ -1261,7 +1265,7 @@ export class RelayDatabase {
 
   private deleteSessionRows(id: string): boolean {
     // Its lane chats stay where it was: under its own origin, or on top.
-    this.db.prepare('UPDATE sessions SET origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
+    this.db.prepare('UPDATE sessions SET side = 0, origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM artifact_files WHERE artifact_id IN (SELECT id FROM artifacts WHERE session_id = ?)').run(id);
     this.db.prepare('DELETE FROM artifacts WHERE session_id = ?').run(id);

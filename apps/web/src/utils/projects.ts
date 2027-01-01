@@ -1,4 +1,4 @@
-import type { Project, RemoteHost, Session } from '@relay/shared';
+import { rootOf, type Project, type RemoteHost, type Session } from '@relay/shared';
 
 export interface ProjectNode {
   project: Project;
@@ -11,6 +11,8 @@ export interface ProjectNode {
   archived: Session[];
   /** Lane chats by the chat they sit under; only the chats on top are in the lists above. Empty while searching. */
   kids: Map<string, Session[]>;
+  /** Chats opened next to another one, by that one: they share its row. */
+  sides: Map<string, Session[]>;
 }
 export interface MachineNode { host: RemoteHost | null; projects: ProjectNode[] }
 
@@ -31,8 +33,11 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
 }): { machines: MachineNode[]; hidden: ProjectNode[] } {
   const needle = query.trim().toLowerCase();
   const nodes = new Map<string, ProjectNode>(projects.map(project => [project.id,
-    { project, lastActive: 0, waiting: waitingProjects.has(project.id), news: false, chats: [], groups: [], archived: [], kids: new Map() }]));
-  const above = needle ? () => null : parentFinder(sessions);
+    { project, lastActive: 0, waiting: waitingProjects.has(project.id), news: false, chats: [], groups: [], archived: [], kids: new Map(), sides: new Map() }]));
+  const nearest = parentFinder(sessions);
+  const known = new Map(sessions.map(s => [s.id, s]));
+  // What was sent out from a tab goes under the row that holds the tab.
+  const above = (s: Session): string | null => { const at = needle ? null : nearest(s); return at && rootOf(sessions, known.get(at)!).id; };
   const groups = new Map<string, Map<string, Session[]>>();
   for (const s of sessions) {
     const node = nodes.get(s.project_id);
@@ -42,6 +47,8 @@ export function buildProjectTree({ projects, hosts, sessions, waiting, waitingPr
       node.waiting ||= waiting.has(s.id) || s.status === 'needs_you';
       node.news ||= news.has(s.id);
     }
+    const root = needle ? s : rootOf(sessions, s);
+    if (root !== s) { node.sides.set(root.id, [...node.sides.get(root.id) ?? [], s]); continue; }
     const parent = above(s);
     if (parent) { node.kids.set(parent, [...node.kids.get(parent) ?? [], s]); continue; }
     const group = s.group_name?.trim();

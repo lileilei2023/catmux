@@ -10,7 +10,7 @@ import {
   type ReactNode,
   type SetStateAction,
 } from 'react';
-import { SOURCE_LABEL, type Item } from '@relay/shared';
+import { SOURCE_LABEL, rootOf, type Item } from '@relay/shared';
 import type {
   Artifact,
   ChatTab,
@@ -656,12 +656,15 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   }, [setActivePage]);
 
   const [tabsBySession, setTabs] = useState<Record<string, ChatTab[] | undefined>>({});
+  /** Tabs belong to the chat a side chat was opened next to. */
+  const tabsOwner = useCallback((id: string) => { const list = sessionsRef.current; const chat = list.find(s => s.id === id); return chat ? rootOf(list, chat).id : id; }, []);
+  const ownerId = activeSessionId && (() => { const chat = sessions.find(s => s.id === activeSessionId); return chat ? rootOf(sessions, chat).id : activeSessionId; })();
   useEffect(() => {
-    if (!activeSessionId || sseStatus !== 'connected') return;
+    if (!ownerId || sseStatus !== 'connected') return;
     let stale = false;
-    listTabs(activeSessionId).then(list => { if (!stale) setTabs(prev => ({ ...prev, [activeSessionId]: list })); }, () => {});
+    listTabs(ownerId).then(list => { if (!stale) setTabs(prev => ({ ...prev, [ownerId]: list })); }, () => {});
     return () => { stale = true; };
-  }, [activeSessionId, sseStatus]);
+  }, [ownerId, sseStatus]);
 
   // Load session details when activeSessionId changes
   useEffect(() => {
@@ -1542,13 +1545,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
-  const addTabTo = useCallback(async (sessionId: string, kind: ChatTab['kind'], path?: string) => {
+  const addTabTo = useCallback(async (from: string, kind: ChatTab['kind'], path?: string) => {
+    const sessionId = tabsOwner(from);
     const tab = await addTab(sessionId, { kind, path });
     // The stream may be behind, and the tab is to be seen at once.
     setTabs(({ [sessionId]: list, ...rest }) => ({ ...rest, [sessionId]: list && (list.some(t => t.id === tab.id) ? list : [...list, tab]) }));
     showTab(sessionId, tab.id);
     return tab;
-  }, []);
+  }, [tabsOwner]);
   const openTab = useCallback(async (sessionId: string, kind: 'terminal' | 'browser', url?: string) => {
     try {
       const tab = await addTabTo(sessionId, kind);
@@ -1558,7 +1562,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
 
   /** A chat is next to a tab right now, so a file has its place there. */
   const besideRef = useRef<(id: string) => boolean>(() => false);
-  besideRef.current = id => split.shown === id && activeSessionId === id && activePage === 'work' && !trail.length && !openRunId;
+  besideRef.current = id => split.shown === tabsOwner(id) && activeSessionId === id && activePage === 'work' && !trail.length && !openRunId;
   const openFilePreview = useCallback(
     async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main', artifactId?: number) => {
       try {

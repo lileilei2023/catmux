@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { descendantIds, type Session } from '@relay/shared';
+import { rootOf, descendantIds, type Session } from '@relay/shared';
 import { Icon, Logo, Wordmark } from './Icon';
 import type { IconName } from './icons';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
@@ -285,6 +285,9 @@ export function Sidebar() {
     projectMenu: call('projectMenu'), sessionMenu: call('sessionMenu'), groupMenu: call('groupMenu'),
   }), [call]);
 
+  const active = sessions.find(s => s.id === activeSessionId);
+  const activeRow = active && rootOf(sessions, active);
+
   return (
     <aside className="sidebar">
       <div className="row brand">
@@ -331,7 +334,7 @@ export function Sidebar() {
       </div>
 
       <ProjectTree machines={machines} hidden={hidden} activeProjectId={activeProjectId}
-        activeSessionId={activePage === 'work' && !openItemId && !openTrainId && !openRunId ? activeSessionId : null}
+        activeSessionId={activePage === 'work' && !openItemId && !openTrainId && !openRunId && activeRow ? activeRow.id : null}
         waiting={waiting} news={sessionNews} open={tree.open} pinned={tree.pinned} searching={Boolean(query.trim())} git={gitByProject} actions={actions} />
       <QuotaOverview />
 

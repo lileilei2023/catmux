@@ -165,6 +165,8 @@ export interface CreateSessionRequest {
   parent_session_id?: string;
   /** Sent out from this chat: listed under it in the side bar. */
   origin_session_id?: string;
+  /** Open it as a tab next to origin_session_id, or next to the chat that one is a tab of. */
+  side?: boolean;
   /** Must be true to override cold-cache Fork warning. */
   confirmColdFork?: boolean;
   cols?: number;

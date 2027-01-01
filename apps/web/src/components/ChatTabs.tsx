@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
-import { parseLocalAddress, previewHost, type ChatTab, type Session } from '@relay/shared';
+import { parseLocalAddress, previewHost, rootOf, sidesOf, type ChatTab, type Session } from '@relay/shared';
 import { closeTab, connectTab, renameTab, resizeTab, setTabUrl, typeInTab } from '../api/tabsApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -11,6 +11,7 @@ import { shortcutText } from '../utils/shortcuts';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { FileTab } from './FileTab';
 import { Icon } from './Icon';
+import { AGENT_META, AgentIcon } from './ModelEffortPicker';
 import type { IconName } from './icons';
 import { LiveTerminal, type TerminalSource, type TerminalStatus } from './LiveTerminal';
 
@@ -124,8 +125,11 @@ function Divider({ share, onShare }: { share: number; onShare: (share: number, d
 
 /** The chat itself, and what was opened next to it. Tabs that were looked at stay as they are while another one is in front. */
 export function ChatTabs({ session, children }: { session: Session; children: ReactNode }) {
-  const { tabsBySession, showToast, composerDraftSeed, chatAnchor, terminalOpen, openTab, openPromptDialog, inspectorHidden, setInspectorHidden } = useRelay();
-  const chat = session.id;
+  const { tabsBySession, showToast, composerDraftSeed, chatAnchor, terminalOpen, openTab, openPromptDialog, inspectorHidden, setInspectorHidden, sessions, selectSession, updateSession, deleteSession } = useRelay();
+  // The tabs are those of the chat this one was opened next to; which chat is on screen is the page's business.
+  const root = rootOf(sessions, session);
+  const sides = sidesOf(sessions, root);
+  const chat = root.id;
   const tabs = tabsBySession[chat];
   const view = useTabView(chat);
   const [visited, setVisited] = useState<string[]>([]);
@@ -143,7 +147,31 @@ export function ChatTabs({ session, children }: { session: Session; children: Re
   const second = front === 'chat' ? view.beside : front;
   const beside = view.beside !== null && room >= ROOM && second && there(second) ? second : null;
   const seen = (id: string) => id === front || id === beside || (id === 'chat' && beside !== null);
-  const choose = (id: string) => showTab(chat, id);
+  const keyOf = (s: Session) => (s.id === root.id ? 'chat' : `side:${s.id}`);
+  const members = [root, ...sides];
+  /** The tab that is lit: one of the chats, or what is in front of them. */
+  const lit = front === 'chat' ? keyOf(session) : front;
+  const choose = (id: string) => {
+    const other = members.find(s => keyOf(s) === id);
+    if (other && other.id !== session.id) selectSession(other.id);
+    showTab(chat, other ? 'chat' : id);
+  };
+  /** "Codex", and "Codex 2" for the second one. */
+  const nameOf = (s: Session) => {
+    if (!sides.length) return '对话';
+    const agent = s.agent_cli ?? 'claude';
+    const n = members.filter(x => (x.agent_cli ?? 'claude') === agent).indexOf(s);
+    return `${AGENT_META[agent].shortLabel}${n ? ` ${n + 1}` : ''}`;
+  };
+  /** Put away, not lost; one that was never used leaves nothing behind. */
+  async function leave(s: Session) {
+    if (s.id === session.id) selectSession(root.id);
+    if (!s.last_active_at && s.status !== 'running') await deleteSession(s.id); else await updateSession(s.id, { archived: true });
+  }
+  const closeSide = (s: Session) => {
+    if (s.status !== 'running' && s.status !== 'needs_you') return void leave(s);
+    openPromptDialog({ mode: 'confirm', danger: true, title: `关闭正在工作的 ${nameOf(s)}？`, description: '它会停下来并归档，之后可以在左侧「已归档」里找回。', confirmLabel: '关闭', onConfirm: () => leave(s) });
+  };
 
   useLayoutEffect(() => {
     const el = panes.current!;
@@ -217,12 +245,12 @@ export function ChatTabs({ session, children }: { session: Session; children: Re
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat, known]);
   const unsplit = () => setTabView(chat, { beside: null });
-  const all = ['chat', ...(tabs ?? []).map(t => t.id)];
-  const step = (by: number) => { const next = all[(all.indexOf(front) + by + all.length) % all.length]; choose(next); return next; };
+  const all = [...members.map(keyOf), ...(tabs ?? []).map(t => t.id)];
+  const step = (by: number) => { const next = all[(all.indexOf(lit) + by + all.length) % all.length]; choose(next); return next; };
   const frontTab = tabs?.find(t => t.id === front);
   useShortcuts({
     ...(session.archived ? {} : { terminal: () => void openTab(chat, 'terminal') }),
-    ...(frontTab ? { close: () => close([frontTab]) } : {}),
+    ...(frontTab ? { close: () => close([frontTab]) } : lit !== 'chat' ? { close: () => closeSide(session) } : {}),
     prev: () => step(-1), next: () => step(1),
   });
 
@@ -247,19 +275,26 @@ export function ChatTabs({ session, children }: { session: Session; children: Re
     e.preventDefault();
     document.getElementById(`chat-tab-${step(by)}`)?.focus();
   };
-  const button = (id: string, icon: IconName, label: string, title?: string) => <button id={`chat-tab-${id}`} type="button" role="tab" className="chat-tab-main" title={title}
-    aria-selected={front === id} aria-controls={`chat-pane-${id}`} tabIndex={front === id ? 0 : -1} onClick={() => choose(id)}>
-    <Icon name={icon} size={14} /><span className="cut">{label}</span></button>;
-  const classes = (id: string) => `chat-tab ${front === id ? 'sel' : seen(id) ? 'is-beside' : ''}`;
+  const button = (id: string, icon: ReactNode, label: string, title?: string) => <button id={`chat-tab-${id}`} type="button" role="tab" className="chat-tab-main" title={title}
+    aria-selected={lit === id} aria-controls={`chat-pane-${id.startsWith('side:') ? 'chat' : id}`} tabIndex={lit === id ? 0 : -1} onClick={() => choose(id)}>
+    {icon}<span className="cut">{label}</span></button>;
+  const classes = (id: string) => `chat-tab ${lit === id ? 'sel' : seen(id) || (beside && id === keyOf(session)) ? 'is-beside' : ''}`;
   const splittable = beside ?? (front === 'chat' ? null : front);
 
   return <>
     <div className="chat-tabs">
       <div className="chat-tablist" role="tablist" aria-label="对话的标签" ref={bar} onKeyDown={onKey}>
-        <span className={classes('chat')}>{button('chat', 'MessageSquare', '对话')}</span>
+        {members.map(s => <span key={s.id} className={classes(keyOf(s))} onContextMenu={s === root ? undefined : e => openMenu(e, [
+          { id: 'apart', label: '移成单独的对话', icon: 'ArrowUpRight', onSelect: async () => { if (await updateSession(s.id, { origin_session_id: null })) showToast('已移到左侧列表'); } },
+          { type: 'separator' },
+          { id: 'close', label: '关闭', icon: 'X', shortcut: lit === keyOf(s) ? shortcutText('close') : undefined, onSelect: () => closeSide(s) },
+        ])} onMouseDown={(e: MouseEvent) => { if (e.button === 1) e.preventDefault(); }} onAuxClick={e => { if (e.button === 1 && s !== root) closeSide(s); }}>
+          {button(keyOf(s), <>{s.status === 'running' && s.id !== session.id && <Icon name="LoaderCircle" size={13} className="spin dim" />}<AgentIcon agent={s.agent_cli ?? 'claude'} size={14} />{s.status === 'needs_you' && <span className="dot orange" title="需要你" />}</>, nameOf(s), s.title)}
+          {s !== root && <button type="button" className="icon" aria-label={`关闭${nameOf(s)}`} title="关闭并归档" onClick={() => closeSide(s)}><Icon name="X" size={13} /></button>}
+        </span>)}
         {tabs?.map(tab => <span key={tab.id} className={`${classes(tab.id)} ${tab.state === 'ended' ? 'is-ended' : ''}`} onContextMenu={e => openMenu(e, menuOf(tab))}
           onMouseDown={(e: MouseEvent) => { if (e.button === 1) e.preventDefault(); }} onAuxClick={e => { if (e.button === 1) close([tab]); }}>
-          {button(tab.id, TAB_ICON[tab.kind], tab.title, tab.path ?? tab.url ?? undefined)}
+          {button(tab.id, <Icon name={TAB_ICON[tab.kind]} size={14} />, tab.title, tab.path ?? tab.url ?? undefined)}
           <button type="button" className="icon" aria-label={`关闭${tab.title}`} title={tab.kind === 'terminal' ? '关闭，并结束里面运行的程序' : '关闭'} onClick={() => close([tab])}><Icon name="X" size={13} /></button>
         </span>)}
       </div>
@@ -276,13 +311,13 @@ export function ChatTabs({ session, children }: { session: Session; children: Re
     </div>
     <ContextMenu menu={menu} onClose={closeMenu} className="tab-menu" />
     <div ref={panes} className={`chat-panes ${beside ? 'is-split' : ''}`} style={{ '--share': share ?? view.share } as CSSProperties}>
-      <div id="chat-pane-chat" className="chat-pane" role="tabpanel" aria-labelledby="chat-tab-chat" hidden={!seen('chat')}>{children}</div>
+      <div id="chat-pane-chat" className="chat-pane" role="tabpanel" aria-labelledby={`chat-tab-${keyOf(session)}`} hidden={!seen('chat')}>{children}</div>
       {beside && <Divider share={share ?? view.share} onShare={(next, done) => { setShare(done ? null : next); if (done) setTabView(chat, { share: next }); }} />}
       {tabs?.filter(tab => seen(tab.id) || visited.includes(tab.id)).map(tab => {
         const shown = seen(tab.id);
         return <div key={tab.id} id={`chat-pane-${tab.id}`} className="chat-pane" role="tabpanel" aria-labelledby={`chat-tab-${tab.id}`} hidden={!shown}>
-          {tab.kind === 'browser' ? <BrowserTab tab={tab} session={session} shown={shown} /> : tab.kind === 'file' ? <FileTab tab={tab} session={session} shown={shown} />
-            : <TerminalTab tab={tab} session={session} />}</div>;
+          {tab.kind === 'browser' ? <BrowserTab tab={tab} session={root} shown={shown} /> : tab.kind === 'file' ? <FileTab tab={tab} session={root} shown={shown} />
+            : <TerminalTab tab={tab} session={root} />}</div>;
       })}
     </div>
   </>;
