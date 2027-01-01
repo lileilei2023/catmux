@@ -730,6 +730,7 @@ export interface CodexAgentMeta {
   parent: string | null;
   path: string | null;
   nickname: string | null;
+  cwd: string | null;
   /** Lines before this ordinal are the parent's history, copied over. */
   start: number;
 }
@@ -737,11 +738,11 @@ export interface CodexAgentMeta {
 export function parseCodexAgentMeta(text: string): CodexAgentMeta {
   const field = (key: string) => new RegExp(`"${key}": *"([^"]*)"`).exec(text)?.[1] ?? null;
   const start = Number(/"subagent_history_start_ordinal": *(\d+)/.exec(text)?.[1] ?? 0);
-  return { id: field('id'), parent: field('parent_thread_id'), path: field('agent_path'), nickname: field('agent_nickname'), start };
+  return { id: field('id'), parent: field('parent_thread_id'), path: field('agent_path'), nickname: field('agent_nickname'), cwd: field('cwd'), start };
 }
 
 /** The keys parseCodexAgentMeta reads, for `grep -oE` on the executor. */
-export const CODEX_META_GREP = `"(id|parent_thread_id|agent_path|agent_nickname|subagent_history_start_ordinal)": *("[^"]*"|[0-9]+)`;
+export const CODEX_META_GREP = `"(id|parent_thread_id|agent_path|agent_nickname|cwd|subagent_history_start_ordinal)": *("[^"]*"|[0-9]+)`;
 
 /** Lines of a record that tell a subagent's state, words and usage; the rest stays on the executor. */
 export const CODEX_AGENT_TYPES = ['task_started', 'task_complete', 'turn_aborted', 'error', 'token_count', 'turn_context', 'user_message', 'agent_message'];

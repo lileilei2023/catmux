@@ -46,7 +46,9 @@ export function codexCommand(o: CodexJob): string {
     : `codex exec --json${effort} -s ${o.sandbox}${output} --skip-git-repo-check -C ${shellQuote(o.cwd)} -`;
   // The size of the thread's record before and after marks which requests in it are this job's.
   const thread = o.resumeThread ?? `$(sed -n 's/^{"type":"thread.started","thread_id":"\\([A-Za-z0-9-]*\\)".*/\\1/p' "$HOME/.relay/jobs/${o.id}/out.log" | head -n 1)`;
-  return `${o.relayOut ? `export RELAY_OUT=${shellQuote(o.relayOut)}\n` : ''}mark() { printf '{"type":"relay.%s","bytes":%s}\\n' "$1" "$(($(find "\${CODEX_HOME:-$HOME/.codex}/sessions" -name "rollout-*-$2.jsonl" -exec cat {} + 2>/dev/null | wc -c)))"; }
+  // A Relay started from a Claude chat must not pass its jobs off as that chat's (see subagents.ts).
+  return `unset CLAUDE_CODE_SESSION_ID
+${o.relayOut ? `export RELAY_OUT=${shellQuote(o.relayOut)}\n` : ''}mark() { printf '{"type":"relay.%s","bytes":%s}\\n' "$1" "$(($(find "\${CODEX_HOME:-$HOME/.codex}/sessions" -name "rollout-*-$2.jsonl" -exec cat {} + 2>/dev/null | wc -c)))"; }
 ${o.resumeThread ? `mark start ${thread}\n` : ''}${run}
 code=$?; mark end "${thread}"; exit $code`;
 }
