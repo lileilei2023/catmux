@@ -1913,10 +1913,10 @@ with os.scandir(fd) as it:
           if (!place) return reply.code(404).send({ error: 'Session or artifact not found' });
           // Module scripts, their style sheets and fonts are always asked for with CORS; app.ts lets nothing else through.
           if (req.headers.origin === 'null') reply.header('Access-Control-Allow-Origin', 'null');
-          if (needsStream(req.params['*'])) {
+          if (needsStream(req.params['*']) || req.query.download === '1') {
             const file = await mediaLocation(place, req.params['*']);
             return streamMedia(ctx, req, reply, { ...file, cwd: place.cwd,
-              type: RAW_TYPES[path.posix.extname(file.file).toLowerCase()], download: req.query.download === '1' });
+              type: RAW_TYPES[path.posix.extname(file.file).toLowerCase()] ?? 'application/octet-stream', download: req.query.download === '1' });
           }
           const { path: relPath, bytes } = await readWorkspaceFile(place, req.params['*'], MAX_RAW_BYTES);
           assertPreviewSize(bytes.length);

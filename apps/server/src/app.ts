@@ -18,6 +18,7 @@ import { PREVIEW_HEADER, Previews } from './preview.js';
 import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerDepartureRoutes } from './routes/departures.js';
+import { registerFileOpsRoutes } from './routes/file-ops.js';
 import { registerFlowRoutes } from './routes/flow.js';
 import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -331,6 +332,7 @@ export async function createRelayApp(
   registerProjectRoutes(app, ctx);
   registerRemoteHostRoutes(app, ctx);
   registerSessionRoutes(app, ctx);
+  registerFileOpsRoutes(app, ctx);
   registerHookRoutes(app, ctx);
   registerNeedsYouRoutes(app, ctx);
   registerInsightsRoutes(app, ctx);
