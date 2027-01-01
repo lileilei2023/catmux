@@ -2,7 +2,7 @@
 // replies (Claude, Codex or Antigravity) and hands them on. No model calls.
 
 import {
-  canPlan, parseFlowBlocks, parseReview, withFlowNote,
+  canPlan, commandLine, isCommand, parseFlowBlocks, parseReview, withFlowNote,
   type FlowBlock, type FlowMode, type PlannedItem, type Session,
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
@@ -29,6 +29,7 @@ export class ConversationFlow {
 
   /** Text to hand to the CLI, and the marker stored with the user's message. */
   public outgoing(session: Session, text: string, mode?: FlowMode): { text: string; flow?: FlowMode } {
+    if ((session.agent_cli ?? 'claude') === 'claude' && isCommand(text)) return { text: commandLine(text) };
     if (!mode || text.trimStart().startsWith('/') || this.blocker(session)) return { text };
     if (mode !== 'train') {
       const project = this.ctx.db.getProject(session.project_id)!;

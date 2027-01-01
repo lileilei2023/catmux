@@ -26,6 +26,8 @@ import { ChatTabs } from './tabs.js';
 import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
 import { SuggestionWatcher } from '../runners/suggestions.js';
+import { CommandLister } from '../runners/commands.js';
+import { CommandWatcher } from '../runners/command-watch.js';
 import { ToolChecker } from '../runners/tools.js';
 import { relayStateDir, shellExec, type TmuxOptions } from '../runners/tmux.js';
 import { plainExec } from '../runners/transcript-files.js';
@@ -71,6 +73,7 @@ export class RouteContext {
   public readonly ghExec?: GhExecFn;
   public readonly gitRunner?: CommandRunner;
   public readonly tools: ToolChecker;
+  public readonly commands: CommandLister;
   /** Where Claude keeps transcripts, when not ~/.claude/projects. */
   public readonly claudeProjectsRoot?: string;
 
@@ -98,6 +101,7 @@ export class RouteContext {
 
   public readonly menus: MenuWatcher = new MenuWatcher(this);
   public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
+  public readonly commandWatch: CommandWatcher = new CommandWatcher(this);
   public readonly settings: SettingsStore;
   public readonly tabs: ChatTabs;
   public readonly outputFiles: OutputFiles;
@@ -151,6 +155,7 @@ export class RouteContext {
     this.gitRunner = params.gitRunner;
     this.claudeProjectsRoot = params.claudeProjectsRoot;
     this.tools = new ToolChecker(params.remoteSshOpts);
+    this.commands = new CommandLister(params.remoteSshOpts);
     for (const runner of [params.registry.get('native'), params.remoteRunner]) {
       if (runner?.needsCli) runner.fit = (input) => this.fitInput(input);
     }
@@ -507,6 +512,21 @@ export class RouteContext {
     return last?.kind === 'user' && String(last.payload.text ?? '').trimStart().startsWith('/');
   }
 
+  /** Nothing came after this message of the user. */
+  public lastSaid(sessionId: string, text: string): boolean {
+    const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
+    return last?.kind === 'user' && String(last.payload.text ?? '').trim() === text;
+  }
+
+  /** A slash command that started no turn is done; `unknown` is one the CLI does not have. */
+  public commandOver(sessionId: string, unknown: string | null): void {
+    if (unknown) {
+      const data = this.db.appendEvent({ session_id: sessionId, kind: 'system', payload: { level: 'warn', code: 'unknown_command', message: `没有 ${unknown} 这个命令。在输入框打 / 可以看到能用的命令。` } });
+      this.sse.broadcast({ type: 'event', data });
+    }
+    this.setStatus(sessionId, 'idle');
+  }
+
   /** The newest thing said in the chat is a finished reply. */
   public turnIsOver(sessionId: string): boolean {
     const last = this.db.listEvents(sessionId, { limit: 50 }).filter((e) => !e.parent_tool_use_id && TURN_KINDS.has(e.kind)).at(-1);
@@ -574,6 +594,7 @@ export class RouteContext {
     this.sse.broadcast({ type: 'event', data: event });
     if (lanes.length) await this.db.sendingForTasks(lanes, () => resolved.runner.sendMessage(session.id, text));
     else await resolved.runner.sendMessage(session.id, text);
+    this.commandWatch.sent(session.id, text);
   }
 
   public isSessionActive(sessionId: string): boolean {
@@ -619,6 +640,7 @@ export class RouteContext {
   public clearTerminalBuffer(sessionId: string): void {
     this.menus.forget(sessionId);
     this.suggestions.forget(sessionId);
+    this.commandWatch.forget(sessionId);
     this.terminalBuffer.delete(sessionId);
     this.screens.get(sessionId)?.dispose();
     this.screens.delete(sessionId);

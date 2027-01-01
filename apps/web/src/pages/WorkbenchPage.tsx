@@ -1,4 +1,5 @@
 import { useAttachments } from '../components/Attachments';
+import { useCommandMenu } from '../components/CommandMenu';
 import { createItem, listPipelines, listTasks, startPoolDraft } from '../api/flowApi';
 import { errorText } from '../api/request';
 import type { FlowMode, Task } from '@relay/shared';
@@ -8,8 +9,10 @@ import {
   BUILTIN_PIPELINES,
   FLOW_AGENTS,
   canPlan,
+  commandAction,
   pipelineIdForTemplate,
   type AgentCli,
+  type CommandAction,
   type PermissionMode,
   type Session,
   type UpdateSessionRequest,
@@ -76,6 +79,8 @@ export function WorkbenchPage() {
     dismissPoolDraft,
     retainPoolDraftGroups,
     selectSession,
+    startChat,
+    setTerminalOpen,
     suggestions,
     setNewSessionModalOpen,
     setProjectModalOpen,
@@ -139,7 +144,7 @@ export function WorkbenchPage() {
     if (busy || !target || (!draft.trim() && !attachments.hasFiles)) return;
     setSending(true);
     try {
-      const [title, ...rest] = (await attachments.prepare(draft.trim(), hostId)).split('\n').map(line => line.trim()).filter(Boolean);
+      const [title, ...rest] = (await attachments.prepare(draft.trim(), hostId, true)).split('\n').map(line => line.trim()).filter(Boolean);
       const item = await createItem(target.id, title.slice(0, 200), rest, 'chat');
       clearSent();
       showToast(`已登记为 #${item.number}，在主页可以开始`);
@@ -228,6 +233,31 @@ export function WorkbenchPage() {
   }, [activeSession?.id]);
 
   const agentNow = (pendingSwitch ?? sessionConfig ?? quickPicker).agentCli;
+  /** Sending is defined further down, separately for a new chat and an open one. */
+  const sendRef = useRef<(text?: string) => void>(() => {});
+  function act(action: CommandAction) {
+    setDraft('');
+    if (action === 'new') {
+      if (activeSession) startChat(activeSession.project_id);
+      return;
+    }
+    document.querySelector<HTMLButtonElement>(action === 'model' ? '.composer .mep-trigger' : '.composer .perm-trigger')?.click();
+  }
+  const commandMenu = useCommandMenu({
+    where: activeSession && !pendingSwitch ? `session=${activeSession.id}` : target ? `project=${target.id}` : null,
+    agent: agentNow, draft, off: Boolean(poolDraft) || busy,
+    onPick: (command, run) => {
+      if (command.action) return act(command.action);
+      if (run) return sendRef.current(command.name);
+      setDraft(`${command.name} `);
+      textareaRef.current?.focus();
+    },
+  });
+  /** A command whose answer only shows there. */
+  function showsOnTerminal(text: string) {
+    const name = text.trim().split(/\s/)[0];
+    return commandMenu.commands.some(c => c.terminal && c.name === name);
+  }
   const atProjectRoot = !!target && (!activeSession || (activeSession.project_id === target.id && activeSession.cwd === target.cwd));
   /** The chat itself can split requirements and board them, no extra session. */
   const inChat = canPlan(agentNow) && atProjectRoot;
@@ -288,11 +318,13 @@ export function WorkbenchPage() {
   }
 
   if (!activeSession) {
-    const handleQuickStart = async () => {
+    const handleQuickStart = async (said = draft) => {
       if (!activeProject || sending) return;
       if (quickModelError) { showToast(quickModelError); return; }
       if (readingModels && quickChoice.agentCli === 'codex' && quickChoice.model) return;
-      if (!poolDraft && !draft.trim() && !attachments.hasFiles) return;
+      if (!poolDraft && !said.trim() && !attachments.hasFiles) return;
+      const action = poolDraft || attachments.hasFiles ? null : commandAction(said);
+      if (action) return act(action);
       setSending(true);
       try {
         if (poolDraft) {
@@ -322,7 +354,7 @@ export function WorkbenchPage() {
           void reloadHome();
           return;
         }
-        const text = await attachments.prepare(draft.trim(), hostId);
+        const text = await attachments.prepare(said.trim(), hostId);
         const created = await createSession({
           project_id: activeProject.id,
           remote_host_id: activeProject.remote_host_id ?? null,
@@ -339,6 +371,7 @@ export function WorkbenchPage() {
         if (created) {
           startedWith(created);
           clearSent();
+          if (showsOnTerminal(text)) setTerminalOpen(true, created.id);
         }
       } catch (err) {
         if (poolDraft) setPoolFailure({ key: poolDraft.key, message: `需求未能全部开始：${errorText(err)}` });
@@ -348,7 +381,9 @@ export function WorkbenchPage() {
       }
     };
 
+    sendRef.current = text => void handleQuickStart(text);
     const handleQuickKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (commandMenu.onKeyDown(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
         void handleQuickStart();
@@ -393,6 +428,7 @@ export function WorkbenchPage() {
           </div>
 
           <div className="composer quick-composer" {...(poolDraft ? {} : attachments.handlers)}>
+            {commandMenu.menu}
             {!poolDraft && preview}
             {quickModelError && <div className="notice err" role="alert">{quickModelError}</div>}
             {poolDraft && <div className="row wrap">
@@ -411,6 +447,7 @@ export function WorkbenchPage() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleQuickKeyDown}
+              {...commandMenu.box}
               placeholder={`给 ${AGENT_META[quickPicker.agentCli].label} 发消息…（回车发送，Shift+回车换行）`}
               aria-label={poolDraft ? '编辑需求池草稿' : '输入首条指令创建新对话'}
               disabled={Boolean(poolDraft && busy)}
@@ -475,25 +512,32 @@ export function WorkbenchPage() {
   // A chat started inside the task's worktree has nowhere to run once it is boarded.
   const worktreeGone = (linked?.status === 'boarded' || linked?.status === 'done') && activeSession.cwd.includes('/.relay/worktrees/');
 
-  const handleSend = async () => {
+  const handleSend = async (said = draft) => {
     if (busy) return;
-    if (pendingSwitch) return handleStartWithNewModel();
-    if (!draft.trim() && !attachments.hasFiles) return;
+    const action = attachments.hasFiles ? null : commandAction(said);
+    if (action) return act(action);
+    if (pendingSwitch) return handleStartWithNewModel(said);
+    if (!said.trim() && !attachments.hasFiles) return;
     setSending(true);
     try {
       // The message is meant for the model on display; when that was refused, it stays in the box.
       const saved = await modelSaves.current.get(activeSession.id)?.done;
       if (saved === false) return;
-      const text = await attachments.prepare(draft.trim(), hostId);
-      if (await sendMessage(activeSession.id, text, flow)) clearSent();
+      const text = await attachments.prepare(said.trim(), hostId);
+      if (await sendMessage(activeSession.id, text, flow)) {
+        clearSent();
+        if (showsOnTerminal(text)) setTerminalOpen(true, activeSession.id);
+      }
     } catch (err) { showToast(String(err));
     } finally {
       setSending(false);
     }
   };
 
+  sendRef.current = text => void handleSend(text);
   const next = pendingSwitch ? null : suggestion;
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (commandMenu.onKeyDown(e)) return;
     if (e.key === 'Tab' && next && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       takeSuggestion();
@@ -593,11 +637,11 @@ export function WorkbenchPage() {
     }
   };
 
-  const handleStartWithNewModel = async () => {
+  const handleStartWithNewModel = async (said = draft) => {
     if (!pendingSwitch || switchingSession) return;
     setSwitchingSession(true);
     try {
-      const initialPrompt = await attachments.prepare(draft.trim(), hostId) || undefined;
+      const initialPrompt = await attachments.prepare(said.trim(), hostId) || undefined;
       const created = await createSession({
         project_id: activeSession.project_id,
         remote_host_id: activeSession.remote_host_id ?? null,
@@ -656,6 +700,7 @@ export function WorkbenchPage() {
             </div>
           ) : (
           <div className="composer" {...attachments.handlers}>
+            {commandMenu.menu}
             {preview}
             {pendingSwitch && (
               <div className="model-switch-banner row wrap">
@@ -705,6 +750,7 @@ export function WorkbenchPage() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
+              {...commandMenu.box}
               placeholder={
                 next ? '' : pendingSwitch
                   ? `将以 ${AGENT_META[pendingSwitch.agentCli].label} (${getModelDisplayLabel(pendingSwitch.agentCli, pendingSwitch.model)}) 新建对话并发送…（Enter 创建并发送，Shift+Enter 换行）`

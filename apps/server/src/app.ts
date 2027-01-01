@@ -394,6 +394,7 @@ export async function createRelayApp(
     ctx.subagents.close();
     ctx.menus.close();
     ctx.suggestions.close();
+    ctx.commandWatch.close();
     ctx.limits.close();
     ctx.git.close();
     ctx.cancelAllPendingNeedsYou();

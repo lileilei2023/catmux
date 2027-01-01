@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import { ATTACHMENT_MAX_BYTES, type RemoteHost } from '@relay/shared';
+import { ATTACHMENT_MAX_BYTES, isPastedName, type RemoteHost } from '@relay/shared';
 import { buildSshBaseArgs, formatSshDestination, shellQuote } from '../runners/remote/ssh-control.js';
 import type { RouteContext } from './context.js';
 
@@ -29,6 +29,10 @@ function uploadSSH(ctx: RouteContext, host: RemoteHost, name: string, bytes: Buf
   });
 }
 
+/** What the chat shows again later: pictures, and long texts that were pasted. */
+const keptType = (name: string): string | undefined =>
+  isPastedName(name) ? 'text/plain; charset=utf-8' : IMAGE_TYPES[name.split('.').pop()!.toLowerCase()];
+
 const IMAGE_TYPES: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
 };
@@ -39,7 +43,7 @@ export function registerAttachmentRoutes(app: FastifyInstance, ctx: RouteContext
   const store = dbPath.includes(':memory:')
     ? join(tmpdir(), 'relay-attachments-' + process.pid) : join(dirname(resolve(dbPath)), 'attachments');
   const keep = async (path: string, bytes: Buffer) => {
-    const type = IMAGE_TYPES[basename(path).split('.').pop()!.toLowerCase()];
+    const type = keptType(basename(path));
     if (!type) return;
     try {
       const dir = join(store, basename(dirname(path)));
@@ -77,7 +81,7 @@ export function registerAttachmentRoutes(app: FastifyInstance, ctx: RouteContext
 
   app.get<{ Params: { token: string; name: string } }>('/api/attachments/:token/:name', async (req, reply) => {
     const { token, name } = req.params;
-    const type = IMAGE_TYPES[name.split('.').pop()!.toLowerCase()];
+    const type = keptType(name);
     if (!type || !/^relay-upload[.-][\w-]+$/.test(token) || /[\\/\0]/.test(name) || name.startsWith('.')) {
       return reply.code(404).send({ error: '附件不存在' });
     }

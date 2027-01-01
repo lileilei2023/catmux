@@ -337,7 +337,17 @@ export interface MessageAttachment {
   /** Relay's own copy, used for thumbnails. */
   url: string;
   image: boolean;
+  /** A long text that was pasted into the message box. */
+  pasted?: boolean;
 }
+
+/** From here on a pasted text goes along as a file instead of filling the message box. */
+const PASTE_LINES = 25;
+const PASTE_CHARS = 2000;
+export const pastedLines = (text: string): number => text.replace(/\s+$/, '').split(/\r\n?|\n/).length;
+export const isLongPaste = (text: string): boolean => text.length >= PASTE_CHARS || pastedLines(text) >= PASTE_LINES;
+export const pastedName = (text: string): string => `粘贴的文本_${pastedLines(text)}行.txt`;
+export const isPastedName = (name: string): boolean => /^粘贴的文本_\d+行\.txt$/.test(name);
 
 const ATTACHMENT_RE = /^(?:\[((?:图|附件)\d+)\] )?(\/[^\n]*\/(relay-upload[.-][\w-]+)\/([^/\n]+))$/gm;
 
@@ -353,7 +363,7 @@ export function splitAttachments(text: string): { body: string; files: MessageAt
     const image = /\.(png|jpe?g|gif|webp)$/i.test(name);
     const fallback = image ? `图${(images += 1)}` : `附件${(others += 1)}`;
     files.push({
-      label: label ?? fallback, path, name, image,
+      label: label ?? fallback, path, name, image, ...(isPastedName(name) ? { pasted: true } : {}),
       url: `/api/attachments/${encodeURIComponent(token)}/${encodeURIComponent(name)}`,
     });
     return '';

@@ -760,6 +760,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
         callbacks,
       );
       claudeSessionId = started.claudeSessionId;
+      ctx.commandWatch.sent(session.id, body.prompt ?? '');
     } catch (err) {
       ctx.markSessionInactive(session.id);
       ctx.clearTerminalBuffer(session.id);
@@ -1429,6 +1430,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       await ctx.beginTurnFiles(session);
       ctx.observeMediaPaths(session, userEvent.payload);
       await runner.sendMessage(session.id, out.text);
+      ctx.commandWatch.sent(session.id, text);
       return reply.code(200).send({ ok: true, event: userEvent });
     },
   );
