@@ -191,3 +191,74 @@ it('says why a terminal does not open', async () => {
   expect(missing.note).toMatch(/No such file|not found|can't cd/i);
   await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'other' }, 400);
 }, 30_000);
+
+it('opens a file of the workspace once, and nothing outside it', async () => {
+  const s = chat(false);
+  const show = (file: unknown, code = 201): Promise<ChatTab> => call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'file', path: file }, code);
+  const first = await show('docs/a.md');
+  expect(first).toMatchObject({ kind: 'file', title: 'a.md', path: 'docs/a.md', url: null, state: 'open', note: null });
+  expect((await show('docs/b.md')).id).not.toBe(first.id);
+  // The same file, however it was written down.
+  for (const same of ['docs/a.md', './docs/x/../a.md', `${work}/docs/a.md`]) expect((await show(same, 200)).id).toBe(first.id);
+  expect((await list(s)).map((t) => t.path)).toEqual(['docs/a.md', 'docs/b.md']);
+  for (const bad of ['../secret', 'docs/../../secret', '/etc/passwd', `${work}-other/a`, work, '.git/config', 'a\\b', '', '.', 'docs/', undefined, 7]) await show(bad, 403);
+  expect(await list(s)).toHaveLength(2);
+
+  await call('POST', `/api/tabs/${first.id}/connect`, {}, 404);
+  await call('PATCH', `/api/tabs/${first.id}`, { title: 'x' }, 400);
+  await call('PATCH', `/api/tabs/${first.id}`, { url: '3000' }, 400);
+  await relay.close();
+  await open();
+  expect((await list(s))[0]).toEqual(first);
+  await call('DELETE', `/api/tabs/${first.id}`);
+  expect((await show('docs/a.md')).id).not.toBe(first.id);
+});
+
+it('counts files apart from terminals and web pages', async () => {
+  const s = chat(false);
+  for (let n = 0; n < 30; n += 1) await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'file', path: `f${n}` }, 201);
+  await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'file', path: 'one-more' }, 409);
+  await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'file', path: 'f3' }, 200);
+  for (let n = 0; n < 12; n += 1) await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'browser' }, 201);
+  await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'browser' }, 409);
+});
+
+it('keeps the name the user gave a tab until it is taken away', async () => {
+  const s = chat(false);
+  const shell = await add(s);
+  const page: ChatTab = await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'browser' }, 201);
+  const rename = (id: string, title: string): Promise<ChatTab> => call('PATCH', `/api/tabs/${id}`, { title });
+  expect((await rename(shell.id, '  构建\n 日志 ')).title).toBe('构建 日志');
+  expect(seen.at(-1)).toMatchObject({ type: 'tab', data: { id: shell.id, title: '构建 日志' } });
+  await rename(page.id, '后台');
+  // Another address changes the title below the name.
+  expect(await call('PATCH', `/api/tabs/${page.id}`, { url: '5173/a' })).toMatchObject({ title: '后台', url: 'http://localhost:5173/a' });
+  await relay.close();
+  await open();
+  expect((await list(s)).map((t) => t.title)).toEqual(['构建 日志', '后台']);
+  expect((await rename(shell.id, ' ')).title).toBe('终端 1');
+  expect((await rename(page.id, '')).title).toBe('localhost:5173');
+  expect((await rename(page.id, 'x'.repeat(200))).title).toHaveLength(60);
+  expect((await add(s)).title).toBe('终端 2');
+});
+
+it('goes on with the tabs of a database from before files and names', async () => {
+  const s = chat(false);
+  const { db } = relay.db;
+  db.exec(`DROP TABLE chat_tabs;
+    CREATE TABLE chat_tabs (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT,
+      remote_host_id TEXT, cwd TEXT NOT NULL, closing INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`);
+  const old = db.prepare('INSERT INTO chat_tabs (id, session_id, kind, title, url, remote_host_id, cwd, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)');
+  old.run('tab_a', s.id, 'browser', 'localhost:3000', 'http://localhost:3000/', work, 1);
+  await relay.close();
+  await open();
+  expect(await list(s)).toEqual([{ id: 'tab_a', session_id: s.id, kind: 'browser', title: 'localhost:3000', url: 'http://localhost:3000/', path: null, created_at: 1, state: 'open', note: null }]);
+  await call('POST', `/api/sessions/${s.id}/tabs`, { kind: 'file', path: 'a.md' }, 201);
+  expect((await call('PATCH', '/api/tabs/tab_a', { title: '前台' })).title).toBe('前台');
+  // An earlier Saidone writes without the new columns, and opening it once more changes nothing.
+  relay.db.db.prepare('INSERT INTO chat_tabs (id, session_id, kind, title, cwd, created_at) VALUES (?, ?, ?, ?, ?, ?)').run('tab_b', s.id, 'browser', '浏览器', work, 2);
+  await relay.close();
+  await open();
+  expect((await list(s)).map((t) => [t.title, t.path])).toEqual([['前台', null], ['浏览器', null], ['a.md', 'a.md']]);
+});

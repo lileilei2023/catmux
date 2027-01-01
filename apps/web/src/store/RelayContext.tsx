@@ -47,7 +47,8 @@ import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
 import { errorText } from '../api/request';
-import { listTabs } from '../api/tabsApi';
+import { addTab, listTabs, setTabUrl } from '../api/tabsApi';
+import { showTab, split } from './tabView';
 import { onceStore } from '../utils/attention';
 import { fromDeletedSession, fromDeletedTask, homeSnapshots, withoutNeeds } from '../utils/home';
 import type { AgentLimits, GitState } from '@relay/shared';
@@ -265,6 +266,10 @@ interface RelayContextValue {
   updateArtifact: (artifactId: number, req: UpdateArtifactRequest) => Promise<Artifact | null>;
   deleteArtifact: (sessionId: string, artifactId: number) => Promise<boolean>;
   openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main', artifactId?: number) => Promise<void>;
+  /** Opens a tab above a chat and brings it to the front; says so when that does not work. */
+  openTab: (sessionId: string, kind: 'terminal' | 'browser', url?: string) => Promise<void>;
+  /** The same for a file, by its path from the root of the workspace. One that is open already comes to the front. */
+  openFileTab: (sessionId: string, path: string) => Promise<void>;
 }
 
 const RelayContext = createContext<RelayContextValue | null>(null);
@@ -949,14 +954,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     return disconnect;
   }, [scheduleDiffRefresh, leaveArchived, mergeRuns, onLimits, onGit, forgetHomeSession, invalidateHome, homeRequests, sessionRequests]);
 
-  // Global keyboard shortcuts (Cmd/Ctrl+N, Escape)
+  // The other keys are in utils/shortcuts.ts.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
-        if (projectModalOpen || budgetModalOpen || promptDialog !== null) return;
-        e.preventDefault();
-        openNewSessionModal(null);
-      } else if (e.key === 'Escape') {
+      if (e.key === 'Escape') {
         setProjectModalOpen(false);
         setNewSessionModalOpen(false);
         setBudgetModalOpen(false);
@@ -968,7 +969,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [projectModalOpen, budgetModalOpen, promptDialog, openNewSessionModal]);
+  }, []);
 
   const addRemoteHost = useCallback(
     async (req: CreateRemoteHostRequest): Promise<RemoteHost> => {
@@ -1541,17 +1542,42 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
+  const addTabTo = useCallback(async (sessionId: string, kind: ChatTab['kind'], path?: string) => {
+    const tab = await addTab(sessionId, { kind, path });
+    // The stream may be behind, and the tab is to be seen at once.
+    setTabs(({ [sessionId]: list, ...rest }) => ({ ...rest, [sessionId]: list && (list.some(t => t.id === tab.id) ? list : [...list, tab]) }));
+    showTab(sessionId, tab.id);
+    return tab;
+  }, []);
+  const openTab = useCallback(async (sessionId: string, kind: 'terminal' | 'browser', url?: string) => {
+    try {
+      const tab = await addTabTo(sessionId, kind);
+      if (url) await setTabUrl(tab.id, url);
+    } catch (err) { showToast(errorText(err)); }
+  }, [addTabTo, showToast]);
+
+  /** A chat is next to a tab right now, so a file has its place there. */
+  const besideRef = useRef<(id: string) => boolean>(() => false);
+  besideRef.current = id => split.shown === id && activeSessionId === id && activePage === 'work' && !trail.length && !openRunId;
   const openFilePreview = useCallback(
     async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main', artifactId?: number) => {
       try {
         const file = artifactId === undefined ? await apiClient.readFile(scope, id, path, root) : await apiClient.readArtifactFile(id, artifactId);
+        // One from the main checkout or outside the workspace has no tab.
+        if (scope === 'sessions' && !root && artifactId === undefined && besideRef.current(id) && !file.raw_url?.includes('/raw/main/')
+          && await addTabTo(id, 'file', path.startsWith('/') ? path : file.path).then(() => true, () => false)) return;
         setFilePreview({ ...file, scope, id });
       } catch (err) {
         showToast(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [showToast],
+    [showToast, addTabTo],
   );
+  const openFileTab = useCallback(async (sessionId: string, path: string) => {
+    // Nothing can be opened above an archived chat, but its files can still be read.
+    if (sessionsRef.current.find(s => s.id === sessionId)?.archived) return openFilePreview(sessionId, path);
+    try { await addTabTo(sessionId, 'file', path); } catch (err) { showToast(errorText(err)); }
+  }, [addTabTo, openFilePreview, showToast]);
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) ?? null,
@@ -1691,6 +1717,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     updateArtifact,
     deleteArtifact,
     openFilePreview,
+    openTab,
+    openFileTab,
   };
 
   return <RelayContext.Provider value={value}>{children}</RelayContext.Provider>;

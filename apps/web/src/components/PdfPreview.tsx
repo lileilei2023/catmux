@@ -11,8 +11,9 @@ export default function PdfPreview({ url, thumbnail = false }: { url: string; th
   const [error, setError] = useState(false);
   useEffect(() => {
     let active = true;
+    setError(false);
     const task = getDocument({ url, disableAutoFetch: true, disableStream: true });
-    void task.promise.then(document => { if (active) setPdf(document); }, () => { if (active) setError(true); });
+    void task.promise.then(document => { if (active) { setPdf(document); setPage(p => Math.min(p, document.numPages)); } }, () => { if (active) setError(true); });
     return () => { active = false; void task.destroy(); };
   }, [url]);
   useEffect(() => {

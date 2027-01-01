@@ -1,12 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { parseLocalAddress, type ChatTab, type Session, type TabsResponse, type TabTerminal } from '@relay/shared';
 import { TabStore, type TabRow } from '../db/tabs.js';
+import { isSafeRelativePath } from '../git/index.js';
 import { Previews } from '../preview.js';
 import { ShellTabs } from '../runners/shells.js';
 import type { TmuxOptions } from '../runners/tmux.js';
 import type { RouteContext } from './context.js';
 
 const MAX_TABS = 12;
+/** They cost nothing while nobody looks at them. */
+const MAX_FILES = 30;
+const MAX_NAME = 60;
 
 /** The tabs of all chats. They end with their chat, however that ends. */
 export class ChatTabs {
@@ -38,18 +44,29 @@ export class ChatTabs {
     return row?.closing ? null : row;
   }
 
-  view({ id, session_id, kind, title, url, created_at }: TabRow): ChatTab {
-    return { id, session_id, kind, title, url, created_at, ...(kind === 'terminal' ? this.shells.state(id) : { state: 'open', note: null }) };
+  view({ id, session_id, kind, title, name, url, path: file, created_at }: TabRow): ChatTab {
+    return { id, session_id, kind, title: name ?? title, url, path: file, created_at, ...(kind === 'terminal' ? this.shells.state(id) : { state: 'open', note: null }) };
   }
 
-  add(session: Session, kind: ChatTab['kind']): ChatTab {
+  /** The tab of this file, a new one when there is none yet. */
+  addFile(session: Session, file: string): ChatTab {
+    return this.create(session, 'file', path.posix.basename(file), file);
+  }
+
+  rename(row: TabRow, name: string | null): ChatTab {
+    this.store.setName(row.id, name);
+    this.changed(row.id);
+    return this.view({ ...row, name });
+  }
+
+  add(session: Session, kind: 'terminal' | 'browser'): ChatTab {
     if (kind === 'browser') return this.create(session, kind, '浏览器');
     const names = this.store.list(session.id).filter((row) => row.kind === 'terminal').map((row) => Number(/\d+$/.exec(row.title)?.[0] ?? 0));
     return this.create(session, kind, `终端 ${Math.max(0, ...names) + 1}`);
   }
 
-  private create(session: Session, kind: ChatTab['kind'], title: string): ChatTab {
-    const row = this.store.create({ session_id: session.id, kind, title, remote_host_id: session.remote_host_id ?? null, cwd: session.cwd });
+  private create(session: Session, kind: ChatTab['kind'], title: string, file?: string): ChatTab {
+    const row = this.store.create({ session_id: session.id, kind, title, path: file, remote_host_id: session.remote_host_id ?? null, cwd: session.cwd });
     this.changed(row.id);
     return this.view(row);
   }
@@ -91,6 +108,17 @@ const size = (body: { cols?: unknown; rows?: unknown } | undefined) => {
   return ok(body?.cols, 500) && ok(body?.rows, 250) ? { cols: body.cols as number, rows: body.rows as number } : null;
 };
 
+/** The file from the root of the workspace, or null when it is outside. Reading it is guarded again, by the file route. */
+function workspaceFile({ cwd, remote_host_id }: Session, given: unknown): string | null {
+  if (typeof given !== 'string' || given.length > 4096 || given.includes('\\')) return null;
+  const roots = [cwd];
+  if (!remote_host_id) try { roots.push(fs.realpathSync(cwd)); } catch { /* the folder is gone */ }
+  let file = path.posix.normalize(given.trim());
+  const root = roots.find((dir) => file.startsWith(`${dir.replace(/\/+$/, '')}/`));
+  if (root) file = file.slice(root.replace(/\/+$/, '').length + 1);
+  return file !== '.' && !file.endsWith('/') && isSafeRelativePath(file) ? file : null;
+}
+
 export function registerTabRoutes(app: FastifyInstance, ctx: RouteContext): void {
   type Tab = { Params: { id: string } };
   const { tabs } = ctx;
@@ -101,19 +129,33 @@ export function registerTabRoutes(app: FastifyInstance, ctx: RouteContext): void
     return { tabs: tabs.list(req.params.id) };
   });
 
-  app.post<Tab & { Body: { kind?: string } }>('/api/sessions/:id/tabs', async (req, reply) => {
+  app.post<Tab & { Body: { kind?: string; path?: string } }>('/api/sessions/:id/tabs', async (req, reply) => {
     const session = ctx.db.getSession(req.params.id);
     if (!session) return reply.code(404).send({ error: 'Session not found' });
     if (session.archived) return reply.code(409).send({ error: '请先取消归档' });
-    if (tabs.list(session.id).length >= MAX_TABS) return reply.code(409).send({ error: `一个对话最多开 ${MAX_TABS} 个标签` });
     const kind = req.body?.kind;
-    if (kind !== 'terminal' && kind !== 'browser') return reply.code(400).send({ error: 'kind must be terminal or browser' });
+    const open = tabs.list(session.id);
+    if (kind === 'file') {
+      const file = workspaceFile(ctx.withWorkRoot(session), req.body.path);
+      if (!file) return reply.code(403).send({ error: '只能打开这个对话工作目录里的文件' });
+      const same = open.find((tab) => tab.path === file);
+      if (same) return same;
+      if (open.filter((tab) => tab.kind === 'file').length >= MAX_FILES) return reply.code(409).send({ error: `一个对话最多开 ${MAX_FILES} 个文件标签` });
+      return reply.code(201).send(tabs.addFile(session, file));
+    }
+    if (kind !== 'terminal' && kind !== 'browser') return reply.code(400).send({ error: 'kind must be terminal, browser or file' });
+    if (open.filter((tab) => tab.kind !== 'file').length >= MAX_TABS) return reply.code(409).send({ error: `一个对话最多开 ${MAX_TABS} 个终端和浏览器标签` });
     return reply.code(201).send(tabs.add(session, kind));
   });
 
-  app.patch<Tab & { Body: { url?: string } }>('/api/tabs/:id', async (req, reply) => {
+  app.patch<Tab & { Body: { url?: string; title?: string } }>('/api/tabs/:id', async (req, reply) => {
     const row = tabs.get(req.params.id);
     if (!row) return reply.code(404).send(gone);
+    if (typeof req.body?.title === 'string') {
+      if (row.kind === 'file') return reply.code(400).send({ error: '文件标签用文件名，不能改名' });
+      // Left empty, it is called what it would be called anyway.
+      return tabs.rename(row, req.body.title.replace(/\s+/g, ' ').trim().slice(0, MAX_NAME) || null);
+    }
     const url = row.kind === 'browser' && typeof req.body?.url === 'string' ? parseLocalAddress(req.body.url) : null;
     if (!url) return reply.code(400).send({ error: '只能打开这台机器自己的网页：输入端口（3000）或 localhost 地址' });
     if (!row.remote_host_id && Number(new URL(url).port || 80) === ctx.port) return reply.code(400).send({ error: '这是 Saidone 自己的端口，不能在预览里打开' });
