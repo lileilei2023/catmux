@@ -1,7 +1,7 @@
 import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
 import { bareFileReferences, fileReference, mediaKind, parseFlowBody } from '@relay/shared';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
-import { parseInline, parseMarkdown, type Block, type Inline } from '../utils/markdown';
+import { parseInline, parseMarkdown, tightenCjk, type Block, type Inline } from '../utils/markdown';
 import { FlowBlockCard } from './FlowBlockCard';
 
 interface MarkdownBlockProps {
@@ -53,7 +53,7 @@ function Picture({ src, alt, links }: { src: string; alt: string; links: boolean
   return links && /^https?:\/\//i.test(src) ? <a href={src} target="_blank" rel="noopener noreferrer">{alt || src}</a> : <span>{alt || src}</span>;
 }
 
-const inline = (text: string) => nodes(parseInline(text));
+const inline = (text: string) => nodes(parseInline(tightenCjk(text)));
 
 function nodes(list: Inline[], links = true): ReactNode[] {
   return list.map((n, i) => {

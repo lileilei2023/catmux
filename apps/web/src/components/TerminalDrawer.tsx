@@ -11,6 +11,8 @@ export function TerminalDrawer({ session }: { session: Session }) {
   if (session.runner_mode !== 'native' || session.archived) return null;
   const host = remoteHosts.find(h => h.id === session.remote_host_id);
   const label = session.remote_host_id ? 'SSH · ' + (host?.name ?? '远端') : '本地终端';
+  // Closed, it is a button in the status bar; only a question brings it up.
+  if (!terminalOpen && session.status !== 'needs_you') return null;
   if (!terminalOpen) return (
     <div className="term-drawer collapsed">
       <div className="row term-head">

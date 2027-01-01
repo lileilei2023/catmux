@@ -42,6 +42,10 @@ const isTable = (lines: string[], i: number) =>
 const startsBlock = (lines: string[], i: number) =>
   FENCE.test(lines[i]) || HEADING.test(lines[i]) || RULE.test(lines[i]) || QUOTE.test(lines[i]) || ITEM.test(lines[i]) || isTable(lines, i);
 
+/** A full-width mark brings its own room, so a space behind it only leaves a hole. Code stays as it is. */
+export const tightenCjk = (text: string): string => text.split(/(`+[^`]*`+)/).map((part, i, all) => (i % 2 ? part
+  : part.replace(i < all.length - 1 ? /([：，。；、！？）」』”])(\*{1,3}|_{1,3})? +(?=\S|$)/g : /([：，。；、！？）」』”])(\*{1,3}|_{1,3})? +(?=\S)/g, '$1$2'))).join('');
+
 export function parseMarkdown(text: string): Block[] {
   return parse(text.replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n'));
 }

@@ -60,7 +60,7 @@ export function hitRateLines(rates: CacheHitRates): string[] {
 }
 
 export function StatusBar({ session, branch }: StatusBarProps) {
-  const { openSettings, limits: quotas, projects } = useRelay();
+  const { openSettings, limits: quotas, projects, sidebarFolded, terminalOpen, setTerminalOpen } = useRelay();
 
   const agentCli = session.agent_cli ?? 'claude';
   const isClaude = agentCli === 'claude';
@@ -96,6 +96,8 @@ export function StatusBar({ session, branch }: StatusBarProps) {
     <div className="row meta">
       <DeviceChip hostId={session.remote_host_id} project={projects.find(p => p.id === session.project_id)?.name} cwd={session.cwd} />
       <GitChip session={session} branch={branch} />
+      {session.runner_mode === 'native' && !session.archived && <button type="button" className={`git-chip ${terminalOpen ? 'is-on' : ''}`} aria-expanded={terminalOpen}
+        title={`${terminalOpen ? '收起' : '打开'}这个对话自己的终端`} onClick={() => setTerminalOpen(v => !v)}><Icon name="Terminal" size={13} /><span>终端</span></button>}
 
       {isClaude && session.last_active_at && (
         <span
@@ -110,15 +112,6 @@ export function StatusBar({ session, branch }: StatusBarProps) {
           {rates ? <span className="cache-hit-total">· {formatHitRate(rates.total)}</span> : <span className="cache-hit-unknown">· 命中未上报</span>}
         </span>
       )}
-      {!isClaude && (
-        <span
-          className="runner-lamp"
-          title={`${AGENT_META[agentCli].label} 交互式原生 PTY 会话`}
-        >
-          <span className={`dot ${session.status === 'running' ? 'live' : ''}`} />
-          <span>{AGENT_META[agentCli].shortLabel} · 交互式 PTY</span>
-        </span>
-      )}
       {(!isClaude || !session.last_active_at) && (
         <span className="cache-lamp cache-usage" title={rates ? hitRateLines(rates).join('\n') : `${AGENT_META[agentCli].label} 尚未上报可用于计算缓存命中率的用量`}>
           {rates ? <span className="cache-hit-total">缓存命中 {formatHitRate(rates.total)}</span> : <span className="cache-hit-unknown">缓存命中未上报</span>}
@@ -127,7 +120,8 @@ export function StatusBar({ session, branch }: StatusBarProps) {
 
       <span className="push" />
 
-      {limits && <span className="quota-pair"><QuotaPair limits={limits} now={nowMs} /></span>}
+      {/* The side bar has them, as long as it is there. */}
+      {limits && sidebarFolded && <span className="quota-pair"><QuotaPair limits={limits} now={nowMs} /></span>}
 
       {context && (
         <button

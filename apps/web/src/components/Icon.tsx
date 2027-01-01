@@ -58,28 +58,17 @@ export function ClaudeSpark() {
   );
 }
 
+const FILE_ICONS: Array<[RegExp, IconName]> = [
+  [/\.(test|spec)\./, 'FlaskConical'],
+  [/\.(md|mdx|txt|rst|pdf|docx?)$|^(license|readme|changelog)/, 'FileText'],
+  [/\.(png|jpe?g|gif|webp|svg|ico|avif|heic)$/, 'FileImage'],
+  [/\.(json|ya?ml|toml|lock|ini|env)$|^\.|rc$/, 'FileCog'],
+  [/\.(sh|zsh|bash|ps1|command)$|^(makefile|dockerfile)$/, 'FileTerminal'],
+  [/\.(tsx?|jsx?|mjs|cjs|py|go|rs|rb|java|kt|swift|c|h|cpp|cs|php|html?|s?css|vue|svelte|sql)$/, 'FileCode'],
+];
+
+/** One line drawing for each kind of file, as quiet as the folders beside it. */
 export function FileTypeBadge({ filename }: { filename: string }) {
-  const lower = filename.toLowerCase();
-  if (lower.includes('.test.') || lower.includes('.spec.')) {
-    return (
-      <span className="filetype test">
-        <Icon name="FlaskConical" size={16} />
-      </span>
-    );
-  }
-  if (lower.endsWith('.tsx') || lower.endsWith('.jsx')) {
-    return (
-      <span className="filetype react">
-        <Icon name="Atom" size={17} />
-      </span>
-    );
-  }
-  if (lower.endsWith('.css') || lower.endsWith('.scss')) {
-    return <span className="filetype css">CS</span>;
-  }
-  if (lower.endsWith('.json')) {
-    return <span className="filetype json">{'{}'}</span>;
-  }
-  const ext = lower.split('.').pop()?.slice(0, 2).toUpperCase() || 'FI';
-  return <span className="filetype">{ext}</span>;
+  const name = filename.toLowerCase().split('/').pop()!;
+  return <span className="filetype"><Icon name={FILE_ICONS.find(([re]) => re.test(name))?.[1] ?? 'File'} size={16} /></span>;
 }

@@ -100,6 +100,13 @@ export function Topbar() {
         onSelect: async () => { if (resume) showToast(await copyToClipboard(resume) ? `已复制：${resume}` : '复制失败'); },
       },
       {
+        id: 'copy-id',
+        label: '复制对话编号',
+        icon: 'Copy',
+        hint: formatShortId(s.id),
+        onSelect: async () => { showToast(await copyToClipboard(s.id) ? `已复制 ${s.id}` : '复制失败'); },
+      },
+      {
         id: 'archive',
         label: s.archived ? '取消归档' : '归档对话',
         icon: 'Archive',
@@ -152,7 +159,7 @@ export function Topbar() {
 
       <h1
         className="cut"
-        title={isWork && activeSession ? `${activeSession.title}（右键快捷管理）` : undefined}
+        title={isWork && activeSession ? `${activeSession.title}\n${activeSession.id}` : undefined}
         onContextMenu={(e) => {
           if (isWork && activeSession) {
             openMenu(e, buildSessionQuickMenu());
@@ -164,7 +171,6 @@ export function Topbar() {
 
       {isWork && activeSession && (
         <>
-          <span className="id nomobile">#{formatShortId(activeSession.id)}</span>
           {badge && (
             <span className={`tag ${badge.cls}`}>
               <Icon
@@ -175,7 +181,8 @@ export function Topbar() {
               {badge.label}
             </span>
           )}
-          <AgentBadge
+          {/* The composer shows both; an archived chat has none. */}
+          {activeSession.archived && <><AgentBadge
             agentCli={activeSession.agent_cli}
             model={activeSession.model}
             effort={activeSession.effort}
@@ -187,7 +194,7 @@ export function Topbar() {
             mode={activeSession.permission_mode}
             compact
             className="nomobile"
-          />
+          /></>}
         </>
       )}
 
@@ -216,16 +223,6 @@ export function Topbar() {
               }}
             >
               <Icon name="MoreHorizontal" size={16} />
-            </button>
-            <button
-              type="button"
-              disabled={activeSession.archived || activeSession.runner_mode !== 'native'}
-              className={`icon ${terminalOpen ? 'blue' : ''}`}
-              aria-label={terminalOpen ? '收起原生终端抽屉' : '展开原生终端抽屉'}
-              title={terminalOpen ? '收起原生终端抽屉' : '展开原生终端抽屉'}
-              onClick={() => setTerminalOpen((v) => !v)}
-            >
-              <Icon name="Terminal" size={16} />
             </button>
           </>
         )}

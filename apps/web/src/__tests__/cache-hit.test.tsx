@@ -55,7 +55,6 @@ describe('cache hit rate in the status bar', () => {
   it('distinguishes observed 0% from missing usage and does not show a Claude timer for Codex', () => {
     const codex = chat({ agent_cli: 'codex', last_active_at: null, last_cache_hit_rate: 0 });
     const none = lamp(codex);
-    expect(none.html).toContain('交互式 PTY');
     expect(none.html).toContain('缓存命中未上报');
     expect(none.html).not.toContain('0.0%');
     expect(none.title.join()).toContain('尚未上报可用于计算缓存命中率的用量');
