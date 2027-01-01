@@ -9,11 +9,13 @@ export type TabState = 'idle' | 'connecting' | 'open' | 'ended';
 export interface ChatTab {
   id: string;
   session_id: string;
-  /** browser: a web page served on the chat's machine. */
-  kind: 'terminal' | 'browser';
+  /** browser: a web page served on the chat's machine. file: a file of its workspace, to read. */
+  kind: 'terminal' | 'browser' | 'file';
   title: string;
   /** Of a browser tab, as parseLocalAddress returns it; null until one is given. */
   url: string | null;
+  /** Of a file tab, from the root of the workspace. */
+  path: string | null;
   state: TabState;
   /** Why it ended or is not connected, for people. */
   note: string | null;

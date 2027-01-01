@@ -19,6 +19,10 @@ export function linkedPath(from: string, target: string): string | null {
   return parts.join('/') || null;
 }
 
+/** The file as the composer names it, so that every agent finds it again. */
+export const citePath = (path: string) =>
+  `@${path.split('/').map(part => encodeURIComponent(part).replace(/[()']/g, char => '%' + char.charCodeAt(0).toString(16))).join('/')} `;
+
 /** The address of another file of the same workspace as the one served at rawUrl. */
 export function siblingUrl(rawUrl: string, path: string): string {
   const root = rawUrl.match(/^\/api\/[^/]+\/[^/]+\/raw\/[^/]+\//)?.[0] ?? '';

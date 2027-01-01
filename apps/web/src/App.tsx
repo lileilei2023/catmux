@@ -1,6 +1,7 @@
 import { Sidebar } from './components/Sidebar';
 import { Splitter, restoreWidths } from './components/Splitter';
 import { Topbar } from './components/Topbar';
+import { Launcher } from './components/Launcher';
 import { Modals } from './components/Modals';
 import { ItemDetail } from './components/ItemDetail';
 import { TrainDetail } from './components/TrainDetail';
@@ -48,6 +49,7 @@ function RelayShell() {
         </main>
       </div>
 
+      <Launcher />
       <Modals />
 
       <div id="toast" role="status" className={toast ? 'on' : ''}>

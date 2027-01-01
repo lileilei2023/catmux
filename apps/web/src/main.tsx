@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles/relay.css';
 import './styles/files.css';
+import './styles/tabs.css';
 import { App } from './App';
 
 const rootEl = document.getElementById('root');
