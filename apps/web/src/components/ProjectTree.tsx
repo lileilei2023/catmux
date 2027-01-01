@@ -3,6 +3,7 @@ import type { GitState, Session, SessionStatus } from '@relay/shared';
 import { formatAgo, formatWhen } from '../utils/format';
 import { laneSummary, projectBadge, type MachineNode, type ProjectNode } from '../utils/projects';
 import { useNow } from '../utils/useNow';
+import { useHereName } from '../store/place';
 import { Icon } from './Icon';
 import { AGENT_META, AgentIcon } from './ModelEffortPicker';
 import type { IconName } from './icons';
@@ -179,13 +180,14 @@ const HOST = { online: ['green', '已连接'], offline: ['red', '连不上'], er
 export const ProjectTree = memo(function ProjectTree(props: TreeProps) {
   const now = useNow(60_000);
   const [showHidden, setShowHidden] = useState(false);
+  const hereName = useHereName();
   const { machines, hidden } = props;
   return <div className="recent">
     {machines.map(({ host, projects }) => {
-      const [tone, label] = host ? HOST[host.status] ?? HOST.unknown : ['green', '本机'];
-      return <section key={host?.id ?? 'local'} aria-label={host?.name ?? '本机'}>
+      const [tone, label] = host ? HOST[host.status] ?? HOST.unknown : ['green', hereName];
+      return <section key={host?.id ?? 'local'} aria-label={host?.name ?? hereName}>
         {machines.length > 1 && <h3 className="tree-machine" title={host ? `${host.username}@${host.host}${host.last_error ? `\n${host.last_error}` : ''}` : undefined}>
-          <Icon name={host ? 'Server' : 'Laptop'} size={12} /><span className="cut">{host?.name ?? '本机'}</span>
+          <Icon name={host ? 'Server' : 'Laptop'} size={12} /><span className="cut">{host?.name ?? hereName}</span>
           {host && <span className={`dot ${tone}`} role="img" aria-label={label} title={label} />}
           <span className="tree-count push">{projects.length}</span></h3>}
         <ul>{projects.map(node => <ProjectRow key={node.project.id} node={node} now={now} props={props} />)}</ul>

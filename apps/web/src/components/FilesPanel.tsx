@@ -4,6 +4,7 @@ import {
   type FileEntry, type FileSearchResult, type RevealApp,
 } from '../api/fileApi';
 import { errorText } from '../api/request';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { joinPath, movePaths, nameOf, parentOf, stemLength, vscodeRemoteLink } from '../utils/files';
 import { copyToClipboard } from '../utils/format';
@@ -139,11 +140,12 @@ export function FilesPanel({ scope, id, title, changed, workspace }: {
     void openFilePreview(id, path, scope);
   }
 
+  const hereName = useHereName();
   const owner = (scope === 'sessions' ? sessions : projects).find(x => x.id === id);
   const host = owner?.remote_host_id ? remoteHosts.find(h => h.id === owner.remote_host_id) : undefined;
   const absolute = (path: string) => joinPath(workspace ?? owner?.cwd ?? '', path);
   // The server has the last word: behind a tunnel, this page cannot tell which machine it is on.
-  const here = !owner?.remote_host_id && /^(localhost|127\.0\.0\.1)$/.test(window.location.hostname);
+  const here = !owner?.remote_host_id && hereName === '本机' && /^(localhost|127\.0\.0\.1)$/.test(window.location.hostname);
 
   const copy = async (text: string) => showToast(await copyToClipboard(text) ? '已复制路径' : '复制失败');
   const reveal = (path: string, app: RevealApp) => revealFile(scope, id, path, app).catch(err => showToast(errorText(err)));

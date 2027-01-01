@@ -1,6 +1,7 @@
 import { listRemoteDirectories } from '../runners/remote/directories.js';
 import type { FastifyInstance } from 'fastify';
 import {
+  ORIGIN_HOST_ID,
   type AgentCli,
   type CreateRemoteHostRequest,
   type RemoteHost,
@@ -142,6 +143,8 @@ export function registerRemoteHostRoutes(app: FastifyInstance, ctx: RouteContext
   app.patch<{ Params: { id: string }; Body: UpdateRemoteHostRequest }>(
     '/api/remote-hosts/:id',
     async (req, reply) => {
+      // It keeps the place of this computer's own projects until Saidone is back there.
+      if (req.params.id === ORIGIN_HOST_ID) return reply.code(409).send({ error: '这是装 Saidone 过来的那台电脑，切回轻量模式前不能改也不能删' });
       const existing = ctx.db.getRemoteHost(req.params.id);
       if (!existing) {
         return reply.code(404).send({ error: 'Remote host not found' });
@@ -197,6 +200,8 @@ export function registerRemoteHostRoutes(app: FastifyInstance, ctx: RouteContext
   );
 
   app.delete<{ Params: { id: string } }>('/api/remote-hosts/:id', async (req, reply) => {
+    // It keeps the place of this computer's own projects until Saidone is back there.
+    if (req.params.id === ORIGIN_HOST_ID) return reply.code(409).send({ error: '这是装 Saidone 过来的那台电脑，切回轻量模式前不能改也不能删' });
     const existing = ctx.db.getRemoteHost(req.params.id);
     if (!existing) {
       return reply.code(404).send({ error: 'Remote host not found' });

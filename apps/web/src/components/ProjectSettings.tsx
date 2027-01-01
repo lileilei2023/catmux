@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, DEFAULT_QUOTA_FIVE_HOUR_PCT, DEFAULT_QUOTA_WEEK_PCT, pipelineIdForTemplate, type PoolState, type LaneModelSettings, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
 import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
 import { LaneModelFields } from './LaneModel';
@@ -24,6 +25,7 @@ const percent = (text: string, usual: number) => (text.trim() && Number.isFinite
 
 function Form({ project }: { project: Project }) {
   const { remoteHosts, updateProject, openSettings, pipelinesVersion } = useRelay();
+  const hereName = useHereName();
   const reviewed = Boolean(project.config.commandsReviewed);
   const [name, setName] = useState(project.name);
   const [hostId, setHostId] = useState(project.remote_host_id ?? '');
@@ -155,7 +157,7 @@ function Form({ project }: { project: Project }) {
       <label className="field">仓库路径<input type="text" className="mono" value={project.cwd} readOnly /></label>
       <label className="field">在哪台机器上
         <select value={hostId} onChange={e => setHostId(e.target.value)}>
-          <option value="">本机</option>
+          <option value="">{hereName}</option>
           {remoteHosts.map(h => <option key={h.id} value={h.id}>{h.name}（{h.username}@{h.host}）</option>)}
         </select></label>
       <div className="grid">

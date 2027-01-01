@@ -15,6 +15,7 @@ import {
 import { PermissionPicker } from './PermissionPicker';
 import { useDeviceModels } from '../store/useDeviceModels';
 import { useChatDefaults } from '../store/useChatDefaults';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { copyToClipboard, highlightCodeLine } from '../utils/format';
 
@@ -132,6 +133,7 @@ function ProjectModal({ remoteHosts, onClose, onCreate, onGoRunners, showToast }
   onGoRunners: () => void;
   showToast: (m: string) => void;
 }) {
+  const hereName = useHereName();
   const [name, setName] = useState('');
   const [cwd, setCwd] = useState('');
   const [remoteHostId, setRemoteHostId] = useState<string>('');
@@ -217,7 +219,7 @@ function ProjectModal({ remoteHosts, onClose, onCreate, onGoRunners, showToast }
                 value={remoteHostId}
                 onChange={(e) => handleHostChange(e.target.value)}
               >
-                <option value="">本机 (Local)</option>
+                <option value="">{hereName}</option>
                 {remoteHosts.map((h) => (
                   <option key={h.id} value={h.id}>
                     SSH · {h.name} ({h.username}@{h.host}:{h.port})
@@ -295,6 +297,7 @@ function NewSessionModal({
   onCreate: ReturnType<typeof useRelay>['createSession'];
   showToast: (m: string) => void;
 }) {
+  const hereName = useHereName();
   const [projectId, setProjectId] = useState(activeProjectId ?? projects[0]?.id ?? '');
   const [deviceChoice, setDeviceChoice] = useState<string>(HOST_INHERIT);
   const [overrideCwd, setOverrideCwd] = useState<string>('');
@@ -450,10 +453,10 @@ function NewSessionModal({
                     ? `SSH · ${projectBoundHost.name}`
                     : selectedProject?.remote_host_id
                       ? 'SSH · 远程设备'
-                      : '本机 Local'}
+                      : hereName}
                   ）
                 </option>
-                <option value={HOST_LOCAL}>本机 (Local)</option>
+                <option value={HOST_LOCAL}>{hereName}</option>
                 {remoteHosts.map((h) => (
                   <option key={h.id} value={h.id}>
                     SSH · {h.name} ({h.username}@{h.host}:{h.port})
@@ -471,7 +474,7 @@ function NewSessionModal({
                 <option value="native">订阅账号</option>
                 <option value="api_sdk" disabled={apiSdkDisabled}>
                   API Key{pickerValue.agentCli !== 'claude' ? '（只支持 Claude）'
-                    : resolvedRemoteHostId ? '（只支持本机）' : apiSdkAvailable ? '' : '（没有配置）'}
+                    : resolvedRemoteHostId ? '（只支持 Saidone 所在的机器）' : apiSdkAvailable ? '' : '（没有配置）'}
                 </option>
               </select>
             </label>

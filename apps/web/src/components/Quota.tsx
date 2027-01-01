@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { AgentLimits, LimitWindow } from '@relay/shared';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { formatAgo, formatWhen } from '../utils/format';
 import { limitView } from '../utils/limits';
@@ -30,10 +31,11 @@ const FOLD_KEY = 'relay_quota_folded';
 /** Every machine and agent with a quota, at the foot of the side bar. */
 export function QuotaOverview() {
   const { limits, remoteHosts } = useRelay();
+  const hereName = useHereName();
   const now = useNow(60_000);
   const [folded, setFolded] = useState(() => { try { return localStorage.getItem(FOLD_KEY) === '1'; } catch { return false; } });
   const list = limits.filter(x => x.five_hour || x.seven_day)
-    .map(x => ({ x, host: x.host_id ? remoteHosts.find(h => h.id === x.host_id)?.name ?? '远程' : '本机' }))
+    .map(x => ({ x, host: x.host_id ? remoteHosts.find(h => h.id === x.host_id)?.name ?? '远程' : hereName }))
     .sort((a, b) => a.host.localeCompare(b.host, 'zh-CN') || a.x.agent.localeCompare(b.x.agent));
   if (!list.length) return null;
   const worst = Math.max(...list.flatMap(({ x }) => [x.five_hour, x.seven_day]).map(w => (w && w.resets_at > now ? w.used_pct : 0)));

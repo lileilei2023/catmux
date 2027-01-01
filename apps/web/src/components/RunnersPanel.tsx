@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { ORIGIN_HOST_ID } from '@relay/shared';
 import type { AgentCli, AgentModels, CreateRemoteHostRequest, RemoteHost, ToolStatus } from '@relay/shared';
 import { getTools } from '../api/flowApi';
 import { errorText } from '../api/request';
+import { useHereName, usePlace } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { useDeviceModels } from '../store/useDeviceModels';
 import { copyToClipboard, formatWhen } from '../utils/format';
 import { Icon } from './Icon';
 import { AGENT_META, AGENT_ORDER, AgentIcon, getModelDisplayLabel, modelsOn, optionLabel } from './ModelEffortPicker';
+import { PlacePanel } from './PlacePanel';
 import { RemotePathField } from './RemotePathField';
 
 /** What goes missing without each tool. */
@@ -43,7 +46,8 @@ function CodexModels({ list }: { list: AgentModels }) {
     {list.current && !list.models.some(m => m.id === list.current) && <span className="tag">{getModelDisplayLabel('codex', list.current)} · 当前</span>}</p>;
 }
 
-function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => void }) {
+function Machine({ host, onEdit, onPlace }: { host: RemoteHost | null; onEdit?: () => void; onPlace?: () => void }) {
+  const hereName = useHereName();
   const { removeRemoteHost, openPromptDialog, showToast, health, projects } = useRelay();
   const [tools, setTools] = useState<ToolStatus[] | null>(null);
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
@@ -75,11 +79,11 @@ function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => voi
   const used = projects.filter(p => (p.remote_host_id ?? null) === hostId).map(p => p.name);
   const ssh = host && `ssh ${host.port === 22 ? '' : `-p ${host.port} `}${host.username}@${host.host}`;
 
-  return <article className="box machine" aria-label={host?.name ?? '本机'}>
+  return <article className="box machine" aria-label={host?.name ?? hereName}>
     <header className="row">
       <Icon name={host ? 'Server' : 'Laptop'} size={18} className="blue" />
       <div className="grow">
-        <h3 className="cut">{host?.name ?? '本机'}</h3>
+        <h3 className="cut">{host?.name ?? hereName}</h3>
         <small className="cut">{[ssh?.slice(4), used.length ? `${used.join('、')} 在用` : '没有项目在用'].filter(Boolean).join(' · ')}</small>
       </div>
       <span className={`tag ${error ? 'red' : !tools ? '' : serious ? 'red' : lacking.length ? 'orange' : 'green'}`}>
@@ -94,10 +98,11 @@ function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => voi
         <Icon name={busy ? 'LoaderCircle' : 'RotateCcw'} size={13} className={busy ? 'spin' : ''} />{busy ? '检查中…' : '重新检查'}</button>
       {host && ssh && <>
         <button type="button" className="btn tiny" onClick={async () => showToast(await copyToClipboard(ssh) ? `已复制：${ssh}` : '复制失败')}>复制 SSH 命令</button>
+        {onPlace && <button type="button" className="btn tiny" title="合上这台电脑，流水线也继续走" onClick={onPlace}>让 Saidone 常驻在这里</button>}
         <button type="button" className="btn tiny" onClick={onEdit}>编辑</button>
         <button type="button" className="btn tiny danger" onClick={() => openPromptDialog({
           mode: 'confirm', danger: true, title: `删除设备「${host.name}」？`, confirmLabel: '删除',
-          description: used.length ? `${used.join('、')} 会改成在本机运行。` : undefined,
+          description: used.length ? `${used.join('、')} 会改成在${hereName}运行。` : undefined,
           onConfirm: async () => { try { await removeRemoteHost(host.id); } catch (err) { showToast(errorText(err)); } },
         })}>删除</button>
       </>}
@@ -110,11 +115,17 @@ function Machine({ host, onEdit }: { host: RemoteHost | null; onEdit?: () => voi
 export function RunnersPanel() {
   const { remoteHosts, addRemoteHost, editRemoteHost, showToast } = useRelay();
   const [editing, setEditing] = useState<RemoteHost | 'new' | null>(null);
+  const place = usePlace();
+  const [asked, setAsked] = useState<RemoteHost | null>(null);
   return <div className="stack">
+    <PlacePanel asked={asked} onAsked={setAsked} />
     <div className="row"><p className="small grow">Claude 和 Codex 在这些机器上运行。</p>
       <button type="button" className="btn" onClick={() => setEditing('new')}><Icon name="Plus" size={14} />添加设备</button></div>
     <Machine host={null} />
-    {remoteHosts.map(host => <Machine key={host.id} host={host} onEdit={() => setEditing(host)} />)}
+    {remoteHosts.map(host => (host.id === ORIGIN_HOST_ID
+      ? <article key={host.id} className="box machine" aria-label={host.name}><header className="row"><Icon name="Laptop" size={18} className="blue" /><div className="grow"><h3 className="cut">{host.name}</h3>
+        <small>你面前的这台电脑。常驻模式下，它上面的项目用不了，切回轻量模式就恢复。</small></div></header></article>
+      : <Machine key={host.id} host={host} onEdit={() => setEditing(host)} onPlace={place?.mode === 'light' && place.can_move ? () => setAsked(host) : undefined} />))}
     {editing && <RemoteHostModal mode={editing === 'new' ? 'create' : 'edit'} initialHost={editing === 'new' ? null : editing}
       onClose={() => setEditing(null)} showToast={showToast}
       onSubmit={async req => {

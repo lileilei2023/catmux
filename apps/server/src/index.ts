@@ -1,7 +1,7 @@
-import path from 'node:path';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { RELAY_SERVER_HOST, RELAY_SERVER_PORT } from '@relay/shared';
-import { createRelayApp, type CreateRelayAppOptions, type RelayAppHandle } from './app.js';
+import { createRelayApp, refuseRequest, servePage, type CreateRelayAppOptions, type RelayAppHandle } from './app.js';
 import { ApiSdkRunner } from './runners/api-sdk/index.js';
 import {
   NativeCliObserverRunner,
@@ -15,6 +15,7 @@ import {
   removeRemoteClaudeHooks,
 } from './runners/remote/index.js';
 import { HookRoute, loadHookToken } from './runners/hook-route.js';
+import { Place } from './place/index.js';
 import { relayStateDir, tmuxOptionsFromEnv } from './runners/tmux.js';
 import {
   CronScheduler,
@@ -94,22 +95,40 @@ export async function startServer(
 function isMainModule(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
-  return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  // It may be started through a link to the current version.
+  try { return fs.realpathSync(entry) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
 }
 
 if (isMainModule()) {
-  startServer({ logger: false })
+  const port = Number.parseInt(process.env.RELAY_PORT ?? '', 10) || RELAY_SERVER_PORT;
+  const say = (server: RelayAppHandle & { address: string }) => {
+    const modeLabel = process.env.RELAY_USE_MOCK_RUNNER === '1' ? 'mock-native' : 'native-cli';
+    console.log(`[relay-server] listening on ${server.address} (runner=${modeLabel})`);
+    console.log(`[relay-server] db: ${server.db.dbPath}`);
+    console.log(
+      `[relay-server] reconciled: ${server.reconcileResult.interruptedSessions.length} sessions, ${server.reconcileResult.interruptedTasks.length} tasks`,
+    );
+    console.log(
+      `[relay-server] hook endpoint: http://${RELAY_SERVER_HOST}:${process.env.RELAY_PORT ?? RELAY_SERVER_PORT}/api/hooks/claude`,
+    );
+  };
+  const resident = process.env.SAIDONE_RESIDENT === '1';
+  const begin = async (): Promise<{ close: () => Promise<void> }> => {
+    const serve = async (place?: Place) => {
+      const server = await startServer({ logger: false, place });
+      say(server);
+      return server;
+    };
+    // Put here by another computer, which also decides when it goes back.
+    if (resident) return serve();
+    const place = new Place({ port, env: process.env, serve, page: servePage, refused: refuseRequest,
+      stuck: (why) => { console.error(`[relay-server] not running after a switch: ${why}`); process.exit(1); } });
+    await place.start();
+    if (!place.here) console.log(`[relay-server] listening on http://${RELAY_SERVER_HOST}:${port} for Saidone on ${place.info().device?.name ?? 'another machine'}`);
+    return place;
+  };
+  begin()
     .then((server) => {
-      const modeLabel = process.env.RELAY_USE_MOCK_RUNNER === '1' ? 'mock-native' : 'native-cli';
-      console.log(`[relay-server] listening on ${server.address} (runner=${modeLabel})`);
-      console.log(`[relay-server] db: ${server.db.dbPath}`);
-      console.log(
-        `[relay-server] reconciled: ${server.reconcileResult.interruptedSessions.length} sessions, ${server.reconcileResult.interruptedTasks.length} tasks`,
-      );
-      console.log(
-        `[relay-server] hook endpoint: http://${RELAY_SERVER_HOST}:${process.env.RELAY_PORT ?? RELAY_SERVER_PORT}/api/hooks/claude`,
-      );
-
       const shutdown = async (signal: string) => {
         console.log(`[relay-server] received ${signal}, shutting down...`);
         await server.close();

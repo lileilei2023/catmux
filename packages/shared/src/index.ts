@@ -16,3 +16,4 @@ export * from './cache-rate.js';
 export * from './chat-tree.js';
 export * from './file-references.js';
 export * from './commands.js';
+export * from './place.js';

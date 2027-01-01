@@ -3370,3 +3370,21 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .modal.pasted-view { display: flex; flex-direction: column; gap: 10px; width: min(820px, 100%); height: min(640px, 80vh); padding: 14px 16px 16px; }
 .pasted-view textarea { flex: 1; min-height: 0; width: 100%; resize: none; font-size: 13px; line-height: 1.6; }
 .pasted-view textarea:focus { border-color: var(--line-2); box-shadow: none; }
+
+/* Where Saidone runs */
+.place header { margin-bottom: 12px; }
+.place-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+.place-modes article { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-l); font-size: 13px; }
+.place-modes article.on { border-color: var(--line-2); background: var(--surface); }
+.place-modes p { margin: 0; }
+.place-modes .row { gap: 8px; }
+.place-modes .btn { align-self: flex-start; }
+.place-dialog h2 { margin-bottom: 12px; font-size: 16px; }
+.place-dialog .actions { margin-top: 18px; gap: 8px; }
+.place-checks { display: grid; gap: 9px; margin: 14px 0; padding: 0; list-style: none; font-size: 13px; }
+.place-checks li { display: flex; align-items: flex-start; gap: 9px; }
+.place-checks li > svg, .place-checks li > .icon-svg { flex: none; margin-top: 2px; }
+.place-checks b { flex: none; min-width: 64px; font-weight: 500; }
+.place-checks .is-todo { color: var(--soft); }
+.overlay.place-over { z-index: 1200; }
+.place-line { position: fixed; z-index: 90; top: 9px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: min(760px, calc(100vw - 32px)); padding: 6px 14px; border-radius: var(--r-l); background: var(--amber-soft); color: var(--orange); font-size: 13px; box-shadow: 0 2px 10px #0000001a; }

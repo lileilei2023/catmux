@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { parseLocalAddress, previewHost, rootOf, sidesOf, type ChatTab, type Session } from '@relay/shared';
 import { closeTab, connectTab, renameTab, resizeTab, setTabUrl, typeInTab } from '../api/tabsApi';
 import { errorText } from '../api/request';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { closeLauncher, openLauncher, useLauncher } from '../store/launcher';
 import { setTabView, showTab, split, useTabView } from '../store/tabView';
@@ -32,6 +33,7 @@ function previewUrl(tab: ChatTab): string | null {
 
 function BrowserTab({ tab, session, shown }: { tab: ChatTab; session: Session; shown: boolean }) {
   const { remoteHosts } = useRelay();
+  const hereName = useHereName();
   const [text, setText] = useState(tab.url ?? '');
   const [error, setError] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
@@ -50,7 +52,7 @@ function BrowserTab({ tab, session, shown }: { tab: ChatTab; session: Session; s
     if (url === tab.url) { setText(url); return again(); }
     try { await setTabUrl(tab.id, url); } catch (err) { setError(errorText(err)); }
   }
-  const where = session.remote_host_id ? `「${remoteHosts.find(h => h.id === session.remote_host_id)?.name ?? '远端'}」` : '本机';
+  const where = session.remote_host_id ? `「${remoteHosts.find(h => h.id === session.remote_host_id)?.name ?? '远端'}」` : hereName;
   return <section className="tab-browser" aria-label={tab.title}>
     <form className="row browser-bar" onSubmit={e => void go(e)}>
       <button type="button" className="icon" aria-label="刷新" title="重新打开这个地址" disabled={!src} onClick={again}>
@@ -69,6 +71,7 @@ function BrowserTab({ tab, session, shown }: { tab: ChatTab; session: Session; s
 
 function TerminalTab({ tab, session }: { tab: ChatTab; session: Session }) {
   const { remoteHosts, showToast, sseStatus } = useRelay();
+  const hereName = useHereName();
   const [status, setStatus] = useState<TerminalStatus>('connecting');
   const [attempt, setAttempt] = useState(0);
   const anew = useRef(false);
@@ -91,7 +94,7 @@ function TerminalTab({ tab, session }: { tab: ChatTab; session: Session }) {
   const ended = state === 'ended';
   return <section className="tab-terminal" aria-label={tab.title}>
     <div className="row term-head">
-      <b>{session.remote_host_id ? `SSH · ${host?.name ?? '远端'}` : '本机'}</b>
+      <b>{session.remote_host_id ? `SSH · ${host?.name ?? '远端'}` : hereName}</b>
       <span className="mono cut" title={session.cwd}>{session.cwd}</span>
       <span className="push" role="status">{ended ? tab.note ?? '已结束' : tab.note ?? (status === 'failed' ? '连接失败' : status === 'live' ? '' : '正在连接…')}</span>
       {(ended || status === 'failed') && <button type="button" className="term-key" onClick={() => { anew.current = ended; setAttempt(n => n + 1); }}>

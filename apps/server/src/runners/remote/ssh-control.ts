@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentCli, RemoteHost, RemoteHostProbeResult } from '@relay/shared';
+import { ORIGIN_HOST_ID, type AgentCli, type RemoteHost, type RemoteHostProbeResult } from '@relay/shared';
 
 export interface ReverseTunnelSpec {
   remotePort: number;
@@ -362,6 +362,11 @@ export async function execRemoteCommand(
   validateRemoteHost(host);
   if (typeof remoteCommand !== 'string' || remoteCommand.includes('\0')) {
     throw new Error('Invalid remoteCommand');
+  }
+
+  if (host.id === ORIGIN_HOST_ID) {
+    const stderr = `这是「${host.name}」上的内容，Saidone 现在常驻在别的机器上，够不着它。切回轻量模式就能用`;
+    return { stdout: '', stderr, exitCode: 255, stdoutBuffer: Buffer.alloc(0) };
   }
 
   const sshBinary = opts.sshBinary ?? 'ssh';

@@ -2,6 +2,7 @@ import { Sidebar } from './components/Sidebar';
 import { Splitter, restoreWidths } from './components/Splitter';
 import { Topbar } from './components/Topbar';
 import { Launcher } from './components/Launcher';
+import { PlaceWatch } from './components/PlacePanel';
 import { Modals } from './components/Modals';
 import { ItemDetail } from './components/ItemDetail';
 import { TrainDetail } from './components/TrainDetail';
@@ -42,6 +43,7 @@ function RelayShell() {
           }}
         >
           <Topbar />
+          <PlaceWatch />
           {openRunId ? <RunPage runId={openRunId} onBack={closeRun} back={openItemId ? BACK.item : openTrainId ? BACK.train : name} />
             : openItemId ? <ItemDetail itemId={openItemId} back={back} />
               : openTrainId ? <TrainDetail trainId={openTrainId} back={back} />

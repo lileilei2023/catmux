@@ -2,15 +2,17 @@ import { useMemo, useRef, useState } from 'react';
 import type { Session } from '@relay/shared';
 import type { Terminal } from '@xterm/xterm';
 import { apiClient } from '../api/client';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
 import { LiveTerminal, type TerminalSource, type TerminalStatus } from './LiveTerminal';
 
 export function TerminalDrawer({ session }: { session: Session }) {
   const { terminalOpen, setTerminalOpen, remoteHosts } = useRelay();
+  const hereName = useHereName();
   if (session.runner_mode !== 'native' || session.archived) return null;
   const host = remoteHosts.find(h => h.id === session.remote_host_id);
-  const label = session.remote_host_id ? 'SSH · ' + (host?.name ?? '远端') : '本地终端';
+  const label = session.remote_host_id ? 'SSH · ' + (host?.name ?? '远端') : hereName === '本机' ? '本地终端' : hereName;
   // Closed, it is a button in the status bar; only a question brings it up.
   if (!terminalOpen && session.status !== 'needs_you') return null;
   if (!terminalOpen) return (

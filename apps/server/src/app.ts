@@ -35,6 +35,8 @@ import { registerSettingsRoutes } from './routes/settings.js';
 import { registerTabRoutes } from './routes/tabs.js';
 import { registerTaskRoutes } from './routes/tasks.js';
 import { registerToolRoutes } from './routes/tools.js';
+import { registerPlaceRoutes } from './routes/place.js';
+import type { Place } from './place/index.js';
 import { registerTrainRoutes } from './routes/trains.js';
 import { ApiSdkRunner } from './runners/api-sdk/index.js';
 import { HookRoute, loadHookToken } from './runners/hook-route.js';
@@ -119,6 +121,39 @@ function resolveWebDistDir(): string | null {
   return null;
 }
 
+/** A file of the page, or the page itself for any address inside it. */
+function readPage(webDistDir: string, rawUrl: string): { headers: Record<string, string>; body: Buffer } | null {
+  const relativePath = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
+  const candidate = path.resolve(webDistDir, relativePath);
+  const distPrefix = webDistDir.endsWith(path.sep) ? webDistDir : `${webDistDir}${path.sep}`;
+  const indexHtml = path.join(webDistDir, 'index.html');
+  const filePath = candidate.startsWith(distPrefix) && fs.existsSync(candidate) && fs.statSync(candidate).isFile() ? candidate
+    : fs.existsSync(indexHtml) ? indexHtml : null;
+  if (!filePath) return null;
+  const ext = path.extname(filePath).toLowerCase();
+  return {
+    headers: { 'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream', ...(ext === '.html' ? { 'Content-Security-Policy': PAGE_POLICY } : {}) },
+    body: fs.readFileSync(filePath),
+  };
+}
+
+/** The page without the rest of Saidone, for the computer that only hands on. */
+export function servePage(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const dir = resolveWebDistDir();
+  const page = req.method === 'GET' && dir ? readPage(dir, (req.url ?? '/').split('?')[0]) : null;
+  if (page) res.writeHead(200, page.headers).end(page.body);
+  else res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' }).end('{"error":"Not found"}');
+}
+
+/** Who may not ask: previewed pages, other sites, and anything that is not this computer. Null when it is fine. */
+export function refuseRequest(req: http.IncomingMessage): string | null {
+  const asked = { method: req.method ?? 'GET', url: req.url ?? '/', headers: req.headers };
+  if (req.headers[PREVIEW_HEADER] !== undefined || isForeignLoad(asked)) return 'Saidone is not available to previewed pages';
+  if (!isAllowedHost(req.headers.host)) return 'Forbidden host: only 127.0.0.1 and localhost are allowed';
+  if (!isAllowedOrigin(req.headers.origin) && !isPreviewAsset(asked)) return 'Forbidden origin: only http://127.0.0.1:* and http://localhost:* are allowed';
+  return null;
+}
+
 export interface CreateRelayAppOptions {
   dbPath?: string;
   hookToken?: string;
@@ -142,6 +177,8 @@ export interface CreateRelayAppOptions {
   claudeProjectsRoot?: string;
   /** Codex runner, per-lane usage and timings of the flow engine. */
   engine?: FlowEngineOptions;
+  /** Where Saidone runs, and how it is moved; without it, this one was put here by another computer or a test. */
+  place?: Place;
   /** Start croner schedules & reconcile missed windows on boot (default: true). */
   startCron?: boolean;
 }
@@ -347,6 +384,7 @@ export async function createRelayApp(
   registerToolRoutes(app, ctx);
   registerLimitsRoutes(app, ctx);
   registerGitRoutes(app, ctx);
+  registerPlaceRoutes(app, ctx, options.place ?? null, env);
 
   // Optional static web UI fallback when apps/web/dist exists (never intercepts /api/*)
   const webDistDir = resolveWebDistDir();
@@ -356,29 +394,9 @@ export async function createRelayApp(
       return reply.code(404).send({ error: 'Not found', path: rawUrl });
     }
 
-    const relativePath = rawUrl === '/' ? 'index.html' : rawUrl.replace(/^\/+/, '');
-    const candidate = path.resolve(webDistDir, relativePath);
-    const distPrefix = webDistDir.endsWith(path.sep) ? webDistDir : `${webDistDir}${path.sep}`;
-
-    let filePath: string | null = null;
-    if (candidate.startsWith(distPrefix) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      filePath = candidate;
-    } else {
-      const indexHtml = path.join(webDistDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
-        filePath = indexHtml;
-      }
-    }
-
-    if (!filePath) {
-      return reply.code(404).send({ error: 'Not found' });
-    }
-
-    const ext = path.extname(filePath).toLowerCase();
-    const mime = MIME_TYPES[ext] ?? 'application/octet-stream';
-    reply.header('Content-Type', mime);
-    if (ext === '.html') reply.header('Content-Security-Policy', PAGE_POLICY);
-    return reply.send(fs.readFileSync(filePath));
+    const page = readPage(webDistDir, rawUrl);
+    if (!page) return reply.code(404).send({ error: 'Not found' });
+    return reply.headers(page.headers).send(page.body);
   });
 
   let closed = false;

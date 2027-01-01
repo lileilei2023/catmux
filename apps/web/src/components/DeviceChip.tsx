@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { RemoteHost } from '@relay/shared';
+import { useHereName } from '../store/place';
 import { useRelay } from '../store/RelayContext';
 import { errorText } from '../api/request';
 import { formatWhen } from '../utils/format';
@@ -19,6 +20,7 @@ export function deviceState(host: RemoteHost | null | undefined): { away: boolea
 export function DeviceChip({ hostId, project, cwd }: { hostId: string | null | undefined; project?: string; cwd: string }) {
   const { remoteHosts, health, checkRemoteHost, showToast } = useRelay();
   const [busy, setBusy] = useState(false);
+  const hereName = useHereName();
   const host = hostId ? remoteHosts.find(h => h.id === hostId) : null;
   const known = Boolean(host);
   const state = hostId ? deviceState(host) : { away: false, text: `Saidone 就在这台机器上运行${health?.hostname ? `（${health.hostname}）` : ''}` };
@@ -39,7 +41,7 @@ export function DeviceChip({ hostId, project, cwd }: { hostId: string | null | u
     return () => { gone = true; window.clearTimeout(timer); document.removeEventListener('visibilitychange', onShow); };
   }, [hostId, known, state.away, checkRemoteHost]);
 
-  const name = hostId ? host?.name ?? '已删除的设备' : '本机';
+  const name = hostId ? host?.name ?? '已删除的设备' : hereName;
   const detail = [`设备：${name}`, state.text, project && `项目：${project}`, `目录：${cwd}`].filter(Boolean).join('\n');
   return <button type="button" className={`device-chip ${state.away ? 'is-away' : ''}`} title={detail} aria-label={detail.replace(/\n/g, '，')} disabled={busy}
     onClick={async () => {
@@ -51,9 +53,9 @@ export function DeviceChip({ hostId, project, cwd }: { hostId: string | null | u
         showToast([`${now.name}：${deviceState(now).text}`, `目录：${cwd}`].join('\n'));
       } catch (err) { showToast(`没有查到：${errorText(err)}`); } finally { setBusy(false); }
     }}>
-    <Icon name={busy ? 'LoaderCircle' : state.away ? 'Unplug' : hostId ? 'Server' : 'Laptop'} size={13} className={busy ? 'spin' : ''} />
+    <Icon name={busy ? 'LoaderCircle' : state.away ? 'Unplug' : hostId || hereName !== '本机' ? 'Server' : 'Laptop'} size={13} className={busy ? 'spin' : ''} />
     <span className="device-name">{name}</span>
-    {!hostId && health?.hostname && <span className="device-host nomobile">{health.hostname}</span>}
+    {!hostId && hereName === '本机' && health?.hostname && <span className="device-host nomobile">{health.hostname}</span>}
     {state.away && host && <b>连不上</b>}
     {project && <span className="device-project">{project}</span>}
   </button>;
