@@ -169,6 +169,23 @@ describe('finding the record', () => {
     expect((await find(999_999)).open).toBeNull();
   });
 
+  it('passes over the records of subagents the same process holds open', async () => {
+    const home = tempDir('relay-codex-home-');
+    const dir = path.join(home, 'sessions/2026/12/31');
+    fs.mkdirSync(dir, { recursive: true });
+    const sub = path.join(dir, 'rollout-2026-12-31T00-59-31-aaaaaaaa-0000-4000-8000-000000000011.jsonl');
+    const main = path.join(dir, 'rollout-2026-12-31T00-46-47-bbbbbbbb-0000-4000-8000-000000000012.jsonl');
+    const meta = (extra: object) => `${JSON.stringify({ type: 'session_meta', payload: { ...extra, base_instructions: 'x'.repeat(5000) } })}\n`;
+    fs.writeFileSync(sub, meta({ source: { subagent: { thread_spawn: { depth: 1 } } }, thread_source: 'subagent' }));
+    fs.writeFileSync(main, meta({ source: 'cli', thread_source: 'user' }));
+    // The subagent's comes first in the list of open files.
+    const child = spawn('/bin/sh', ['-c', 'exec 3>>"$0" 4>>"$1"; sleep 30; :', sub, main], { stdio: 'ignore' });
+    children.push(child);
+    await new Promise((r) => setTimeout(r, 400));
+    const found = parseCodexLocate((await exec(codexLocateScript({ root: { pid: child.pid! }, candidates: false, codexHome: home }))).stdout);
+    expect(fs.realpathSync(found.open!)).toBe(fs.realpathSync(main));
+  });
+
   it('finds a known id, and recent records of the folder when the process cannot be asked', async () => {
     const home = tempDir('relay-codex-home-');
     const dir = path.join(home, 'sessions/2026/12/30');

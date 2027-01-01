@@ -15,7 +15,7 @@ import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { IssueText } from './Pool';
 import { NeedCard, StuckLane } from './NeedCard';
 import { MarkdownLine } from './MarkdownBlock';
-import { RUN_STATUS, RunMeta, agentText, runTitle } from './RunView';
+import { statusForRun, RunMeta, agentText, runTitle } from './RunView';
 import { needScope } from '../utils/home';
 
 /** "约 $1.20 · 缓存命中 96% · 平均上下文 210k"; tokens alone when the model has no known price. */
@@ -227,7 +227,7 @@ export function Row({ row }: { row: TimelineRow }) {
   const { openRun } = useRelay();
   if (row.kind === 'run') {
     const { run } = row;
-    const status = RUN_STATUS[run.status];
+    const status = statusForRun(run);
     const readable = Boolean(run.log_ref) || isSubtask(run);
     const body = <>
       <Icon name={status.icon} size={16} className={status.tone} />

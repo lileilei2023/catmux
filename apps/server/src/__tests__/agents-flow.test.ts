@@ -20,7 +20,7 @@ const open = async (agent_cli: AgentCli, more: object = {}) =>
   (await w.post('/api/sessions', { project_id: w.projectId, agent_cli, ...more })).json().session.id as string;
 const item = (title: string, lane = 'A') => ({ title, accept: ['能用'], lane });
 
-describe.each(['codex', 'agy'] as const)('a chat with %s', (agent) => {
+describe.each(['claude', 'codex', 'agy'] as const)('a chat with %s', (agent) => {
   it('gets the note by the same rules as Claude', async () => {
     w = await world();
     const id = await open(agent, { prompt: '先看看', flow: 'auto' });
@@ -89,7 +89,10 @@ describe.each(['codex', 'agy'] as const)('a chat with %s', (agent) => {
     expect(res.json().error).toContain('目录与项目不同');
   });
 
-  it('is read from its own record: the reply with the list is recorded when the turn ends', async () => {
+});
+
+describe.each(['codex', 'agy'] as const)('the %s transcript', (agent) => {
+  it('records the reply with the list when the turn ends', async () => {
     w = await world();
     const ctx = new RouteContext({ db: w.db, sse: w.handle.sse, registry: w.handle.registry, hookToken: 'x', port: 1 });
     ctx.attachScheduler(w.handle.orchestrator, w.handle.cronScheduler, w.handle.engine);
@@ -111,6 +114,44 @@ describe.each(['codex', 'agy'] as const)('a chat with %s', (agent) => {
     expect(w.items()[0]).toMatchObject({ title: '从记录里读到', session_id: session.id });
   });
 });
+
+it('uses Codex progress and explicit reports, not an idle CLI, to board a lane', async () => {
+  w = await world();
+  const id = await open('codex', { prompt: '改颜色', flow: 'train' });
+  const ctx = new RouteContext({ db: w.db, sse: w.handle.sse, registry: w.handle.registry, hookToken: 'x', port: 1 });
+  ctx.attachScheduler(w.handle.orchestrator, w.handle.cronScheduler, w.handle.engine);
+  const callbacks = ctx.createRunnerCallbacks(w.db.getSession(id)!);
+  const notices: string[] = [];
+  const cb = codexStatusCallbacks(callbacks, () => true, false);
+  const parser = new CodexTranscriptParser({ ...cb, onTurnEnd: (end) => { notices.push(end.kind); cb.onTurnEnd?.(end); } });
+  const send = (type: string, payload: object) => parser.parseLine(JSON.stringify({ type, payload }));
+  const event = (type: string, extra: object = {}) => send('event_msg', { type, ...extra });
+  const reply = (id: string, text: string, phase: string) =>
+    send('response_item', { type: 'message', role: 'assistant', id, phase, content: [{ type: 'output_text', text }] });
+  event('task_started');
+  reply('plan', plan([item('改颜色')]), 'final_answer');
+  event('task_complete');
+  await w.wait(() => w.chat.to(id).length === 2);
+  w.commit(w.lane('A'), 'color.txt', 'blue\n', 1);
+  event('task_started');
+  reply('progress', '正在验证', 'commentary');
+  expect(w.db.getSession(id)?.status).toBe('running');
+  expect(w.db.listEvents(id).at(-1)).toMatchObject({ kind: 'assistant', payload: { text: '正在验证' } });
+  event('turn_aborted', { reason: 'interrupted' });
+  event('task_complete');
+  event('task_started');
+  event('error', { message: 'stream disconnected' });
+  event('task_complete');
+  expect(w.db.getSession(id)?.status).toBe('idle');
+  expect(w.db.listEvents(id).filter((e) => e.kind === 'system').map((e) => e.payload.code))
+    .toEqual(expect.arrayContaining(['codex_turn_aborted', 'codex_turn_error']));
+  expect(w.lane('A').status).not.toBe('boarded');
+  event('task_started');
+  reply('report', report(done(1)), 'final_answer');
+  event('task_complete');
+  await w.wait(() => w.lane('A').status === 'boarded');
+  expect(notices).toEqual(['complete', 'aborted', 'error', 'complete']);
+}, 20_000);
 
 it.each(['codex', 'agy'] as const)('a review by a chat with %s reaches its lane', async (agent) => {
   w = await world();

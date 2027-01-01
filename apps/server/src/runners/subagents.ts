@@ -28,6 +28,8 @@ const GIVE_UP_MS = 10 * 60_000;
 const DEAD_MS = 10_000;
 /** How long to look for the first answer of a subagent that was sent a new message. */
 const RESUME_MS = 5 * 60_000;
+const CODEX_UNKNOWN = '没有足够的 Codex 记录确认当前状态';
+const CODEX_SCAN_MS = 30_000;
 const MAX_BYTES = 256 * 1024;
 
 type Json = Record<string, unknown>;
@@ -118,6 +120,7 @@ export class SubagentTracker {
   /** Chats whose whole folder is to be listed, to find what was missed. */
   private readonly full = new Set<string>();
   private readonly wasActive = new Set<string>();
+  private readonly codexScannedAt = new Map<string, number>();
   /** Transcripts that belong to no known run, and how often they were seen. */
   private readonly nameless = new Map<string, number>();
   private readonly hosts = new Map<string, Host>();
@@ -137,8 +140,8 @@ export class SubagentTracker {
   resume(): void {
     for (const session of this.ctx.db.listSessions()) {
       if (!this.follows(session)) continue;
-      const running = this.runs(session.id).some((r) => r.status === 'running');
-      if (running) this.look(session.id);
+      const runs = this.runs(session.id);
+      if (runs.some((r) => r.status === 'running') || (this.isCodex(session) && runs.length)) this.look(session.id);
       else if (session.active_subagents > 0) this.count(session.id);
     }
   }
@@ -183,13 +186,34 @@ export class SubagentTracker {
   }
 
   observe(sessionId: string, event: SessionEvent): void {
-    if (event.kind !== 'tool_use' && event.kind !== 'subagent') return;
+    if (event.kind !== 'tool_use' && event.kind !== 'subagent' && event.kind !== 'tool_result') return;
     const session = this.ctx.db.getSession(sessionId);
     if (!session || !this.follows(session)) return;
+    if (event.kind === 'tool_result') {
+      if (!this.isCodex(session) || typeof event.payload.toolUseId !== 'string') return;
+      const run = this.ctx.db.flow.findRun(sessionId, event.payload.toolUseId);
+      if (run?.kind !== 'subagent' || run.log_ref || run.ended_at !== null) return;
+      const content = typeof event.payload.content === 'string' ? event.payload.content : '';
+      let result: unknown;
+      try { result = JSON.parse(content); } catch { /* plain terminal output */ }
+      if (event.payload.isError || (isRecord(result) && (result.success === false || typeof result.error === 'string'))) {
+        this.ended(session, run, 'failed', (isRecord(result) ? oneLine(String(result.error ?? result.message ?? '')) : null)
+          ?? oneLine(content) ?? 'Codex 未能启动子任务', event.created_at);
+      } else if (isRecord(result)) {
+        const id = typeof result.agent_id === 'string' && /^[\w-]+$/.test(result.agent_id) &&
+          !this.runs(sessionId).some(r => r.external_id === result.agent_id) ? result.agent_id : undefined;
+        if (id || typeof result.task_name === 'string') {
+          this.save(run.id, { ...(id ? { external_id: id } : {}), status: 'running', summary: null });
+          this.count(sessionId);
+          this.look(sessionId);
+        }
+      }
+      return;
+    }
     if (event.kind === 'tool_use') {
       const { toolUseId, name, input } = event.payload as unknown as ToolUseEventPayload;
       if (SUBAGENT_TOOL_NAMES.has(name) && toolUseId) this.launched(session, toolUseId, input, event.created_at);
-      else if (name === 'SendMessage') {
+      else if (name === 'SendMessage' || name === 'resume_agent') {
         const under = event.parent_tool_use_id ? this.ctx.db.flow.findRun(sessionId, event.parent_tool_use_id) : null;
         const run = under ?? this.runs(sessionId).find((r) => r.external_id && r.external_id === input.to)
           ?? (this.isCodex(session) ? this.codexRunNamed(session, agentName(input.to)) : undefined);
@@ -243,9 +267,22 @@ export class SubagentTracker {
       if (taskId !== known.task_id) this.save(known.id, { task_id: taskId });
       return known;
     }
+    // The disk scan can see a child before the parent event is replayed.
+    if (this.isCodex(session) && !toolUseId.startsWith('codex-')) {
+      const name = agentName(input.task_name);
+      const matches = this.runs(session.id).filter(r => r.tool_use_id === `codex-${r.external_id}` &&
+        r.started_at >= at && r.started_at - at < RESUME_MS &&
+        (r.title === name || r.title.split(/[ ·：]/)[0] === name));
+      if (matches.length === 1) {
+        const rebound = flow.updateRun(matches[0].id, { tool_use_id: toolUseId, task_id: taskId ?? matches[0].task_id })!;
+        this.ctx.sse.broadcast({ type: 'run', data: rebound });
+        return rebound;
+      }
+    }
     const run = flow.createRun({
       project_id: session.project_id, session_id: session.id, task_id: taskId, kind: 'subagent', agent: this.isCodex(session) ? 'codex' : 'claude',
       title: oneLine(String(input.description ?? input.prompt ?? '')) ?? '子任务', tool_use_id: toolUseId, started_at: at,
+      ...(this.isCodex(session) ? { status: 'waiting', summary: CODEX_UNKNOWN } : {}),
     });
     this.ctx.sse.broadcast({ type: 'run', data: run });
     this.count(session.id);
@@ -340,6 +377,14 @@ export class SubagentTracker {
     const { db } = this.ctx;
     if (this.ctx.isClosed) return null;
     const wanted = new Set(this.full);
+    let rescan = false;
+    for (const [id, last] of this.codexScannedAt) {
+      const session = db.getSession(id);
+      if (!session || !this.ctx.isSessionActive(id)) { this.codexScannedAt.delete(id); continue; }
+      if ((session.remote_host_id ?? '') !== hostKey) continue;
+      rescan = true;
+      if (Date.now() - last >= CODEX_SCAN_MS) { wanted.add(id); this.full.add(id); }
+    }
     for (const run of db.flow.listRuns({ status: 'running' })) {
       if (run.kind === 'subagent' && run.session_id) wanted.add(run.session_id);
     }
@@ -349,6 +394,7 @@ export class SubagentTracker {
     }
 
     const sessions = new Map<string, Session>();
+    let unidentified = false;
     const script: string[] = [];
     for (const id of wanted) {
       const session = db.getSession(id);
@@ -359,12 +405,20 @@ export class SubagentTracker {
         continue;
       }
       const claudeId = session.claude_session_id;
-      if (!claudeId || !/^[\w-]+$/.test(claudeId)) { this.full.delete(id); this.giveUp(session); continue; }
+      if (!claudeId || !/^[\w-]+$/.test(claudeId)) {
+        this.full.delete(id);
+        this.giveUp(session);
+        if (this.isCodex(session) && this.runs(id).some(r => r.status === 'running' || (r.status === 'waiting' && this.ctx.isSessionActive(id)))) {
+          this.full.add(id);
+          unidentified = true;
+        }
+        continue;
+      }
       sessions.set(id, session);
       script.push(this.isCodex(session) ? this.codexScript(session, claudeId, this.full.has(id)) : this.readScript(session, claudeId, this.full.has(id)));
     }
     const limits = this.ctx.limits.request(hostKey);
-    if (sessions.size === 0 && !limits) return null;
+    if (sessions.size === 0 && !limits) return unidentified || rescan ? CODEX_SCAN_MS : null;
 
     const remote = hostKey ? db.getRemoteHost(hostKey) : null;
     if (hostKey && !remote) throw new Error('执行机不存在');
@@ -392,8 +446,14 @@ export class SubagentTracker {
     }
     for (const session of sessions.values()) {
       this.giveUp(session); this.count(session.id);
-      // A Codex agent whose record has not turned up yet is looked for again, for a while.
-      if (this.isCodex(session) && this.runs(session.id).some((r) => r.status === 'running' && !r.external_id && Date.now() - r.started_at < RESUME_MS)) this.full.add(session.id);
+      if (this.isCodex(session)) {
+        const runs = this.runs(session.id);
+        if (listed.includes(session.id) && runs.length && this.ctx.isSessionActive(session.id)) this.codexScannedAt.set(session.id, Date.now());
+        // Read current runs by path. Re-list to find unbound agents.
+        if (runs.some(r => !r.log_ref && (r.status === 'running' || (r.status === 'waiting' && Date.now() - r.started_at < RESUME_MS)))) {
+          this.full.add(session.id);
+        }
+      }
     }
     if (more) return 0;
     for (const [id, until] of this.owed) {
@@ -402,7 +462,8 @@ export class SubagentTracker {
     }
     const following = [...sessions.keys()].some((id) => this.full.has(id) ||
       this.runs(id).some((r) => r.status === 'running' || this.owed.has(r.id)));
-    return following || this.ctx.limits.waiting(hostKey) ? TICK_MS : null;
+    const watching = [...sessions.keys()].some(id => this.codexScannedAt.has(id));
+    return following || this.ctx.limits.waiting(hostKey) ? TICK_MS : unidentified || rescan || watching ? CODEX_SCAN_MS : null;
   }
 
   private readScript(session: Session, claudeId: string, full: boolean): string {
@@ -501,10 +562,18 @@ done; done; true`;
 
   /** Subagents live inside the chat's process and end with it. */
   private giveUp(session: Session): void {
-    if (this.ctx.isSessionActive(session.id)) return;
+    const active = this.ctx.isSessionActive(session.id);
     const over = this.wasActive.has(session.id) || ['done', 'error', 'interrupted'].includes(session.status);
     for (const run of this.runs(session.id)) {
       if (run.status !== 'running') continue;
+      if (this.isCodex(session) && (active || !over)) {
+        const grewAt = this.codex.get(run.id)?.grewAt ?? run.started_at;
+        if (Date.now() - grewAt > (run.log_ref ? GIVE_UP_MS : RESUME_MS)) {
+          this.save(run.id, { status: 'waiting', summary: CODEX_UNKNOWN });
+        }
+        continue;
+      }
+      if (active) continue;
       let grewAt = this.codex.get(run.id)?.grewAt;
       if (grewAt === undefined) {
         let log = this.logs.get(run.id);
@@ -518,7 +587,9 @@ done; done; true`;
   }
 
   private stopped(sessionId: string, run: Run): void {
-    this.save(run.id, { status: 'interrupted', ended_at: this.logs.get(run.id)?.lastAt ?? this.codex.get(run.id)?.log.lastAt ?? Date.now() });
+    this.save(run.id, { status: 'interrupted', ended_at: run.agent === 'codex'
+      ? Math.max(this.codex.get(run.id)?.log.lastAt ?? 0, Date.now())
+      : this.logs.get(run.id)?.lastAt ?? Date.now() });
     this.forget(run.id);
     this.owed.delete(run.id);
     this.count(sessionId);
@@ -531,8 +602,8 @@ done; done; true`;
 
   // ---- Codex ----
 
-  /** The newest subagent of a Codex chat that was started under this name; with `free`, the newest whose record is not known yet. */
-  private codexRunNamed(session: Session, name: string | null, free = false): Run | undefined {
+  /** Most recent call with this name; when binding a record, only an unmatched call before its birth. */
+  private codexRunNamed(session: Session, name: string | null, bornAt?: number): Run | undefined {
     if (!name) return undefined;
     const calls = this.ctx.db.db.prepare(`SELECT json_extract(payload_json, '$.toolUseId') AS call FROM events WHERE session_id = ?
       AND kind = 'tool_use' AND json_extract(payload_json, '$.name') = 'Agent' AND json_extract(payload_json, '$.input.task_name') = ?
@@ -540,7 +611,7 @@ done; done; true`;
     const runs = this.runs(session.id);
     for (const { call } of calls) {
       const run = runs.find((r) => r.tool_use_id === call);
-      if (run && (!free || !run.external_id)) return run;
+      if (run && (bornAt === undefined || (!run.external_id && run.status !== 'failed' && run.started_at <= bornAt))) return run;
     }
     return undefined;
   }
@@ -567,7 +638,7 @@ clines "$f" $o`;
     const parents = [threadId, ...runs.map((r) => r.external_id).filter((id): id is string => Boolean(id && /^[\w-]+$/.test(id)))];
     const cases = runs.filter((r) => r.external_id && /^[\w-]+$/.test(r.external_id)).map((run) => {
       if (followed.includes(run)) return `${run.external_id}) o=${this.codex.get(run.id)?.offset ?? 0};;`;
-      return `${run.external_id}) [ $(($(wc -c < "$f"))) -le ${run.log_bytes ?? 0} ] && continue;;`;
+      return run.log_ref ? `${run.external_id}) [ $(($(wc -c < "$f"))) -le ${run.log_bytes ?? 0} ] && continue;;` : `${run.external_id}) :;;`;
     });
     // Relay may have joined a Codex that was at work before: at least a day back.
     const minutes = Math.min(CODEX_LOOK_DAYS * 24 * 60, Math.max(24 * 60, Math.ceil((Date.now() - session.created_at) / 60_000) + 10));
@@ -591,9 +662,9 @@ done`);
     if (!run) {
       if (!meta) return false;
       const name = agentName(meta.path);
-      run = this.codexRunNamed(session, name, true) ?? null;
+      const at = Date.parse(String(file.records[0]?.timestamp)) || Date.now();
+      run = this.codexRunNamed(session, name, at) ?? null;
       if (!run) {
-        const at = Date.parse(String(file.records[0]?.timestamp)) || Date.now();
         run = this.launched(session, `codex-${file.id}`, { description: name ?? '子代理', task_name: name }, at);
       }
     }
@@ -609,6 +680,7 @@ done`);
       // The name decides from where the file is read next time, so it is kept at once.
       if (!run.external_id || !run.log_ref) {
         run = db.flow.updateRun(run.id, { external_id: file.id, log_ref: file.path, title: codexTitle(follow.name, follow.nickname, null) ?? run.title })!;
+        this.ctx.sse.broadcast({ type: 'run', data: run });
       }
     }
     const { log } = follow;
@@ -628,13 +700,19 @@ done`);
         input_tokens: t.input, cache_read_tokens: t.cacheRead, cache_write_tokens: t.cacheWrite, output_tokens: t.output, cost_usd: cost,
         ...(title ? { title } : {}),
       };
-      if (log.state === 'running' && run.status !== 'running' && (log.lastAt ?? 0) > (run.ended_at ?? 0) + 2_000) {
-        Object.assign(patch, { status: 'running', ended_at: null, summary: null }); // It was given more to do.
-        this.owed.delete(run.id);
-      } else if (run.status === 'running' && log.state === 'complete') {
-        Object.assign(patch, { status: 'passed', ended_at: log.lastAt, summary: oneLine(log.lastText) ?? run.summary });
-      } else if (run.status === 'running' && log.state === 'aborted') {
-        Object.assign(patch, { status: 'interrupted', ended_at: log.lastAt });
+      // Use lifecycle timestamps rather than the time of a later usage record.
+      // A wake and another result can both arrive between two polls.
+      if (log.stateAt !== null && (run.ended_at === null || log.stateAt > run.ended_at)) {
+        if (log.state === 'running' && (run.status !== 'waiting' || !run.log_bytes ||
+            (follow.offset > (run.log_bytes ?? 0) && Date.now() - (log.progressAt ?? log.stateAt) <= GIVE_UP_MS))) {
+          Object.assign(patch, { status: 'running', ended_at: null, summary: oneLine(log.progress) });
+          this.owed.delete(run.id);
+        } else if (log.state !== 'running' && log.state !== 'waiting') {
+          const status = log.state === 'complete' ? 'passed' : log.state === 'aborted' ? 'interrupted' : 'failed';
+          Object.assign(patch, { status, ended_at: log.stateAt, summary: oneLine(log.result) });
+        }
+      } else if (log.state === 'waiting' && run.status === 'running') {
+        Object.assign(patch, { status: 'waiting', summary: CODEX_UNKNOWN });
       }
       const saved = db.recordRunUsage(run.id, patch, log.lastAt ?? run.started_at)!;
       run = saved.run;
@@ -645,7 +723,10 @@ done`);
       }
       this.count(session.id);
     } else if (file.bytes > 0) {
-      db.flow.updateRun(run.id, { log_bytes: follow.offset });
+      const patch: Partial<Run> = { log_bytes: follow.offset };
+      if (run.status === 'running' && log.state === 'waiting') Object.assign(patch, { status: 'waiting', summary: CODEX_UNKNOWN });
+      run = db.flow.updateRun(run.id, patch)!;
+      this.ctx.sse.broadcast({ type: 'run', data: run });
     }
     if (run.status === 'running') return false;
     if (!this.owed.has(run.id)) this.codex.delete(run.id);

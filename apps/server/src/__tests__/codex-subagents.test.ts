@@ -80,7 +80,7 @@ function main(sessionId: string) {
   const parser = new CodexTranscriptParser({ onEvent: (e) => cb.onEvent(e) });
   const call = (id: string, name: string, args: object, ms: number, namespace: string | null = 'collaboration') =>
     parser.parseLine(rec('response_item', { type: 'function_call', name, ...(namespace ? { namespace } : {}), arguments: JSON.stringify(args), call_id: id }, ms).trim());
-  const output = (id: string, out: string, ms: number) => parser.parseLine(rec('response_item', { type: 'function_call_output', call_id: id, output: out }, ms).trim());
+  const output = (id: string, out: unknown, ms: number) => parser.parseLine(rec('response_item', { type: 'function_call_output', call_id: id, output: out }, ms).trim());
   return {
     spawn: (name: Name, ms = 0) => { call(AGENTS[name].call, 'spawn_agent', { task_name: name, message: SECRET }, ms); output(AGENTS[name].call, JSON.stringify({ task_name: `/root/${name}` }), ms + 50); },
     call, output,
@@ -205,9 +205,12 @@ it('puts send_message and waiting under the agent, never as tools of their own, 
   ]);
   expect(events.find((e) => (e.payload as { name?: string }).name === 'SendMessage')!.payload).toMatchObject({ input: { to: 'member_web', kind: 'send_message' } });
 
-  own('member_web', 51, ['event_msg', { type: 'task_started' }, 31_000], [...says('收到，再看第 12 项。'), 32_000]);
+  own('member_web', 51, ['event_msg', { type: 'task_started' }, 31_000]);
   await tracker.poll();
   expect(byName(session.id, 'member_web')).toMatchObject({ status: 'running', ended_at: null, summary: null });
+  own('member_web', 52, [...says('收到，再看第 12 项。'), 32_000]);
+  await tracker.poll();
+  expect(byName(session.id, 'member_web')).toMatchObject({ status: 'running', ended_at: null, summary: '收到，再看第 12 项。' });
   own('member_web', 53, ['event_msg', { type: 'task_complete', last_agent_message: '第 12 项也没问题。' }, 40_000]);
   await tracker.poll();
   expect(byName(session.id, 'member_web')).toMatchObject({ status: 'passed', summary: '第 12 项也没问题。' });
@@ -285,4 +288,107 @@ it('tells two agents started under the same name apart', async () => {
     ['call_pass', AGENTS.pass.id, 'passed', 'pass · Planck：我先按清单核对第 1–7 项的实现与测试，这轮不改代码。'],
     ['call_pass2', second, 'running', 'pass · Noether：第二轮开始'],
   ]);
+});
+
+it('updates one record when a wake and its terminal result arrive between polls, including after restart', async () => {
+  const { session, m } = threeAgents();
+  await tracker.poll();
+  const id = byName(session.id, 'pass').id;
+  own('pass', 50, ['event_msg', { type: 'task_complete', last_agent_message: '旧结果' }, 20_000]);
+  await tracker.poll();
+  expect(byName(session.id, 'pass')).toMatchObject({ id, status: 'passed', summary: '旧结果' });
+  m.call('send_again', 'send_message', { target: 'pass', message: SECRET }, 20_010);
+  own('pass', 51, ['event_msg', { type: 'task_started' }, 20_020],
+    ['event_msg', { type: 'error', message: 'retryable', will_retry: true }, 20_030],
+    ['response_item', { type: 'function_call', name: 'shell_command', arguments: '{"command":"npm test"}' }, 20_040]);
+  await tracker.poll();
+  expect(byName(session.id, 'pass')).toMatchObject({ id, status: 'running', summary: 'Bash npm test', ended_at: null });
+  own('pass', 54, ['event_msg', { type: 'error', message: 'provider unavailable' }, 20_050],
+    ['event_msg', { type: 'task_complete', last_agent_message: '不应采用' }, 20_060],
+    [...tokens(48_024, 20_682, 26_572, 310), 20_070]);
+  await tracker.poll();
+  expect(byName(session.id, 'pass')).toMatchObject({ id, status: 'failed', summary: 'provider unavailable', ended_at: T0 + 20_050 });
+  const log = (await handle.app.inject({ url: `/api/runs/${id}/log?after=0` })).json();
+  expect(log.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'note', text: 'Codex 出错：provider unavailable' }),
+  ]));
+  expect(log.done).toBe(true);
+
+  m.call('send_fast', 'send_message', { target: 'pass', message: SECRET }, 20_080);
+  own('pass', 57, ['event_msg', { type: 'task_started' }, 20_090],
+    ['event_msg', { type: 'task_complete', last_agent_message: '续跑结果' }, 20_100]);
+  tracker.close();
+  await handle.close();
+  await boot();
+  tracker.resume();
+  await tracker.poll();
+  expect(byName(session.id, 'pass')).toMatchObject({ id, status: 'passed', summary: '续跑结果', ended_at: T0 + 20_100 });
+  expect(runs(session.id)).toHaveLength(3);
+  expect(handle.db.getSession(session.id)?.total_output_tokens).toBe(310 + 300);
+});
+
+it('distinguishes a failed spawn, an unconfirmed spawn, and a confirmed one with missing logs', async () => {
+  const { session } = chat();
+  ctx.markSessionActive(session.id);
+  const m = main(session.id);
+  m.call('failed_spawn', 'spawn_agent', { task_name: 'failed', message: SECRET }, 0);
+  m.output('failed_spawn', { success: false, content: 'too many agents' }, 1);
+  m.call('uncertain_spawn', 'spawn_agent', { task_name: 'uncertain', message: SECRET }, 10);
+  m.spawn('pass', 100);
+  const launched = handle.db.flow.findRun(session.id, 'call_pass')!;
+  expect(runs(session.id).map(r => [r.tool_use_id, r.status])).toEqual([
+    ['failed_spawn', 'failed'], ['uncertain_spawn', 'waiting'], ['call_pass', 'running'],
+  ]);
+
+  vi.useFakeTimers({ toFake: ['Date'], now: T0 + 6 * 60_000 });
+  try {
+    await tracker.poll();
+    expect(handle.db.flow.getRun(launched.id)).toMatchObject({ status: 'waiting', ended_at: null, summary: expect.stringContaining('没有足够') });
+    expect(handle.db.flow.findRun(session.id, 'failed_spawn')).toMatchObject({ status: 'failed', summary: 'too many agents' });
+    expect(handle.db.getSession(session.id)?.active_subagents).toBe(0);
+    // The record turns up after the waiting window: bind it to the same run.
+    born('pass', 200);
+    vi.setSystemTime(T0 + 7 * 60_000);
+    await tracker.poll();
+    expect(byName(session.id, 'pass')).toMatchObject({ id: launched.id, status: 'running' });
+    expect(runs(session.id)).toHaveLength(3);
+  } finally { vi.useRealTimers(); }
+});
+
+it('binds a discovered record to the parent call even if that call is replayed later', async () => {
+  const { session } = chat();
+  born('pass');
+  tracker.scan(session.id);
+  await tracker.poll();
+  const saved = byName(session.id, 'pass');
+  expect(saved.tool_use_id).toBe(`codex-${AGENTS.pass.id}`);
+  main(session.id).spawn('pass');
+  await tracker.poll();
+  expect(runs(session.id)).toMatchObject([{ id: saved.id, tool_use_id: 'call_pass', status: 'running' }]);
+});
+
+it('does not revive a silent child on a rescan with only trailing usage; a new turn can recover it', async () => {
+  const clock = Date.now();
+  const { session } = chat();
+  ctx.markSessionActive(session.id);
+  main(session.id).spawn('pass');
+  born('pass');
+  const skew = clock - T0;
+  own('pass', 45, ['event_msg', { type: 'task_started' }, skew], [...says('working'), skew + 1]);
+  await tracker.poll();
+  const saved = byName(session.id, 'pass');
+  expect(saved).toMatchObject({ status: 'running', summary: 'working' });
+  vi.useFakeTimers({ toFake: ['Date'], now: clock + 11 * 60_000 });
+  try {
+    await tracker.poll();
+    expect(byName(session.id, 'pass')).toMatchObject({ id: saved.id, status: 'waiting', ended_at: null });
+    own('pass', 47, [...tokens(100, 0, 0, 10), skew + 11 * 60_000]);
+    tracker.scan(session.id);
+    await tracker.poll();
+    expect(byName(session.id, 'pass')).toMatchObject({ id: saved.id, status: 'waiting', output_tokens: 10 });
+    own('pass', 48, ['event_msg', { type: 'task_started' }, skew + 11 * 60_000 + 10]);
+    tracker.scan(session.id);
+    await tracker.poll();
+    expect(byName(session.id, 'pass')).toMatchObject({ id: saved.id, status: 'running', summary: null });
+  } finally { vi.useRealTimers(); }
 });

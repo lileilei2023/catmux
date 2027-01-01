@@ -75,7 +75,7 @@ export class AgyTranscriptParser {
     if (raw.type === 'ERROR_MESSAGE') return this.emit({ kind: 'system', payload: { level: 'error', code: 'agy_error', message: `Antigravity 报告了一个错误：${content || '没有说明'}` }, createdAt: at });
     if (raw.source !== 'MODEL') return;
     const id = this.waiting.shift();
-    if (id) this.emit({ kind: 'tool_result', payload: { toolUseId: id, content, ...(/ERROR|CANCEL/.test(status) ? { isError: true } : {}) }, createdAt: at });
+    if (id) this.emit({ kind: 'tool_result', payload: { toolUseId: id, content, ...(/ERROR|FAIL|CANCEL|INTERRUPT/.test(status) ? { isError: true } : {}) }, createdAt: at });
   }
 
   private user(content: string, at: number): void {
@@ -87,14 +87,16 @@ export class AgyTranscriptParser {
   }
 
   private reply(raw: Json, content: string, status: string, at: number): void {
+    if (/CANCEL|INTERRUPT/.test(status)) return this.end({ kind: 'aborted', reason: 'interrupted' });
+    // A failed planner step may still contain text or proposed calls. Neither
+    // is an answer (including a Relay report) or evidence of a tool starting.
+    if (/ERROR|FAIL/.test(status)) return this.end({ kind: 'error', message: str(raw.error) || content.trim() || '没有说明原因' });
     const calls = Array.isArray(raw.tool_calls) ? raw.tool_calls.filter(isRecord) : [];
-    const stopped = /CANCEL|INTERRUPT/.test(status);
-    if (content.trim()) this.emit({ kind: 'assistant', payload: { text: content, ...(calls.length || stopped ? {} : { stopReason: 'end_turn' }) }, createdAt: at });
-    if (stopped) return this.end({ kind: 'aborted', reason: 'interrupted' });
+    const answer = !calls.length && /^(?:DONE|SUCCESS|SUCCEEDED|COMPLETE|COMPLETED)$/.test(status) && Boolean(content.trim());
+    if (content.trim()) this.emit({ kind: 'assistant', payload: { text: content, ...(answer ? { stopReason: 'end_turn' } : {}) }, createdAt: at });
     if (!calls.length) {
-      if (status === 'ERROR') return this.end({ kind: 'error', message: content.trim() || str(raw.error) || '没有说明原因' });
       // Thinking alone is a step on the way, not an answer.
-      return content.trim() ? this.end({ kind: 'complete' }) : undefined;
+      return answer ? this.end({ kind: 'complete' }) : undefined;
     }
     this.active = true;
     for (const [i, call] of calls.entries()) {

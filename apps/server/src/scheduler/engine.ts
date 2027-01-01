@@ -72,6 +72,8 @@ const NETWORK_GIVE_UP_MS = 30 * 60_000;
 /** A chat that says nothing for this long after its commits has finished them. */
 const QUIET_DONE_MS = 60_000;
 const QUIET_ASK_MS = 10 * 60_000;
+/** A chat that is said to run but shows nothing for this long may only have been lost sight of. */
+const SILENT_MS = 30 * 60_000;
 /** A background reviewer may only just have been started when the turn ends. */
 const REVIEW_GRACE_MS = 60_000;
 
@@ -790,7 +792,7 @@ export class FlowEngine {
     const waiting = this.db.listTasks().filter((x) => {
       const chat = this.chatOf(x);
       return chat && x.block_index != null && LIVE.has(x.status) && this.blockOf(x)?.kind === 'develop' && !this.usesCodex(x)
-        && this.idle(chat) && !chat.active_subagents;
+        && (this.idle(chat) || this.silent(chat)) && !chat.active_subagents;
     });
     const ids = new Set(waiting.map((x) => x.id));
     for (const id of this.quiet.keys()) if (!ids.has(id)) this.quiet.delete(id);
@@ -820,7 +822,7 @@ export class FlowEngine {
           // Already in the main branch: the regular look at it closes them.
           if ((await onMain(this, project, head)).there) return;
           const chat = this.chatOf(this.db.getTask(task.id) ?? task);
-          if (this.stopped || !chat || !this.idle(chat) || this.quiet.get(task.id) !== state) return;
+          if (this.stopped || !chat || !(this.idle(chat) || this.silent(chat)) || this.quiet.get(task.id) !== state) return;
           for (const { item, commit } of found) this.setItem(item.id, { verify: `对话没有按格式回报，按提交 ${commit!.sha.slice(0, 8)} 认定做完`, note: null });
           this.note(task.session_id, `lane ${task.lane_key ?? 'A'} 的需求都有提交了，对话没有回报，按提交认定做完，接着检查。`);
           this.quiet.delete(task.id);
@@ -831,6 +833,9 @@ export class FlowEngine {
       if (head && !dirty && this.quietFor(task.id) >= QUIET_ASK_MS && !state.told && (await onMain(this, project, head)).there && head !== task.base_sha) return;
     }
     if (state.told || this.quietFor(task.id) < QUIET_ASK_MS || this.quiet.get(task.id) !== state) return;
+    // Still said to run: only commits count, a long job is not to be asked about.
+    const now = this.chatOf(task);
+    if (!now || !this.idle(now)) return;
     state.told = true;
     this.ask('lane_blocked', `对话停下了，还没做完：${task.title}`, { task }, {
       detail: `对话空闲了 ${Math.round(QUIET_ASK_MS / 60_000)} 分钟以上，这些需求没有回报：${silent.map((x) => `#${x.number}`).join('、')}。点「重试」让它接着做，或在需求详情里标记完成、放回需求池。`,
@@ -1198,6 +1203,13 @@ done`, { timeoutMs: 5_000 });
   private idle(session: Session): boolean {
     const sent = this.justSent.get(session.id);
     return !session.archived && session.status !== 'running' && session.status !== 'needs_you' && !(sent && Date.now() - sent < 10_000);
+  }
+
+  /** Said to run, with nothing new in the chat for a long time. */
+  private silent(session: Session): boolean {
+    if (session.archived || session.status !== 'running') return false;
+    const last = this.db.listEvents(session.id, { limit: 1 }).at(-1);
+    return Boolean(last) && Date.now() - last!.created_at >= SILENT_MS;
   }
 
   /** Text for lanes that have something to say, in one message. */

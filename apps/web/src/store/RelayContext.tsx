@@ -138,6 +138,7 @@ interface RelayContextValue {
   /** Runs seen on the stream or loaded by a view. */
   runs: Record<string, Run>;
   mergeRuns: (list: Run[]) => void;
+  loadSessionRuns: (sessionId: string) => Promise<void>;
   /** The requirement shown in place of the page, if any. */
   openItemId: string | null;
   openItem: (id: string) => void;
@@ -479,9 +480,17 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   const mergeRuns = useCallback((list: Run[]) => {
     if (list.length) setRuns(prev => ({ ...prev, ...Object.fromEntries(list.map(run => [run.id, run])) }));
   }, []);
+  const runPushVersion = useRef(0);
+  const lastRunPush = useRef(new Map<string, number>());
+  const loadSessionRuns = useCallback(async (sessionId: string) => {
+    const version = runPushVersion.current;
+    const list = await listSessionRuns(sessionId);
+    // An SSE update received while this request was in flight is newer.
+    mergeRuns(list.filter(run => (lastRunPush.current.get(run.id) ?? 0) <= version));
+  }, [mergeRuns]);
   useEffect(() => {
-    if (activeSessionId) listSessionRuns(activeSessionId).then(mergeRuns, () => {});
-  }, [activeSessionId, mergeRuns]);
+    if (activeSessionId) void loadSessionRuns(activeSessionId).catch(() => {});
+  }, [activeSessionId, loadSessionRuns]);
 
   const refreshAll = useCallback(async () => {
     const sessionsCurrent = sessionRequests.request();
@@ -701,14 +710,14 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           setSessions(sessionList);
           const curActiveId = activeSessionIdRef.current;
           if (curActiveId && sessionList.some((s) => s.id === curActiveId)) {
-            await loadSessionDetails(curActiveId);
+            await Promise.all([loadSessionDetails(curActiveId), loadSessionRuns(curActiveId)]);
           }
         } catch {
           // Silent resync on reconnect
         }
       })();
     }
-  }, [sseStatus, loadSessionDetails, sessionRequests]);
+  }, [sseStatus, loadSessionDetails, loadSessionRuns, sessionRequests]);
 
   const forgetHomeSession = useCallback((id: string) => {
     const removed = (need: NeedsYouItem) => fromDeletedSession(need, id);
@@ -803,6 +812,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
             break;
           }
           case 'run':
+            lastRunPush.current.set(env.data.id, ++runPushVersion.current);
             mergeRuns([env.data]);
             invalidateHome();
             break;
@@ -1569,6 +1579,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     pipelinesVersion,
     runs,
     mergeRuns,
+    loadSessionRuns,
     openItemId,
     openItem,
     openTrainId,
