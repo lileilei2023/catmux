@@ -1,7 +1,7 @@
 import type { FlowMode } from '@relay/shared';
 
 /** '' is what the project does by itself: split when something is to be built, or just an ordinary chat. */
-export type MessageMode = '' | 'train' | 'plain';
+export type MessageMode = '' | 'train' | 'direct' | 'plain';
 
 export interface MessageModeOption { mode: MessageMode; label: string; hint: string }
 
@@ -12,6 +12,7 @@ export function messageModes(splits: boolean): MessageModeOption[] {
   return splits ? [
     { mode: '', label: '自动拆需求', hint: '提问就直接回答；要改代码时先拆成需求，再到独立工作树里做' },
     TRAIN,
+    { mode: 'direct', label: '直接做', hint: '不拆需求、不走流水线，在当前目录一口气改完；没有独立工作树和自动检查' },
     { mode: 'plain', label: '只聊天', hint: '照常回答，不拆需求，也不登记' },
   ] : [
     { mode: '', label: '普通对话', hint: '照常回答，要改代码就在当前目录直接改，不拆需求' },
@@ -21,7 +22,7 @@ export function messageModes(splits: boolean): MessageModeOption[] {
 
 /** What the server is told; it decides whether Claude still needs the explanation. */
 export function flowOf(mode: MessageMode, splits: boolean): FlowMode {
-  return mode === 'train' ? 'train' : mode === '' && splits ? 'auto' : 'plain';
+  return mode === 'train' || mode === 'direct' ? mode : mode === '' && splits ? 'auto' : 'plain';
 }
 
 const KEY = 'relay_message_modes';
@@ -33,7 +34,7 @@ const browser = (): Store | null => { try { return window.localStorage; } catch 
 function readAll(store: Store | null): Array<[string, MessageMode]> {
   try {
     const saved: unknown = JSON.parse(store?.getItem(KEY) ?? '[]');
-    return Array.isArray(saved) ? saved.filter((x): x is [string, MessageMode] => Array.isArray(x) && typeof x[0] === 'string' && (x[1] === 'train' || x[1] === 'plain')) : [];
+    return Array.isArray(saved) ? saved.filter((x): x is [string, MessageMode] => Array.isArray(x) && typeof x[0] === 'string' && ['train', 'direct', 'plain'].includes(x[1])) : [];
   } catch { return []; }
 }
 

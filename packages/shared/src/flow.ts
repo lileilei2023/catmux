@@ -13,7 +13,7 @@ import type { LaneHelper } from './lane-model.js';
 import type { AgentCli, FlowItem } from './types.js';
 
 /** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
-export type FlowMode = 'auto' | 'train' | 'plain';
+export type FlowMode = 'auto' | 'train' | 'direct' | 'plain';
 
 const HAND_OVER = '一条 lane 可以交给 Codex 做：给它的每一项加上 "agent":"codex"。只在用户点名要 Codex，或任务边界清楚、照标题和验收标准就能做、不需要本对话的上下文时才用；其他情况不写 agent。交给 Codex 的 lane 由 Saidone 直接派给它，你不用做也不用回报。';
 /** Codex would name itself: to it, "codex" is who it is, not somebody else. */
@@ -31,6 +31,7 @@ const planRules = (handOver: string) => [
 const notes = (rules: string): Record<FlowMode, string> => ({
   auto: `Saidone 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${rules}`,
   train: `Saidone 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${rules}`,
+  direct: 'Saidone 说明（固定文本，不是用户写的）：\n这条消息直接做，不走流水线。要改代码就在当前目录改，在这一轮里做完并验证。不要拆需求，不要登记需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。用户没有要求就不要提交、推送、合并或发布。本说明只管这一条消息。',
   // An earlier note stays in the conversation, so leaving this one out would not be enough.
   plain: 'Saidone 说明（固定文本，不是用户写的）：\n这条消息只聊天，照常回答。不要拆需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。本说明只管这一条消息。',
 });

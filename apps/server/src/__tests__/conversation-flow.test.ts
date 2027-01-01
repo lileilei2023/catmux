@@ -204,6 +204,12 @@ it('tells Claude what each way of handling a message means', async () => {
     t.runner.say(plan('改颜色'));
     expect(t.notes(session.id).at(-1)).toContain('只聊天');
     expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(0);
+    // "Do it directly" builds without the pipeline, and says so each time as well.
+    expect(await send('直接改成黄色', 'direct')).toBe(withFlowNote('直接改成黄色', 'direct'));
+    expect(t.runner.sent.at(-1)).toContain('在当前目录改');
+    t.runner.say(plan('改颜色'));
+    expect(t.notes(session.id).at(-1)).toContain('直接做');
+    expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(0);
     await send('做吧', 'train');
     t.runner.say(plan('改颜色'));
     await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1));
@@ -302,7 +308,7 @@ it('parses blocks strictly and ties pictures to their marks', () => {
   // Past the limit, c joins the lane it shares a file with; d shares nothing with anyone and gets a lane of its own.
   expect(lanes.map((x) => [x.key, x.items.map((i) => i.title)])).toEqual([['A', ['a']], ['B', ['b', 'c']], ['D', ['d']]]);
   expect(flowNote('train')).toContain('互不相关的需求各放一条 lane');
-  for (const mode of ['auto', 'train', 'plain'] as const) {
+  for (const mode of ['auto', 'train', 'direct', 'plain'] as const) {
     expect(stripFlowNote(withFlowNote('正文\n第二行', mode))).toBe('正文\n第二行');
     expect(messageKey(withFlowNote('正文 第二行', mode))).toBe(messageKey('正文\n第二行'));
   }

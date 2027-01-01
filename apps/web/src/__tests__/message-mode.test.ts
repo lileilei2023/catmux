@@ -26,6 +26,6 @@ it('says what each choice does and sends what it says', () => {
   for (const splits of [true, false]) {
     for (const option of messageModes(splits)) expect(option.hint.length).toBeGreaterThan(8);
   }
-  expect(messageModes(true).map(o => flowOf(o.mode, true))).toEqual(['auto', 'train', 'plain']);
+  expect(messageModes(true).map(o => flowOf(o.mode, true))).toEqual(['auto', 'train', 'direct', 'plain']);
   expect(messageModes(false).map(o => flowOf(o.mode, false))).toEqual(['plain', 'train']);
 });

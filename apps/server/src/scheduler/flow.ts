@@ -36,7 +36,7 @@ export class ConversationFlow {
       // Pipelines that end in a pull request; "change only" chats are left alone.
       const ships = enabled(this.ctx.db.flow.pipelineFor(project).lane).some((x) => x.kind === 'open_pr' || x.kind === 'merge');
       // Once per chat is enough for "auto": the note stays in the conversation's context.
-      // For the same reason "plain" has to be said each time.
+      // For the same reason "direct" and "plain" have to be said each time.
       if (mode === 'auto' ? !ships || this.ctx.db.hasFlowNote(session.id) : !ships && !this.ctx.db.hasFlowNote(session.id, false)) return { text };
     }
     return { text: withFlowNote(text, mode, session.agent_cli), flow: mode };
@@ -45,8 +45,9 @@ export class ConversationFlow {
   public observe(sessionId: string, text: string): void {
     const blocks: FlowBlock[] = parseFlowBlocks(text);
     for (const block of blocks) {
-      if (block.kind === 'plan' && this.justTalk(sessionId)) {
-        this.ctx.engine.note(sessionId, '这条消息选的是「只聊天」，回复里的需求清单没有登记。要做的话，换成「按需求做完并发布」再发一次。', 'warn');
+      const unasked = block.kind === 'plan' ? this.withoutFlow(sessionId) : null;
+      if (unasked) {
+        this.ctx.engine.note(sessionId, `这条消息选的是「${unasked}」，回复里的需求清单没有登记。要做的话，换成「按需求做完并发布」再发一次。`, 'warn');
       } else if (block.kind === 'plan') this.plans.set(sessionId, block.items);
       else this.ctx.engine.report(sessionId, block.items, block.lane);
     }
@@ -59,9 +60,10 @@ export class ConversationFlow {
     }
   }
 
-  /** The user's latest message was sent as "plain". */
-  private justTalk(sessionId: string): boolean {
-    return this.ctx.db.listEvents(sessionId, { limit: 500 }).filter((e) => e.kind === 'user').at(-1)?.payload.flow === 'plain';
+  /** The user's latest message was sent past the pipeline: the name of that choice. */
+  private withoutFlow(sessionId: string): string | null {
+    const mode = this.ctx.db.listEvents(sessionId, { limit: 500 }).filter((e) => e.kind === 'user').at(-1)?.payload.flow;
+    return mode === 'plain' ? '只聊天' : mode === 'direct' ? '直接做' : null;
   }
 
   /** Runs when a turn ends. */

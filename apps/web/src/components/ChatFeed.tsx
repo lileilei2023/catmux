@@ -415,7 +415,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
           {p.relay
             ? <details><summary>Saidone 自动发送：{text.split('\n')[0]}</summary>{text}</details>
             : <MessageText text={text} media={files} />}
-          {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow, agentCli)}</details>}
+          {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>{p.flow === 'direct' ? '直接做，不走流水线' : '已附带需求拆解说明'}</summary>{flowNote(p.flow, agentCli)}</details>}
         </div>
         {strays.has(ev.id) && <StrayNote part={strays.get(ev.id)!} />}
         <MessageActions at={ev.created_at} busy={running}
