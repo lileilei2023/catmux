@@ -141,7 +141,7 @@ RELAY_RUN
 fi
 prepare
 ${mark('direct')}
-# The CLI is this process from here on; Relay finds its files through it.
+# The CLI is this process from here on; Saidone finds its files through it.
 mkdir -p "$D/cli" 2>/dev/null && echo $$ > "$D/cli/$S.pid" 2>/dev/null
 ${loginCommand(l.command)}`;
 }
@@ -283,7 +283,7 @@ T capture-pane -p -t "=$S:"`;
 export function agentViewNotice(agent: string | null, why: 'draft' | 'no_list' | 'unknown', what: 'send' | 'stop'): string {
   const name = agent ? `「${agent}」` : '';
   const where = `终端停在子代理${name}的界面，`;
-  const cause = why === 'draft' ? '它的输入框里有还没发出的字，Relay 没有动它。' : 'Relay 没能自动切回主对话。';
+  const cause = why === 'draft' ? '它的输入框里有还没发出的字，Saidone 没有动它。' : 'Saidone 没能自动切回主对话。';
   const how = `${why === 'draft' ? '先清空输入框，再' : ''}按 ↓ 选中 main 后按回车。不要按 Esc，Esc 会停掉这个子代理。`;
   return what === 'send'
     ? `${where}${cause}消息先留着，没有发给子代理。请打开终端：${how}回到主对话后消息会自动发出。`
@@ -568,7 +568,7 @@ export class CliLink {
   private onMark(value: string): void {
     if (value === 'direct') {
       this.goDirect();
-      this.notice('warn', 'cli_not_persistent', '执行机上没有可用的 tmux：断线或 Relay 重启会中止这个对话。装好 tmux 后，重新打开的对话不再受影响。');
+      this.notice('warn', 'cli_not_persistent', '执行机上没有可用的 tmux：断线或 Saidone 重启会中止这个对话。装好 tmux 后，重新打开的对话不再受影响。');
     } else if (value === 'tmux') {
       this.mode = 'tmux';
       this.online = true;

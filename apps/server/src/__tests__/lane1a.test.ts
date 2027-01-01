@@ -780,7 +780,7 @@ describe('Lane 1A: MockRunner E2E, NeedsYou Wakeup, Hooks, SSE, Diff, & File Tra
     // Real git repo diff
     execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir });
     execFileSync('git', ['config', 'user.email', 'test@relay.local'], { cwd: tmpDir });
-    execFileSync('git', ['config', 'user.name', 'Relay Test'], { cwd: tmpDir });
+    execFileSync('git', ['config', 'user.name', 'Saidone Test'], { cwd: tmpDir });
     execFileSync('git', ['add', 'hello.txt'], { cwd: tmpDir });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir });
     fs.writeFileSync(path.join(tmpDir, 'hello.txt'), 'safe content\nadded line\n', 'utf8');

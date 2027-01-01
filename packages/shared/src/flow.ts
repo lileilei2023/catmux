@@ -14,12 +14,12 @@ import type { AgentCli, FlowItem } from './types.js';
 /** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
 export type FlowMode = 'auto' | 'train' | 'plain';
 
-const HAND_OVER = '一条 lane 可以交给 Codex 做：给它的每一项加上 "agent":"codex"。只在用户点名要 Codex，或任务边界清楚、照标题和验收标准就能做、不需要本对话的上下文时才用；其他情况不写 agent。交给 Codex 的 lane 由 Relay 直接派给它，你不用做也不用回报。';
+const HAND_OVER = '一条 lane 可以交给 Codex 做：给它的每一项加上 "agent":"codex"。只在用户点名要 Codex，或任务边界清楚、照标题和验收标准就能做、不需要本对话的上下文时才用；其他情况不写 agent。交给 Codex 的 lane 由 Saidone 直接派给它，你不用做也不用回报。';
 /** Codex would name itself: to it, "codex" is who it is, not somebody else. */
-const HAND_OVER_CODEX = '各条 lane 都由本对话来做，不用写 agent。只有用户点名要另开一个 Codex 去做时，才给那条 lane 的每一项加上 "agent":"codex"；那条 lane 由 Relay 另外派出去，你不用做也不用回报。';
+const HAND_OVER_CODEX = '各条 lane 都由本对话来做，不用写 agent。只有用户点名要另开一个 Codex 去做时，才给那条 lane 的每一项加上 "agent":"codex"；那条 lane 由 Saidone 另外派出去，你不用做也不用回报。';
 
 const planRules = (handOver: string) => [
-  '先读必要的代码，把提到的每项需求都拆出来，不遗漏、不合并；关键信息不足先提问。然后在回复末尾输出下面的代码块并结束本轮，先不要改文件。Relay 会建好独立工作树，再把路径发给你。',
+  '先读必要的代码，把提到的每项需求都拆出来，不遗漏、不合并；关键信息不足先提问。然后在回复末尾输出下面的代码块并结束本轮，先不要改文件。Saidone 会建好独立工作树，再把路径发给你。',
   '```relay-plan',
   '{"items":[{"title":"需求标题","accept":["可检查的验收标准"],"lane":"A","files":["要改的文件"]}]}',
   '```',
@@ -28,14 +28,14 @@ const planRules = (handOver: string) => [
 ].join('\n');
 
 const notes = (rules: string): Record<FlowMode, string> => ({
-  auto: `Relay 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${rules}`,
-  train: `Relay 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${rules}`,
+  auto: `Saidone 说明（固定文本，不是用户写的）：\n只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时：${rules}`,
+  train: `Saidone 说明（固定文本，不是用户写的）：\n用户要求动手改代码。${rules}`,
   // An earlier note stays in the conversation, so leaving this one out would not be enough.
-  plain: 'Relay 说明（固定文本，不是用户写的）：\n这条消息只聊天，照常回答。不要拆需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。本说明只管这一条消息。',
+  plain: 'Saidone 说明（固定文本，不是用户写的）：\n这条消息只聊天，照常回答。不要拆需求，不要输出 relay-plan 代码块；之前的拆需求说明对这条消息不适用。本说明只管这一条消息。',
 });
 const NOTES = notes(planRules(HAND_OVER));
 const CODEX_NOTES = notes(planRules(HAND_OVER_CODEX));
-export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Relay 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
+export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Saidone 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
 
 /** Constant per agent, so that it does not disturb the prompt cache. */
 export function flowNote(mode: FlowMode, agent: AgentCli = 'claude'): string {
@@ -220,7 +220,7 @@ const LANE_RULES = [
   '每项都要做完并实际验证（跑测试、构建或直接操作一遍），不要跳过测试或删断言。',
 ].join('\n');
 const COMMIT_RULE = '每项单独提交，提交信息最后一行写 `Relay-Item: <编号>`。';
-const NO_COMMIT_RULE = '不用提交，Relay 会替你提交。';
+const NO_COMMIT_RULE = '不用提交，Saidone 会替你提交。';
 
 const REPORT_RULES = [
   '```relay-report',
@@ -244,11 +244,11 @@ function laneSection(lane: LaneBrief): string {
 export function buildLanesPrompt(lanes: LaneBrief[]): string {
   const count = lanes.reduce((n, x) => n + x.items.length, 0);
   if (lanes.length === 1) {
-    return [`Relay 已登记 ${count} 项需求，现在开始做（lane ${lanes[0].key}）。`, '', laneSection(lanes[0]), '',
+    return [`Saidone 已登记 ${count} 项需求，现在开始做（lane ${lanes[0].key}）。`, '', laneSection(lanes[0]), '',
       '全部做完后输出：', REPORT_RULES].join('\n');
   }
   return [
-    `Relay 已登记 ${count} 项需求，分成 ${lanes.length} 条 lane，现在开始做。`,
+    `Saidone 已登记 ${count} 项需求，分成 ${lanes.length} 条 lane，现在开始做。`,
     '每条 lane 用一个后台子代理同时做，子代理描述以「lane 名」开头，把它那一段原样给它，不用自己先读代码。',
     '',
     ...lanes.flatMap((x) => [`=== lane ${x.key} ===`, laneSection(x), '做完只回复每项的编号、结果和验证方式，几句话即可，不贴代码和过程。', '']),

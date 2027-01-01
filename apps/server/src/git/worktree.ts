@@ -353,7 +353,7 @@ export async function commitCandidate(
   }
 
   const identityArgs = await getFallbackIdentityArgs(worktreePath, opts);
-  const safeMessage = message.trim() || 'Relay candidate commit';
+  const safeMessage = message.trim() || 'Saidone candidate commit';
   await execGitOrThrow(
     worktreePath,
     [...identityArgs, 'commit', '-m', safeMessage],

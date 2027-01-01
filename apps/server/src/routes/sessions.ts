@@ -488,7 +488,7 @@ async function stashChanges(ctx: RouteContext, session: Session, cwd: string): P
   const host = session.remote_host_id ? ctx.db.getRemoteHost(session.remote_host_id) : null;
   const res = await shellExec(host, ctx.remoteSshOpts)(`cd ${shellQuoteRemotePath(cwd)} || exit 1
 B=$(git rev-parse -q --verify refs/stash)
-git stash push -q -u -m ${shellQuote(`Relay 回滚前的改动：${session.title.slice(0, 60)}`)} || exit 1
+git stash push -q -u -m ${shellQuote(`Saidone 回滚前的改动：${session.title.slice(0, 60)}`)} || exit 1
 A=$(git rev-parse -q --verify refs/stash)
 [ "$A" = "$B" ] || echo "stash:$A"`, { timeoutMs: 60_000 });
   if (res.exitCode !== 0) throw new Error(`没能把改动存进 stash，没有还原代码：${res.stderr.trim().slice(0, 300)}`);

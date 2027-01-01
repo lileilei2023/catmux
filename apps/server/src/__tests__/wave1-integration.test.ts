@@ -85,7 +85,7 @@ const lines = [
         { type: 'thinking', thinking: 'Analyzing target repository...' },
         { type: 'text', text: 'Spawning subagent and editing README.' },
         { type: 'tool_use', id: 'toolu_agent_1', name: 'Agent', input: { description: 'Inspect routes' } },
-        { type: 'tool_use', id: 'toolu_write_1', name: 'Write', input: { file_path: 'README.md', content: '# Relay' } },
+        { type: 'tool_use', id: 'toolu_write_1', name: 'Write', input: { file_path: 'README.md', content: '# Saidone' } },
       ],
       usage: {
         input_tokens: 100,
@@ -118,7 +118,7 @@ const lines = [
   },
 ];
 
-fs.writeFileSync(path.join(process.cwd(), 'README.md'), '# Relay');
+fs.writeFileSync(path.join(process.cwd(), 'README.md'), '# Saidone');
 lines.push({
   type: 'assistant', sessionId: sid, isSidechain: false,
   message: { id: 'msg_w1_final', role: 'assistant', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn' },
@@ -154,7 +154,7 @@ setTimeout(() => process.exit(0), 4000);
     const projRes = await handle.app.inject({
       method: 'POST',
       url: '/api/projects',
-      payload: { name: 'Relay Integration Test', cwd: workspaceDir },
+      payload: { name: 'Saidone Integration Test', cwd: workspaceDir },
     });
     expect(projRes.statusCode).toBe(201);
     const project = projRes.json() as { id: string };
@@ -166,7 +166,7 @@ setTimeout(() => process.exit(0), 4000);
       payload: {
         project_id: project.id,
         runner_mode: 'native',
-        prompt: '实现并检查 Relay M1 工作台',
+        prompt: '实现并检查 Saidone M1 工作台',
       },
     });
     expect(sessRes.statusCode).toBe(201);

@@ -42,7 +42,7 @@ function makeTempDir(prefix: string): string {
 function initGitRepo(dir: string): void {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@relay.local'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.name', 'Relay Test'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Saidone Test'], { cwd: dir, stdio: 'ignore' });
   fs.writeFileSync(path.join(dir, 'README.md'), '# Initial\nline 2\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'app.ts'), 'export const v = 1;\n', 'utf8');
   execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });

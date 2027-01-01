@@ -31,7 +31,7 @@ function makeTempDir(prefix: string): string {
 async function initTempRepo(defaultBranch = 'main'): Promise<string> {
   const repoDir = makeTempDir('relay-lane2a-repo-');
   await execGitOrThrow(repoDir, ['init', '-b', defaultBranch]);
-  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Relay Test Repo\n', 'utf8');
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Saidone Test Repo\n', 'utf8');
   fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
   fs.writeFileSync(path.join(repoDir, 'src', 'app.ts'), 'export const version = 1;\n', 'utf8');
   await execGitOrThrow(repoDir, ['add', '-A']);

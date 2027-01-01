@@ -322,7 +322,7 @@ describe('the native runner with Codex', () => {
     expect(a.events.find((e) => e.payload.code === 'codex_turn_error')!.payload.message).toContain('stream disconnected');
   });
 
-  it('with tmux: the id is kept, and a Relay that comes back finds the state without repeating the chat', async () => {
+  it('with tmux: the id is kept, and a Saidone that comes back finds the state without repeating the chat', async () => {
     if (!hasTmux()) return;
     const home = tempDir('relay-codex-home-');
     const cwd = tempDir('relay-codex-work-');
@@ -495,7 +495,7 @@ function hasTmux(): boolean {
   }
 }
 
-describe('Relay with a Codex chat', () => {
+describe('Saidone with a Codex chat', () => {
   it('keeps the id Codex chose and the place in its record; the user message is not shown twice', async () => {
     const { createRelayApp } = await import('../app.js');
     const { RouteContext } = await import('../routes/context.js');

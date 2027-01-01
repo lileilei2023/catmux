@@ -1,5 +1,7 @@
 # Relay 执行器对照记录
 
+> Relay 现在叫 Saidone，文中的 Relay 都指它。
+
 以下是可以重复运行的记录回放、CLI 替身和受控本机/SSH 测试，不是联网调用模型的实测。对照对象是 Claude Code 原生会话，不是 Claude API SDK。
 
 ## Codex：交互会话与独立 lane

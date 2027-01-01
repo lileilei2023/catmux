@@ -201,7 +201,7 @@ it('brings the way through ssh back after the shared connection was lost, and sa
   expect((await ask(tab.host)).status).toBe(200);
 }, 20_000);
 
-it('keeps previewed pages out of Relay', async () => {
+it('keeps previewed pages out of Saidone', async () => {
   const tab = await browse(chat());
   const from = { origin: `http://${tab.host}:${port}` };
   const relays = (url: string, headers: Record<string, string>, method = 'GET') => ask('127.0.0.1', url, { method, headers }).then((r) => r.status);
@@ -222,7 +222,7 @@ it('keeps previewed pages out of Relay', async () => {
   expect((await ask('evil.localhost', '/api/projects')).status).toBe(403);
 });
 
-it('does not lead back into Relay', async () => {
+it('does not lead back into Saidone', async () => {
   const s = chat();
   const tab = await browse(s);
   await call('PATCH', `/api/tabs/${tab.id}`, { url: 'localhost:1' }, 400);   // the port it was told is its own

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { descendantIds, type Session } from '@relay/shared';
-import { Icon, RelayLogo } from './Icon';
+import { Icon, Logo, Wordmark } from './Icon';
 import type { IconName } from './icons';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { ProjectTree, type TreeActions } from './ProjectTree';
@@ -251,7 +251,7 @@ export function Sidebar() {
       { id: 'copy', label: '复制路径', icon: 'Copy', onSelect: async () => showToast(await copyToClipboard(project.cwd) ? '已复制路径' : '复制失败') },
       { type: 'separator', id: 'sep-p2' },
       { id: 'delete', label: '移除项目', icon: 'Trash2', danger: true, onSelect: () => openPromptDialog({
-        mode: 'confirm', danger: true, title: `移除「${project.name}」？`, description: '只从 Relay 里移除，它的对话也会一起删掉；磁盘上的代码不动。', confirmLabel: '移除',
+        mode: 'confirm', danger: true, title: `移除「${project.name}」？`, description: '只从 Saidone 里移除，它的对话也会一起删掉；磁盘上的代码不动。', confirmLabel: '移除',
         onConfirm: async () => { await deleteProject(project.id); },
       }) },
     ];
@@ -288,8 +288,8 @@ export function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="row brand">
-        <RelayLogo size={22} />
-        <span className="word">Relay</span>
+        <Logo size={22} />
+        <Wordmark />
         <button
           type="button"
           className="icon push"

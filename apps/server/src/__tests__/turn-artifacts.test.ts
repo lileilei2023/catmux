@@ -21,7 +21,7 @@ it.each([false, true])('detects deliverables without tool names (git=%s)', async
   const command = (...args: string[]) => execFileSync('git', ['-C', root, ...args]);
   if (git) {
     command('init', '-q');
-    command('-c', 'user.name=Relay', '-c', 'user.email=relay@example.test', 'commit', '--allow-empty', '-qm', 'base');
+    command('-c', 'user.name=Saidone', '-c', 'user.email=relay@example.test', 'commit', '--allow-empty', '-qm', 'base');
   }
   for (const file of ['old.csv', 'same.png', 'old.ts']) writeFileSync(join(cwd, file), 'initial');
   const exec = git ? viaSsh : shellExec(null);
@@ -33,7 +33,7 @@ it.each([false, true])('detects deliverables without tool names (git=%s)', async
   if (git) {
     writeFileSync(join(cwd, 'already committed.pdf'), 'pdf');
     command('add', 'nested/already committed.pdf');
-    command('-c', 'user.name=Relay', '-c', 'user.email=relay@example.test', 'commit', '-qm', 'made in turn');
+    command('-c', 'user.name=Saidone', '-c', 'user.email=relay@example.test', 'commit', '-qm', 'made in turn');
   }
   const after = (await snapshot(exec, cwd, before))!;
   expect(changedDeliverables(before, after).sort()).toEqual([

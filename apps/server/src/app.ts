@@ -60,6 +60,7 @@ const MIME_TYPES: Record<string, string> = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -172,14 +173,9 @@ export async function createRelayApp(
 
   const db = new RelayDatabase(options.dbPath ?? env.RELAY_DB_PATH);
 
-  const shouldSeed = options.seedDefaultProject ?? true;
-  if (shouldSeed && db.listProjects().length === 0) {
-    const defaultCwd =
-      options.defaultProjectCwd ??
-      env.RELAY_DEFAULT_PROJECT_CWD ??
-      '/home/agent/work/relay';
-    db.ensureDefaultProject(defaultCwd);
-  }
+  // Without a folder to begin with, the first project is added on the page.
+  const defaultCwd = options.defaultProjectCwd ?? env.RELAY_DEFAULT_PROJECT_CWD;
+  if (defaultCwd && (options.seedDefaultProject ?? true) && db.listProjects().length === 0) db.ensureDefaultProject(defaultCwd);
 
   const registry = new RunnerRegistry(env);
   if (options.runners?.native) {
@@ -295,7 +291,7 @@ export async function createRelayApp(
   // carries no origin, such as a picture or a script, is told by where the browser says it comes from.
   app.addHook('onRequest', async (req, reply) => {
     if (req.headers[PREVIEW_HEADER] !== undefined || isForeignLoad(req)) {
-      return reply.code(403).send({ error: 'Relay is not available to previewed pages' });
+      return reply.code(403).send({ error: 'Saidone is not available to previewed pages' });
     }
   });
 

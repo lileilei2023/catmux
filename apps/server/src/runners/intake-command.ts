@@ -15,9 +15,9 @@ const END = '<!-- relay-items:end -->';
 
 /** For the project's AGENTS.md, which Codex and Antigravity read; Claude gets it through CLAUDE.md. */
 export const PROJECT_NOTE = `${START}
-## 需求登记（Relay）
+## 需求登记（Saidone）
 
-这个项目的需求记在 Relay 的需求池里。这个对话里出现过 \`<relay-flow>\` 说明，或消息是 Relay 发来的（写着工作树和需求编号），就按那里说的做，忽略本节。
+这个项目的需求记在 Saidone 的需求池里。这个对话里出现过 \`<relay-flow>\` 说明，或消息是 Saidone 发来的（写着工作树和需求编号），就按那里说的做，忽略本节。
 
 其他情况下，用户要你动手改代码时，先把提到的每项需求都拆出来登记，再开始做。只是提问、分析或闲聊不用登记。
 
@@ -40,7 +40,7 @@ EOF
 ${END}`;
 
 export const ITEMS_SH = `#!/bin/sh
-# Installed by Relay, and replaced by it. Records the requirements of a chat in Relay's pool.
+# Installed by Saidone, and replaced by it. Records the requirements of a chat in Saidone's pool.
 usage() {
   cat <<'RELAY_USAGE'
 用法（JSON 从标准输入读）：
@@ -87,10 +87,10 @@ for D in "$R"/hooks/*/; do
   esac
 done
 
-# No Relay answered for this project: a sandbox may be in the way, or Relay is away.
+# No Saidone answered for this project: a sandbox may be in the way, or Saidone is away.
 I="$TOP/.relay/inbox"; N=$(printf '%s' "$NOTE" | cksum | tr -s ' \\t' '-'); N="\${N%-}"
 { mkdir -p "$I" && echo '*' > "$I/.gitignore" && rm -f "$I/$N.reply" && printf '%s' "$NOTE" > "$I/$N.tmp" && mv "$I/$N.tmp" "$I/$N.txt"; } 2>/dev/null || {
-  echo '没有登记上：连不上 Relay，当前目录也写不了。请把这件事告诉用户。' >&2; exit 1; }
+  echo '没有登记上：连不上 Saidone，当前目录也写不了。请把这件事告诉用户。' >&2; exit 1; }
 W=0
 while [ "$W" -lt "\${RELAY_ITEMS_WAIT:-30}" ]; do
   if [ -f "$I/$N.reply" ]; then
@@ -99,7 +99,7 @@ while [ "$W" -lt "\${RELAY_ITEMS_WAIT:-30}" ]; do
   fi
   sleep 1; W=$((W + 1))
 done
-echo "还没有登记：Relay 现在没有回应，需求先存在 $I/$N.txt，它连上后会自动登记。如果这个项目还没有加到 Relay 里，要先加上。" >&2
+echo "还没有登记：Saidone 现在没有回应，需求先存在 $I/$N.txt，它连上后会自动登记。如果这个项目还没有加到 Saidone 里，要先加上。" >&2
 exit 3
 `;
 

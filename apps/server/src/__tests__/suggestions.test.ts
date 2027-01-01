@@ -48,7 +48,7 @@ let cli: Cli;
 let sent: Array<Extract<SseEnvelope, { type: 'suggestion' }>['data']>;
 beforeEach(async () => {
   cli = new Cli();
-  relay = await createRelayApp({ dbPath: ':memory:', runners: { native: cli }, startCron: false, autoRegisterApiSdk: false });
+  relay = await createRelayApp({ dbPath: ':memory:', defaultProjectCwd: process.cwd(), runners: { native: cli }, startCron: false, autoRegisterApiSdk: false });
   sent = [];
   relay.sse.listen((e) => { if (e.type === 'suggestion') sent.push(e.data); });
 });

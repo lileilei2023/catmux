@@ -9,7 +9,7 @@ const LOOK_MS = 60_000;
 const LOOK_AGAIN_MS = 15_000;
 
 export function deviceState(host: RemoteHost | null | undefined): { away: boolean; text: string } {
-  if (!host) return { away: true, text: '这台设备已经从 Relay 里删除' };
+  if (!host) return { away: true, text: '这台设备已经从 Saidone 里删除' };
   if (host.status === 'online') return { away: false, text: `已连接${host.last_seen_at ? `，${formatWhen(host.last_seen_at)} 确认` : ''}` };
   if (host.status === 'unknown') return { away: false, text: '正在确认能不能连上' };
   return { away: true, text: `连不上${host.last_seen_at ? `，上次连上是 ${formatWhen(host.last_seen_at)}` : ''}${host.last_error ? `\n${host.last_error}` : ''}` };
@@ -21,7 +21,7 @@ export function DeviceChip({ hostId, project, cwd }: { hostId: string | null | u
   const [busy, setBusy] = useState(false);
   const host = hostId ? remoteHosts.find(h => h.id === hostId) : null;
   const known = Boolean(host);
-  const state = hostId ? deviceState(host) : { away: false, text: `Relay 就在这台机器上运行${health?.hostname ? `（${health.hostname}）` : ''}` };
+  const state = hostId ? deviceState(host) : { away: false, text: `Saidone 就在这台机器上运行${health?.hostname ? `（${health.hostname}）` : ''}` };
 
   // Now and then while somebody looks, and sooner while it is away.
   useEffect(() => {

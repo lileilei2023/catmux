@@ -99,7 +99,7 @@ describe.each([['local', false], ['ssh', true]])('%s terminal tab', (_name, remo
     expect((await call('GET', `/api/sessions/${s.id}/terminal`)).active).toBe(false);
   }, 30_000);
 
-  it('goes on over a reload and a restart of Relay', async () => {
+  it('goes on over a reload and a restart of Saidone', async () => {
     const s = chat(remote);
     const tab = await add(s);
     await connect(tab.id);
@@ -164,7 +164,7 @@ describe.each([['local', false], ['ssh', true]])('%s terminal tab', (_name, remo
   }, 30_000);
 });
 
-it('ends a shell on a machine that was out of reach once Relay gets there again', async () => {
+it('ends a shell on a machine that was out of reach once Saidone gets there again', async () => {
   const s = chat(true);
   const tab = await add(s);
   await connect(tab.id);

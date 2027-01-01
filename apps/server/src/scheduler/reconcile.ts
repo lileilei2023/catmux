@@ -222,7 +222,7 @@ async function closeWhole(e: FlowEngine, { project, main, refs, history, o }: Lo
     if (!landed.length) return;
     const closed_at = time > task.created_at && time < Date.now() ? time : Date.now();
     change(e, (c) => {
-      for (const x of landed) c.item(x.id, { status: 'done', closed_at, note: `已合进 ${base}（不是 Relay 合的）` });
+      for (const x of landed) c.item(x.id, { status: 'done', closed_at, note: `已合进 ${base}（不是 Saidone 合的）` });
       if (landed.length === items.length) {
         const pr = e.lanePullRequest(task);
         if (pr?.state === 'open') c.landedPullRequest(pr.id, merge, closed_at);

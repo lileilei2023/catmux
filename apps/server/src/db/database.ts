@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as DatabaseSyncType, SQLInputValue } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -64,7 +65,7 @@ import {
   type WorkflowTemplate,
 } from '@relay/shared';
 
-export const DEFAULT_RELAY_DB_PATH = '/home/agent/work/relay/.relay-data/relay.sqlite';
+export const DEFAULT_RELAY_DB_PATH = path.join(homedir(), '.saidone', 'saidone.sqlite');
 
 export interface ReconcileResult {
   interruptedSessions: Session[];

@@ -61,7 +61,7 @@ function BlockSettings({ block, column, change }: { block: PipelineBlock; column
       <label className="field">最长跑几分钟
         <input type="number" min={1} max={PIPELINE_LIMITS.timeoutMin} value={block.timeoutMin ?? ''} placeholder={String(DEFAULT_TIMEOUT_MIN)}
           onChange={e => change({ timeoutMin: e.target.value ? Math.min(PIPELINE_LIMITS.timeoutMin, Math.max(1, Math.floor(Number(e.target.value)))) : undefined })} /></label>
-      <p className="small">退出码为 0 才算通过。命令改动的文件不会提交；断线或 Relay 重启不影响它。命令里可以用 <code>$RELAY_BRANCH</code>、<code>$RELAY_BASE</code>、<code>$RELAY_ITEMS</code>。</p></>;
+      <p className="small">退出码为 0 才算通过。命令改动的文件不会提交；断线或 Saidone 重启不影响它。命令里可以用 <code>$RELAY_BRANCH</code>、<code>$RELAY_BASE</code>、<code>$RELAY_ITEMS</code>。</p></>;
     case 'confirm': return null;
   }
 }

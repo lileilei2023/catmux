@@ -443,7 +443,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setNotifPermission(perm);
       if (perm === 'granted') {
         showToast('桌面通知已开启');
-        new Notification('Relay 桌面通知已就绪', {
+        new Notification('Saidone 桌面通知已就绪', {
           body: '需要你、卡住、发布结束时会提醒。',
         });
       } else if (perm === 'denied') {

@@ -28,7 +28,7 @@ export function registerHookRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post<{ Body: string }>('/api/hooks/items', async (req, reply) => {
     const no = refused(req);
     if (no) return reply.code(no.code).send({ error: no.error });
-    if (!ctx.intake) return reply.code(503).send({ error: 'Relay is starting' });
+    if (!ctx.intake) return reply.code(503).send({ error: 'Saidone is starting' });
     const { state, text } = ctx.intake.take(typeof req.body === 'string' ? req.body : '', { host: String(req.headers['x-relay-host'] ?? '') });
     return reply.code(state === 'ok' ? 200 : state === 'bad' ? 400 : 404).type('text/plain; charset=utf-8').send(text);
   });

@@ -57,7 +57,7 @@ export function parseTools(stdout: string): ToolStatus[] | null {
   return NAMES.map((name): ToolStatus => {
     const block = new RegExp(`^@@${name} (missing|found) ?(\\d*)\\r?\\n([\\s\\S]*?)(?=^@@(?!auth))`, 'm').exec(stdout);
     if (!block || block[1] === 'missing') {
-      const note = name === 'tmux' ? '没有 tmux 时，断线或 Relay 重启会中止对话' : null;
+      const note = name === 'tmux' ? '没有 tmux 时，断线或 Saidone 重启会中止对话' : null;
       return { name, found: false, version: null, signed_in: null, note };
     }
     const [head = '', auth = ''] = block[3].split(/^@@auth\r?\n/m);

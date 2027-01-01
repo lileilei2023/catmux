@@ -90,7 +90,7 @@ export function DepartureCard({ trainId, titled = true, stopped, skip, onClose }
     </ul>
     {later.length > 0 && <div className="small">还没做完，会坐下一班：{later.map(x => x.title).join('、')}</div>}
     {data.others.length > 0 && <div className="notice warn">
-      <b>还会带上 {data.others.length} 个不是 Relay 开的 PR</b>
+      <b>还会带上 {data.others.length} 个不是 Saidone 开的 PR</b>
       {data.others.map(pr => <a key={pr.number} className="cut" href={pr.url} target="_blank" rel="noreferrer">#{pr.number} {pr.title}</a>)}
     </div>}
     <div className="row wrap checks">

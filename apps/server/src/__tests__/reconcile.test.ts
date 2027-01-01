@@ -209,7 +209,7 @@ it('reads the history once while the repository stays the same', async () => {
   expect(numbered(14).status).toBe('done');
 });
 
-it('looks once when Relay starts', async () => {
+it('looks once when Saidone starts', async () => {
   await abandoned();
   w.git('merge', '-q', '--ff-only', 'other');
   await w.restart();
@@ -285,7 +285,7 @@ it('changes nothing when deleting a chat fails halfway', async () => {
   expect(w.items().map((x) => x.status)).toEqual(['blocked', 'blocked']);
 });
 
-it('finds what earlier versions left behind when Relay starts, after asking git', async () => {
+it('finds what earlier versions left behind when Saidone starts, after asking git', async () => {
   await start();
   const chat = await w.begin([item('甲'), item('乙'), item('丙', 'B')]);
   for (const [key, n] of [['A', 1], ['A', 2], ['B', 3]] as const) w.commit(w.lane(key), `f${n}.txt`, `${n}\n`, n);
@@ -308,7 +308,7 @@ it('finds what earlier versions left behind when Relay starts, after asking git'
   expect(w.db.listNeedsYou({}).length).toBe(2);
 });
 
-it('does not touch the lanes of a living chat when Relay starts', async () => {
+it('does not touch the lanes of a living chat when Saidone starts', async () => {
   await start();
   await w.begin([item('甲')]);
   await w.restart();

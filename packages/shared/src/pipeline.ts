@@ -191,7 +191,7 @@ function customProblems(lane: PipelineBlock[], train: PipelineBlock[], template:
   const merge = train.findIndex((x) => x.kind === 'merge');
   for (const [i, x] of train.entries()) {
     if (x.kind !== 'custom' || x.onFail !== 'fix_once') continue;
-    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成发回去修：整趟班车不由 Relay 合并，修好的改动上不了车`);
+    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成发回去修：整趟班车不由 Saidone 合并，修好的改动上不了车`);
     else if (i > merge) problems.push(`「${blockLabel(x)}」不能设成发回去修：它在「合并」后面，改动已经进了主干，只能停下来`);
   }
   return problems;
@@ -231,7 +231,7 @@ export function pipelineCautions(
     ? { level: 'info', text: `没有配置发布命令，走到「发布」会跳过，只合进 ${project.branch}` }
     : { level: 'warn', text: `没有配置发布命令，这条流水线自己也不「合并」，PR 开好后要由你合进 ${project.branch}` });
   if (!train.length) {
-    out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Relay 会认出来并收尾` });
+    out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Saidone 会认出来并收尾` });
   }
   return out;
 }

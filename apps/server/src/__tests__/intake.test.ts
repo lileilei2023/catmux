@@ -55,7 +55,7 @@ it('puts requirements into the pool at once, and only once', async () => {
   expect(entries).toHaveLength(3);
 });
 
-it.each([['CODEX_THREAD_ID', 'codex'], ['CLAUDE_CODE_SESSION_ID', 'claude']] as const)('%s ties them to the chat in Relay', async (key, agent_cli) => {
+it.each([['CODEX_THREAD_ID', 'codex'], ['CLAUDE_CODE_SESSION_ID', 'claude']] as const)('%s ties them to the chat in Saidone', async (key, agent_cli) => {
   const session = w.db.createSession({ project_id: w.projectId, runner_mode: 'native', agent_cli, title: 't', cwd: w.cwd, status: 'idle', claude_session_id: 'cli-77' });
   await call(w.cwd, ['plan', '--doing'], json('来自外面'), { [key]: 'cli-77' });
   expect(w.items()[0]).toMatchObject({ session_id: session.id, status: 'doing' });
@@ -80,7 +80,7 @@ it('follows work the chat does itself, from start to result', async () => {
   expect(w.items()[0].closed_at).toBeTruthy();
 });
 
-it('leaves what a lane of Relay builds to that lane', async () => {
+it('leaves what a lane of Saidone builds to that lane', async () => {
   await w.begin([{ title: '车上的', lane: 'A' }]);
   const res = await call(w.cwd, ['report'], JSON.stringify({ items: [{ id: 1, status: 'done', verify: 'x' }] }));
   expect(res.code).toBe(1);

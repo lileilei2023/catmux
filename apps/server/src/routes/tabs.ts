@@ -116,7 +116,7 @@ export function registerTabRoutes(app: FastifyInstance, ctx: RouteContext): void
     if (!row) return reply.code(404).send(gone);
     const url = row.kind === 'browser' && typeof req.body?.url === 'string' ? parseLocalAddress(req.body.url) : null;
     if (!url) return reply.code(400).send({ error: '只能打开这台机器自己的网页：输入端口（3000）或 localhost 地址' });
-    if (!row.remote_host_id && Number(new URL(url).port || 80) === ctx.port) return reply.code(400).send({ error: '这是 Relay 自己的端口，不能在预览里打开' });
+    if (!row.remote_host_id && Number(new URL(url).port || 80) === ctx.port) return reply.code(400).send({ error: '这是 Saidone 自己的端口，不能在预览里打开' });
     return tabs.setUrl(row, url);
   });
 

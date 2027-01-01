@@ -32,9 +32,14 @@ function submit(text) {
 
 let input = '';
 let pasting = false;
+let rest = '';
 process.stdin.setRawMode?.(true);
-process.stdin.on('data', (buf) => {
-  const data = buf.toString('utf8').replace(/\x1b\[20([01])~/g, (_all, end) => (end === '0' ? '\x01' : '\x02'));
+// A long paste comes in pieces, which may end inside a character or an escape sequence.
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  const all = rest + chunk;
+  rest = /\x1b(\[(2(0[01]?)?)?)?$/.exec(all)?.[0] ?? '';
+  const data = all.slice(0, all.length - rest.length).replace(/\x1b\[20([01])~/g, (_all, end) => (end === '0' ? '\x01' : '\x02'));
   for (const ch of data) {
     if (ch === '\x01' || ch === '\x02') pasting = ch === '\x01';
     else if (ch === '\x03') process.exit(130);

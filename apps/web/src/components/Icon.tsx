@@ -25,14 +25,20 @@ export function Icon({ name, size = 17, className = '', fill = 'none' }: IconPro
   );
 }
 
-export function RelayLogo({ size = 30 }: { size?: number }) {
+/** What was said, and that it is done. */
+export function Logo({ size = 30 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="9" fill="#d97757" />
-      <path d="M7 22 15 8h5L12 22Z" fill="white" />
-      <path d="m15 23 6.7-11.7 2.6 4.6-4 7.1Z" fill="#ffdac2" />
+      <rect x="1" y="1" width="30" height="30" rx="8.5" fill="#d97757" />
+      <path d="M10.5 7.5h11A4.5 4.5 0 0 1 26 12v5.5a4.5 4.5 0 0 1-4.5 4.5h-6.2l-4.6 3.9c-.6.5-1.4.1-1.4-.6V22A4.5 4.5 0 0 1 6 17.5V12a4.5 4.5 0 0 1 4.5-4.5Z" fill="white" />
+      <path d="m11.6 14.9 3.1 3.1 5.9-6.2" fill="none" stroke="#d97757" strokeWidth="2.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
+}
+
+/** "said" and "done" share their d. */
+export function Wordmark() {
+  return <span className="word" aria-label="Saidone">sai<i>d</i><b>one</b></span>;
 }
 
 export function ClaudeSpark() {

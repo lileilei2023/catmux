@@ -43,7 +43,7 @@ function makeTempDir(prefix = 'relay-lane3b-'): string {
 function initGitRepo(dir: string): void {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@relay.local'], { cwd: dir });
-  execFileSync('git', ['config', 'user.name', 'Relay Test'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Saidone Test'], { cwd: dir });
   fs.writeFileSync(path.join(dir, 'README.md'), '# Demo Repo\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'app.txt'), 'line1\nline2\n', 'utf8');
   execFileSync('git', ['add', '-A'], { cwd: dir });

@@ -36,7 +36,7 @@ export class Intake {
     const note = parseNote(text);
     if (!note) return bad('没有登记：内容不完整。用 relay-items --help 看用法。');
     const project = 'projectId' in where ? this.ctx.db.getProject(where.projectId) : this.projectAt(where.host, note.dirs);
-    if (!project) return { state: 'unknown', text: 'Relay 里没有这个目录的项目' };
+    if (!project) return { state: 'unknown', text: 'Saidone 里没有这个目录的项目' };
     const block = parseFlowBody(note.kind, note.body);
     if (!block) {
       return bad(note.kind === 'plan' ? '没有登记：JSON 格式不对，每项都要有 title，例如 {"items":[{"title":"标题","accept":["验收标准"]}]}'
@@ -93,7 +93,7 @@ export class Intake {
     if (item.status === 'done') return '已经完成了';
     if (item.status === 'cancelled') return '已经取消了';
     const task = item.task_id ? this.ctx.db.getTask(item.task_id) : null;
-    if (task && (task.block_index != null || task.context?.auto)) return '它在 Relay 的 lane 里做，要由那条 lane 回报';
+    if (task && (task.block_index != null || task.context?.auto)) return '它在 Saidone 的 lane 里做，要由那条 lane 回报';
     return r.status === 'done' && !r.verify ? '缺少 verify，请写明怎么验证的' : null;
   }
 

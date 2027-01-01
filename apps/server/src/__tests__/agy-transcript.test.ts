@@ -108,7 +108,7 @@ describe('Antigravity record parser', () => {
 });
 
 describe('finding the record', () => {
-  it('goes by the message Relay sent, prefers the full record, and takes none in doubt', async () => {
+  it('goes by the message Saidone sent, prefers the full record, and takes none in doubt', async () => {
     const home = tempDir('relay-agy-home-');
     const make = (id: string, text: string, full = true) => {
       const logs = path.join(home, 'brain', id, '.system_generated', 'logs');
@@ -194,7 +194,7 @@ describe('the native runner with Antigravity', () => {
     expect(fs.readFileSync(args, 'utf8').trim().split('\n').at(-1)).toContain(a.ids[0]);
   }, 30_000);
 
-  it('with tmux: the same, and a Relay that comes back finds the record by what was said', async () => {
+  it('with tmux: the same, and a Saidone that comes back finds the record by what was said', async () => {
     try { execFileSync('tmux', ['-V'], { stdio: 'ignore' }); } catch { return; }
     const home = tempDir('relay-agy-home-');
     const cwd = tempDir('relay-agy-work-');

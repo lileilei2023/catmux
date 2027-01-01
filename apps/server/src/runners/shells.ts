@@ -18,7 +18,7 @@ const OPEN_WAIT_MS = 12_000;
 const END_AGAIN_MS = 30_000;
 const NOTES: Record<string, string> = {
   cli_connection_lost: '和执行机的连接断了，正在重连',
-  cli_not_persistent: '执行机上没有 tmux：断线或 Relay 重启会结束这个终端',
+  cli_not_persistent: '执行机上没有 tmux：断线或 Saidone 重启会结束这个终端',
 };
 
 interface Shell {

@@ -76,7 +76,7 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
     const inChat = needScope(need) === 'chat' && list.some(s => s.id === need.session_id);
     const title = need.kind === 'blocked' && !departs(need) && !['batch_ready', 'pool_tidy', 'tidy_ready', 'pipeline_ready'].includes(String(need.payload.reason)) ? '卡住了' : '需要你';
     showToast(`${title}：${need.title}`);
-    notify('need:' + need.id, `Relay · ${title}`, need.title, () => (inChat ? toSession(need.session_id) : trainId ? toTrain(trainId) : toHome()));
+    notify('need:' + need.id, `Saidone · ${title}`, need.title, () => (inChat ? toSession(need.session_id) : trainId ? toTrain(trainId) : toHome()));
   }, [notify, once, showToast]);
 
   const trainChanged = useCallback((train: Train) => {
@@ -85,11 +85,11 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
     if (train.released_at) {
       if (Date.now() - train.released_at > 10 * 60_000 || !once(`released:${train.id}:${train.released_at}`)) return;
       showToast(`已发布：${train.name}`);
-      notify('train:' + train.id, 'Relay · 发布完成', train.name, open);
+      notify('train:' + train.id, 'Saidone · 发布完成', train.name, open);
     } else if (train.merged_sha && Date.now() - train.updated_at < 10 * 60_000 && once(`merged:${train.id}`)) {
       // A pipeline without a confirmation gets here unasked.
       showToast(`已合进 ${train.base_branch}：${train.name}`);
-      notify('train:' + train.id, `Relay · 已合进 ${train.base_branch}`, train.name, open);
+      notify('train:' + train.id, `Saidone · 已合进 ${train.base_branch}`, train.name, open);
     }
   }, [notify, once, showToast]);
 
@@ -101,7 +101,7 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
         const size = contextTokens(session);
         const text = `「${session.title}」在等你。${minutes} 分钟后缓存过期，再回复要重新读入${size ? `约 ${formatWan(size)} token 的` : ''}上下文，会多花 token。`;
         showToast(text);
-        notify(key, 'Relay · 趁缓存还在，回复一下', text, () => toSession(session.id));
+        notify(key, 'Saidone · 趁缓存还在，回复一下', text, () => toSession(session.id));
       }
     };
     const timer = window.setInterval(check, 30_000);

@@ -174,7 +174,7 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
     expect(app!.db.outbox(s.id).list()).toEqual([]);
   }, 40_000);
 
-  it('keeps running while Relay restarts, and reads on without gaps or repeats', async () => {
+  it('keeps running while Saidone restarts, and reads on without gaps or repeats', async () => {
     await open();
     const s = await newChat('hello', remote);
     await until('first answer', () => chat(s.id).status === 'idle' && texts(s.id, 'assistant').length === 1);
@@ -433,7 +433,7 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
   }, 40_000);
 });
 
-it('goes on with a lane whose chat kept building while Relay was away', async () => {
+it('goes on with a lane whose chat kept building while Saidone was away', async () => {
   const git = (...args: string[]) => execFileSync('git', ['-C', work, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'T');

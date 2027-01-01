@@ -34,7 +34,7 @@ function send(e: FlowEngine, time: DepartureTime, due: number, now: number, miss
   // The time is used up and the trains are marked in one step: a crash repeats neither, and a marked train goes on after it.
   const going = e.store.atomic((): Train[] => {
     if (advance) e.store.updateDeparture(time.id, { next_run_at: nextAfter(time, now) });
-    if (missed) { log('missed', 'Relay 当时没在运行，按设置跳过'); return []; }
+    if (missed) { log('missed', 'Saidone 当时没在运行，按设置跳过'); return []; }
     const trains = e.db.listTrains(time.project_id).filter((x) => !x.express && !e.trainOver(x));
     const ready = trains.filter((x) => e.aboard(x).length > 0 && e.trainBlocks(x).length > 0);
     if (!ready.length) {

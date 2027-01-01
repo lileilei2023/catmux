@@ -150,7 +150,7 @@ export function HomePage() {
 
     {homeState === 'ready' && empty && <div className="empty-state">
       <h3>还没有事项</h3>
-      <p>在上面记一条，或者直接在对话里说需求，Relay 会自动登记到这里。</p>
+      <p>在上面记一条，或者直接在对话里说需求，Saidone 会自动登记到这里。</p>
     </div>}
     </>}
   </div></section>;

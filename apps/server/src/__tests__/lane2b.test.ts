@@ -27,9 +27,9 @@ function git(cwd: string, args: string[]): string {
     encoding: 'utf8',
     env: {
       ...process.env,
-      GIT_AUTHOR_NAME: 'Relay Test',
+      GIT_AUTHOR_NAME: 'Saidone Test',
       GIT_AUTHOR_EMAIL: 'relay@example.com',
-      GIT_COMMITTER_NAME: 'Relay Test',
+      GIT_COMMITTER_NAME: 'Saidone Test',
       GIT_COMMITTER_EMAIL: 'relay@example.com',
       GIT_TERMINAL_PROMPT: '0',
     },

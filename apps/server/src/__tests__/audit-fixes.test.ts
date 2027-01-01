@@ -33,7 +33,7 @@ function makeTempDir(prefix = 'relay-audit-'): string {
 function initGitRepo(dir: string): void {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@relay.local'], { cwd: dir, stdio: 'ignore' });
-  execFileSync('git', ['config', 'user.name', 'Relay Test'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Saidone Test'], { cwd: dir, stdio: 'ignore' });
   fs.writeFileSync(path.join(dir, 'README.md'), '# Audit Repo\n', 'utf8');
   fs.writeFileSync(path.join(dir, 'app.ts'), 'export const val = 1;\n', 'utf8');
   execFileSync('git', ['add', '-A'], { cwd: dir, stdio: 'ignore' });
@@ -63,7 +63,7 @@ afterEach(async () => {
 });
 
 describe('Audit Fixes — 1: the way back for hooks', () => {
-  it('asks the shared connection for a free port that leads to Relay', async () => {
+  it('asks the shared connection for a free port that leads to Saidone', async () => {
     const tmpDir = makeTempDir('relay-tunnel-');
     const argsLogFile = path.join(tmpDir, 'ssh-args.txt');
     const fakeSsh = path.join(tmpDir, 'fake-ssh.sh');

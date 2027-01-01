@@ -271,7 +271,7 @@ export function WorkbenchPage() {
       <section className="page">
         <div className="pageinner">
           <div className="box empty-state">
-            <h3>连不上 Relay</h3>
+            <h3>连不上 Saidone</h3>
             <p className="small" style={{ marginBottom: 16 }}>
               {loadError}
             </p>
@@ -564,7 +564,7 @@ export function WorkbenchPage() {
     const said = eventsBySession[activeSession.id]?.some((e) => e.kind === 'user') ?? true;
     if (activeSession.runner_mode === 'native' && next.agentCli !== 'claude' && !activeSession.claude_session_id && said) {
       // Without the CLI's own id there is nothing to resume: a restart would start from nothing.
-      showToast(`没有切换：Relay 没有这条 ${agent} 对话的会话编号，重启会丢掉上下文。可以在下方终端里用 /model 切换`);
+      showToast(`没有切换：Saidone 没有这条 ${agent} 对话的会话编号，重启会丢掉上下文。可以在下方终端里用 /model 切换`);
       return;
     }
     setSavingModel((prev) => ({ ...prev, [activeSession.id]: next }));

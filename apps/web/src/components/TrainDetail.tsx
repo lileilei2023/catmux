@@ -190,7 +190,7 @@ export function TrainDetail({ trainId, back }: { trainId: string; back: string }
           <Icon name={CHECK[check.status].icon} size={14} className={CHECK[check.status].tone} />{check.label}：{CHECK[check.status].label}</span>)}
           {!detail.checks.length && '还没有检查过'}</dd>
         <dt>合并</dt><dd>{train.merged_sha ? <>已合进 <code>{train.base_branch}</code>，提交 <code title={train.merged_sha}>{shortSha(train.merged_sha)}</code></>
-          : detail.phase === 'done' || detail.phase === 'cancelled' ? '没有经 Relay 合并' : <>会合进 <code>{train.base_branch}</code></>}</dd>
+          : detail.phase === 'done' || detail.phase === 'cancelled' ? '没有经 Saidone 合并' : <>会合进 <code>{train.base_branch}</code></>}</dd>
         <dt>发布</dt><dd>{train.released_at ? <>{formatWhen(train.released_at)} 发布{detail.release_command && <>，运行了 <code>{detail.release_command}</code></>}</>
           : detail.phase === 'done' ? '没有运行发布命令' : detail.release_command ? <>会运行 <code>{detail.release_command}</code></> : '不运行发布命令'}</dd>
       </dl>

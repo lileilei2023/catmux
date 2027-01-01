@@ -3228,3 +3228,8 @@ label.field > * {
   .assist { flex-wrap: wrap; }
   .assist input { flex-basis: 70%; }
 }
+
+/* The name: said and done, with one d for both */
+.brand .word { letter-spacing: -.02em; }
+.brand .word i { font-style: normal; background: linear-gradient(90deg, var(--ink) 35%, var(--accent) 65%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.brand .word b { font-weight: inherit; color: var(--accent); }

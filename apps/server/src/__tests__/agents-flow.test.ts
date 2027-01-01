@@ -195,12 +195,12 @@ it('the real runner with an Antigravity CLI: message out, list back, requirement
   } finally { await runner.disposeAll(); rmSync(home, { recursive: true, force: true }); }
 }, 30_000);
 
-it('a Codex chat that may not write to .git is told that Relay commits', async () => {
+it('a Codex chat that may not write to .git is told that Saidone commits', async () => {
   w = await world();
   const id = await open('codex', { prompt: '改', flow: 'train', permission_mode: 'ask' });
   w.chat.say(id, plan([item('一'), item('二')]));
   await w.wait(() => w.chat.to(id).length === 2);
-  expect(w.chat.to(id)[1]).toContain('不用提交，Relay 会替你提交');
+  expect(w.chat.to(id)[1]).toContain('不用提交，Saidone 会替你提交');
   writeFileSync(join(w.lane('A').worktree_path!, 'a.txt'), 'x\n');
   w.chat.say(id, report(done(1, 2)));
   await w.wait(() => w.lane('A').status === 'boarded');

@@ -109,7 +109,7 @@ function DepartureForm({ initial, onSave, onClose }: {
         </div> : <label className="field">Cron 表达式<input type="text" className="mono" value={cron} autoFocus onChange={e => setCron(e.target.value)} /></label>}
         <button type="button" className="textbtn" onClick={() => { if (clock) setClock(null); else change(fromCron(cron) ?? { days: '*', time: '18:00' }); }}>{clock ? '用 Cron 表达式写' : '改成选时间'}</button>
         <p className="small">时区 {timezone}</p>
-        <label className="field">Relay 当时没在运行<select value={missed} onChange={e => setMissed(e.target.value as MissedPolicy)}>
+        <label className="field">Saidone 当时没在运行<select value={missed} onChange={e => setMissed(e.target.value as MissedPolicy)}>
           <option value="skip">跳过这次</option><option value="run_once">恢复后补发一次</option></select></label>
         {error && <p className="small red" role="alert">{error}</p>}
         <div className="actions"><button type="button" className="btn" disabled={saving} onClick={onClose}>取消</button>

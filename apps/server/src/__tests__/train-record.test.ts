@@ -97,7 +97,7 @@ it('closes lanes the user merged by hand, dates them by the merge, and leaves th
   await noticeMerged(engine(), seen);
 
   expect(w.items().map((x) => x.status)).toEqual(['done', 'done', 'ready']);
-  expect(w.items()[0]).toMatchObject({ note: '已合进 main（不是 Relay 合的）', closed_at: Number(w.git('show', '-s', '--format=%ct', merge)) * 1000 });
+  expect(w.items()[0]).toMatchObject({ note: '已合进 main（不是 Saidone 合的）', closed_at: Number(w.git('show', '-s', '--format=%ct', merge)) * 1000 });
   expect(existsSync(a.worktree_path!)).toBe(true);
   expect(w.lane('A').candidate_sha).toBe(merge);
   const found = await past(merge.slice(0, 7));

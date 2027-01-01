@@ -90,7 +90,7 @@ BEGIN {
 }`;
 
 // Names nobody exports: assigning to an exported variable would reach the user's command.
-const SCRIPT = `# Written by Relay. Keeps Claude's limits, then runs the user's own status line.
+const SCRIPT = `# Written by Saidone. Keeps Claude's limits, then runs the user's own status line.
 relay_in=$(cat; printf .); relay_in=\${relay_in%.}
 relay_json='${JSON_AWK}'
 (

@@ -144,7 +144,7 @@ async function laneChange(e: FlowEngine, project: Project, task: Task, main: str
   const shas = itemsOf(e, task).flatMap((x) => x.commit_sha ?? []);
   let known = Boolean(head) && !shas.length;
   for (const sha of head ? shas : []) known ||= await isAncestor(cwd, sha, head, o) && !await isAncestor(cwd, sha, without, o);
-  if (!after || !known) throw new ManualError(`lane ${task.lane_key ?? 'A'} 不是由 Relay 合上车的，分不出哪些改动是它的`);
+  if (!after || !known) throw new ManualError(`lane ${task.lane_key ?? 'A'} 不是由 Saidone 合上车的，分不出哪些改动是它的`);
   return changeBetween(cwd, { without, head, after, main }, o);
 }
 
@@ -491,7 +491,7 @@ async function closeRemote(e: FlowEngine, project: Project, prId: string, number
 /** Why nothing of it can be taken back; null when it can. */
 function whyKept(e: FlowEngine, train: Train): string | null {
   if (!train.merged_sha) return '这趟班车还没有合进主干，可以直接移出或取消';
-  if (!e.trainMerges(train)) return '这趟班车由项目自己的脚本合并，Relay 分不出要撤回哪些提交';
+  if (!e.trainMerges(train)) return '这趟班车由项目自己的脚本合并，Saidone 分不出要撤回哪些提交';
   return null;
 }
 
@@ -553,12 +553,12 @@ export async function revertTrain(e: FlowEngine, trainId: string, taskId?: strin
     const head = await commitTree(cwd, tree, [main], `${title.slice(0, 200)}\n\n${reverted([...undone, ...(squashed ? [{ sha: train.merged_sha!, subject: '' }] : [])])}`, o);
     const chats = new Set(lanes.map((x) => e.chatOf(x)?.id));
     const chat = chats.size === 1 ? e.chatOf(lanes[0]) : null;
-    if (e.stopped) throw new ManualError('Relay 正在重启，请稍后再试');
+    if (e.stopped) throw new ManualError('Saidone 正在重启，请稍后再试');
     // All of it or nothing. The worktree comes later, from what is written here.
     const made = e.store.atomic(() => {
       const accept = ['主干上不再有这些改动，其他改动不受影响', '撤回代码后要重新发布才会影响线上'];
       const item = e.store.createItem({ project_id, title: title.slice(0, 200), accept, session_id: chat?.id ?? null, status: 'doing' });
-      e.store.updateItem(item.id, { verify: `由 Relay 生成反向改动，撤回 ${undone.length} 个提交` });
+      e.store.updateItem(item.id, { verify: `由 Saidone 生成反向改动，撤回 ${undone.length} 个提交` });
       const task = e.db.createTask({ project_id, title: title.slice(0, 200), description: '', acceptance: accept, exec_mode: 'worktree', runner_mode: lanes[0].runner_mode, status: 'verifying',
         context: { cwd, remoteHostId: project.remote_host_id ?? null, agent: chat?.agent_cli ?? 'claude', ...(chat ? { sourceSessionId: chat.id } : {}),
           revert: { train_id: train.id, task_ids: lanes.map((x) => x.id), head }, returned: { head } } });

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Catmux installer (macOS).
 #
-#   curl -fsSL https://raw.githubusercontent.com/lileilei2023/catmux/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/lileilei2023/saidone/main/install.sh | bash
 #
 # Clones Catmux into ~/.local/share/catmux/app (or updates it), then installs the
 # `catmux` command, an on-demand launchd service and the Catmux.app launcher.
@@ -9,7 +9,7 @@
 # Nothing is installed on remote devices: they only need tmux and python3.
 set -euo pipefail
 
-REPO=${CATMUX_REPO:-https://github.com/lileilei2023/catmux.git}
+REPO=${CATMUX_REPO:-https://github.com/lileilei2023/saidone.git}
 REF=${CATMUX_REF:-main}
 DEST=${CATMUX_HOME:-$HOME/.local/share/catmux/app}
 
