@@ -6,7 +6,7 @@ import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest, skipTrainStep } from '../scheduler/finish.js';
-import { backToPool, completeItem, handOver } from '../scheduler/manual.js';
+import { backToPool, completeItem, handOver, switchPipeline } from '../scheduler/manual.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
@@ -27,6 +27,7 @@ const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) =
 function launchChoice(raw: unknown): PoolLaunchChoice | null {
   const x = raw as PoolLaunchChoice | null | undefined;
   if (!x || !FLOW_AGENTS.includes(x.agent_cli) || (x.effort !== 'default' && !EFFORT_ORDER.includes(x.effort)) || typeof x.fast_mode !== 'boolean' ||
+      !(x.pipeline_id == null || (typeof x.pipeline_id === 'string' && x.pipeline_id.length <= 100)) ||
       !(x.model === null || (typeof x.model === 'string' && x.model.trim().length > 0 && x.model.length <= 200 && !/[\x00-\x1f\x7f]/.test(x.model))) ||
       !getPermissionOptionsForAgent(x.agent_cli).some(opt => opt.mode === x.permission_mode)) return null;
   return { ...x, model: x.model?.trim() ?? null };
@@ -237,6 +238,12 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post<{ Params: { id: string } }>('/api/tasks/:id/retry', async (req, reply) => {
     if (!db.getTask(req.params.id)) return missing(reply, '任务');
     try { return await engine.retryLane(req.params.id); } catch (err) { return failed(reply, err); }
+  });
+
+  app.post<{ Params: { id: string }; Body: { pipeline_id?: unknown } }>('/api/tasks/:id/pipeline', async (req, reply) => {
+    const wanted = req.body?.pipeline_id;
+    if (typeof wanted !== 'string' || !wanted) return reply.code(400).send({ error: '请选择一条流水线' });
+    try { return await switchPipeline(ctx, req.params.id, wanted); } catch (err) { return failed(reply, err); }
   });
 
   /** skip-review is what pages from before call it. */

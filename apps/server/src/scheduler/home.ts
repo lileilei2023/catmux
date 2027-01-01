@@ -87,6 +87,7 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
   const hold = holdOf(e, item, task);
   return { item, group, step: hold?.text ?? step(e, item, task, train, r), ...(hold ? { hold } : {}), unseen: item.updated_at > item.seen_at, needs_you,
+    ...(!closed && task?.block_index != null ? { pipeline: e.pipelineOf(task).name } : {}),
     builder: task?.block_index != null ? e.builderOf(task) : null, ...(closed ? {} : { stages: wayOf(e, task, train, r.ways) }) };
 }
 

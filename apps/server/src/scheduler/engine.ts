@@ -368,9 +368,9 @@ export class FlowEngine {
   }
 
   /** A line in the chat, for people; the agent does not see it. */
-  note(sessionId: string | null, message: string, level: 'info' | 'warn' = 'info'): void {
+  note(sessionId: string | null, message: string, level: 'info' | 'warn' = 'info', detail?: string): void {
     if (!sessionId || !this.db.getSession(sessionId)) return;
-    const data = this.db.appendEvent({ session_id: sessionId, kind: 'system', payload: { level, code: 'relay_flow', message } });
+    const data = this.db.appendEvent({ session_id: sessionId, kind: 'system', payload: { level, code: 'relay_flow', message, ...(detail ? { detail } : {}) } });
     this.ctx.sse.broadcast({ type: 'event', data });
   }
 
@@ -562,7 +562,7 @@ export class FlowEngine {
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
     const helper = this.helperOf(task);
     const mind = this.blocksOf(task).find((x) => x.kind === 'develop')?.prompt;
-    const detail = [detailOf(task), task.context?.handover, mind && `流水线对开发的要求：${mind}`].filter(Boolean).join('\n\n');
+    const detail = [detailOf(task), task.context?.handover, task.context?.earlier, mind && `流水线对开发的要求：${mind}`].filter(Boolean).join('\n\n');
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
       files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(helper ? { helper } : {}), ...(detail ? { detail } : {}),
@@ -1083,9 +1083,11 @@ done`, { timeoutMs: 5_000 });
     for (const x of this.laneItems(data)) if (x.status !== 'done' && x.status !== 'ready') this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
     const blockedTaskIds = this.ctx.orchestrator.propagateDependencyBlock(task.id, task.project_id);
     this.ask('lane_blocked', `需要你处理：${data.title}`, { task: data }, {
-      detail, worktreePath: data.worktree_path, branchName: data.branch_name, blockedTaskIds, gateReport: data.gate_report, ...extra.payload,
+      detail, pipelineId: this.pipelineOf(data).id, worktreePath: data.worktree_path, branchName: data.branch_name, blockedTaskIds, gateReport: data.gate_report, ...extra.payload,
     });
-    this.note(data.session_id, `lane ${data.lane_key ?? 'A'} 停下了，工作树已保留：${detail}`.slice(0, 600), 'warn');
+    // The card right below has all of it.
+    const long = detail.length > 120 || detail.includes('\n');
+    this.note(data.session_id, `lane ${data.lane_key ?? 'A'} 停下了，工作树已保留：${long ? `${detail.split('\n')[0].slice(0, 60)}…` : detail}`, 'warn', long ? detail : undefined);
     if (data.train_id) void this.kickTrain(data.train_id);
     // The rest of its batch may have waited for it to be prepared.
     if (data.session_id) void this.flush(data.session_id);

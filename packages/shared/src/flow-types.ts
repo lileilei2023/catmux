@@ -168,6 +168,8 @@ export interface HomeEntry {
   stages?: Stage[];
   /** Ready to go on, but held back because of the agent's quota. */
   hold?: QuotaHold | null;
+  /** Name of the pipeline its lane goes through; it may have been chosen for this lane alone. */
+  pipeline?: string;
 }
 
 export interface QuotaHold {
@@ -200,7 +202,7 @@ export interface ItemLog {
   id: number;
   item_id: string;
   at: number;
-  action: ItemAction;
+  action: ItemAction | 'pipeline';
   /** In the user's words. */
   note: string;
   /** What Relay did about it. */

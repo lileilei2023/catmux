@@ -1,11 +1,13 @@
 // What a person decides about a requirement by hand: it is done, it goes back
 // to the pool, another chat goes on with it. Each is one change or none.
 
-import type { Item, ItemAction, ItemDetail, Project, Session, Task, TaskContext } from '@relay/shared';
-import { execGit, revParse } from '../git/index.js';
+import type { Item, ItemAction, ItemDetail, Pipeline, Project, Session, Task, TaskContext } from '@relay/shared';
+import { execGit, isAncestor, resolveBaseRef, revParse } from '../git/index.js';
 import type { RouteContext } from '../routes/context.js';
 import { ABOARD, LIVE, change, isOpen } from './change.js';
-import type { FlowEngine } from './engine.js';
+import { noteEarlier } from './earlier.js';
+import { enabled, type FlowEngine } from './engine.js';
+import { mainBranch } from './blocks/prepare.js';
 import { inPool } from './issues.js';
 import { TaskAdmissionError } from './queue.js';
 import { onMain, unwatch } from './reconcile.js';
@@ -218,6 +220,78 @@ export async function handOver(ctx: RouteContext, id: string, input: { sessionId
     for (const data of e.cards({ taskId })) ctx.sse.broadcast({ type: 'needs_you', data });
     throw refuse(`没能打开新对话，什么都没有改：${err instanceof Error ? err.message : String(err)}`, 'START_FAILED', 502);
   } finally { e.handing.delete(taskId); }
+}
+
+// ---- Another pipeline ----
+
+/** A pipeline this project may use. */
+export function usablePipeline(e: FlowEngine, projectId: string, id: string): Pipeline {
+  const found = e.store.listPipelines(projectId).find((x) => x.id === id);
+  if (!found) throw refuse('流水线不存在，可能刚被删除', 'NO_PIPELINE', 404);
+  return found;
+}
+
+/** A stopped lane starts over from developing, by the rules of another pipeline. What it has written stays. */
+export async function switchPipeline(ctx: RouteContext, taskId: string, pipelineId: string): Promise<{ task: Task; earlier: string[] }> {
+  const { engine: e, db } = ctx;
+  const look = () => {
+    const task = db.getTask(taskId);
+    if (!task) throw refuse('任务不存在', 'NOT_FOUND', 404);
+    const next = usablePipeline(e, task.project_id, pipelineId);
+    const old = e.pipelineOf(task);
+    const merges = (x: Pick<Pipeline, 'lane'>) => enabled(x.lane).some((b) => b.kind === 'merge');
+    const at = task.block_index == null ? null : e.blockOf(task)?.kind;
+    if (task.status !== 'frozen' || !at) throw refuse('这条 lane 没有停下，现在不能换流水线', 'CONFLICT');
+    const now = moving(e, task) ?? busy(e, task);
+    if (now) throw refuse(`现在不能换流水线：${now}`, 'CONFLICT');
+    if (old.id === next.id) throw refuse(`已经是「${next.name}」了，直接重试就行`, 'SAME_PIPELINE');
+    if (!enabled(next.lane).some((x) => x.kind === 'develop')) throw refuse(`「${next.name}」没有开发这一步`, 'BAD_PIPELINE');
+    if (e.lanePullRequest(task)?.state === 'open') throw refuse('已经开了 PR，不能再换流水线。可以放回需求池重新开始', 'HAS_PR');
+    if (enabled(next.lane).some((x) => x.agent === 'codex') && task.context?.auto) throw refuse('无人值守时不能用 Codex 订阅，请换一条流水线', 'BAD_PIPELINE');
+    const trains = enabled(next.train).length > 0;
+    // Leaves its train when the next pipeline has none, or one of the other sort.
+    return { task, next, old, leaves: Boolean(task.train_id) && (merges(old) !== merges(next) || (!trains && !merges(next))), alone: merges(old) && !merges(next) };
+  };
+  const first = look();
+  if (first.alone && first.task.base_sha) {
+    // Its branch starts from the train; a pull request of its own would carry the other lanes along.
+    const project = e.project(first.task.project_id); const o = e.git(project);
+    const main = await resolveBaseRef(project.cwd, await mainBranch(e, project), o);
+    if (!await isAncestor(project.cwd, first.task.base_sha, main.sha, o)) {
+      throw refuse(`工作树里已经带着班车上别的改动，不能换成「${first.next.name}」这种单独交付的。请选会上车的流水线，或放回需求池重新开始`, 'ON_TRAIN');
+    }
+  }
+  const { task, next, old, leaves } = look();
+  const items = e.laneItems(task).filter(isOpen);
+  const chat = e.chatOf(task);
+  const prepared = Boolean(task.worktree_path) && !leaves && (Boolean(task.train_id) || !enabled(next.train).length);
+  const told = `流水线已从「${old.name}」换成「${next.name}」，以前那条流水线的限制不再适用，按下面的要求把需求做完。工作树里已有的改动先看一遍，做完的不要重做。`;
+  change(e, (c) => {
+    c.settleCards(taskId);
+    c.endRuns(taskId);
+    e.store.pinPipeline('tasks', taskId, next);
+    c.task(taskId, {
+      status: prepared ? 'running' : 'ready', retry_count: 0, ...(leaves ? { train_id: null } : {}),
+      context: { ...(task.context ?? { remoteHostId: e.project(task.project_id).remote_host_id ?? null, cwd: e.project(task.project_id).cwd, agent: chat?.agent_cli ?? 'claude' }), handover: told },
+      block_index: prepared ? enabled(next.lane).findIndex((x) => x.kind === 'develop') : 0,
+    });
+    e.store.setOutbox(taskId, { kind: 'brief' });
+    for (const x of items) {
+      c.item(x.id, { status: 'doing', note: null, verify: null, ...(leaves ? { train_id: null } : {}) });
+      e.store.addItemLog(x, { action: 'pipeline', note: '', detail: `从「${old.name}」换成「${next.name}」，从开发重新走` });
+    }
+    if (task.train_id) c.trains.add(task.train_id);
+  });
+  e.note(task.session_id, `${nameOf(task)} 已从「${old.name}」换成「${next.name}」，从开发重新走。`);
+  // While it is prepared this is looked for anyway.
+  if (prepared) await noteEarlier(e, taskId);
+  const now = db.getTask(taskId);
+  if (now && LIVE.has(now.status)) {
+    if (chat || e.usesCodex(now)) void e.kickLane(taskId);
+    else await ctx.orchestrator.startTask(taskId);
+  }
+  const text = db.getTask(taskId)?.context?.earlier ?? '';
+  return { task: db.getTask(taskId)!, earlier: [...text.matchAll(/^分支 (\S+?)（/gm)].map((m) => m[1]) };
 }
 
 /** The commits and loose changes the next chat finds; null while nothing was built yet. */

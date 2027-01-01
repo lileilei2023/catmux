@@ -8,6 +8,7 @@ import { BatchCard, TidyCard, TidyResult } from './Batch';
 import { DepartureCard } from './DepartureCard';
 import { LaneActions } from './ItemActions';
 import { ProposalCard } from './PipelineAssist';
+import { SwitchPipeline, wantsOtherPipeline } from './SwitchPipeline';
 import { PermissionCard } from './PermissionCard';
 import { Icon } from './Icon';
 
@@ -108,7 +109,10 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
     const lanes = needTasks(need);
     const open = home.filter(e => e.item.task_id && lanes.includes(e.item.task_id) && e.item.status !== 'done' && e.item.status !== 'cancelled').map(e => e.item.id);
     const step = typeof payload.block === 'string' ? SKIPPABLE[payload.block] : undefined;
-    actions = <>{button(session || payload.block ? '重试' : '新开对话继续', async () => { for (const id of lanes) await retryLane(id); }, true, '正在重试')}
+    const misfit = payload.block === 'develop' && wantsOtherPipeline(detail);
+    const project = home.find(e => e.item.task_id === taskId)?.item.project_id ?? session?.project_id;
+    actions = <>{button(session || payload.block ? '重试' : '新开对话继续', async () => { for (const id of lanes) await retryLane(id); }, !misfit, '正在重试')}
+      {payload.block === 'develop' && project && <SwitchPipeline taskIds={lanes} projectId={project} currentId={str(payload.pipelineId)} primary={misfit} onDone={() => void reloadHome()} />}
       {step && button(payload.block === 'review' ? '不处理，继续' : `跳过${payload.block === 'custom' && str(payload.label) ? `「${str(payload.label)}」` : step}，继续`, () => skipLaneStep(taskId), false, '已跳过，继续往下走')}
       {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看输出</button>}{chat}
       <LaneActions itemIds={open} oneLane={lanes.length === 1} onDone={() => void reloadHome()} /></>;

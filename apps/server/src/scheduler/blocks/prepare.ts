@@ -6,6 +6,7 @@ import { commitTree, createTrainBranch, createWorktree, execGitOrThrow, isAncest
 import { baseFor } from '../../git/remote.js';
 import { shellQuote } from '../../runners/remote/ssh-control.js';
 import { enabled, type FlowEngine } from '../engine.js';
+import { noteEarlier } from '../earlier.js';
 import { landTrain } from './publish.js';
 import type { LaneBlock } from './types.js';
 
@@ -129,5 +130,7 @@ export const prepare: LaneBlock = async (e, { project, task, block }) => {
   now = e.setTask(task.id, { base_sha: await laneBase(e, project, now) });
   if (now.train_id) for (const x of e.laneItems(now)) e.setItem(x.id, { train_id: now.train_id });
   const installed = await installDependencies(e, project, wt.worktreePath, block.command);
+  const earlier = await noteEarlier(e, task.id);
+  if (earlier.length) notes.push(`找到以前写好的代码：${earlier.map((x) => x.branch).join('、')}`);
   return { do: 'next', summary: [`从 ${start} 建了工作树`, installed, ...notes].filter(Boolean).join('；') };
 };

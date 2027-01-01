@@ -30,9 +30,9 @@ export interface Commit {
 export interface Verdict { commit: Commit | null; revertedBy: Commit | null; all: Commit[] }
 
 const NUMBERS = /^\s*Relay-Item:\s*(#?\d+(?:\s*[,，、\s]\s*#?\d+)*)\s*$/gim;
-const FORMAT = '--format=%H%x1f%ct%x1f%at%x1f%ae%x1f%s%x1f%B%x1e';
+export const LOG_FORMAT = '--format=%H%x1f%ct%x1f%at%x1f%ae%x1f%s%x1f%B%x1e';
 
-function parse(out: string): Commit[] {
+export function parseLog(out: string): Commit[] {
   return out.split('\x1e').map((x) => x.replace(/^\n/, '')).filter(Boolean).map((row) => {
     const [sha, ct, at, who, subject, body = ''] = row.split('\x1f');
     return {
@@ -46,7 +46,7 @@ function parse(out: string): Commit[] {
 
 /** Only commits that name a requirement or take something back, newest first, children before their parents. */
 async function readLog(cwd: string, range: string[], o: Parameters<typeof execGit>[2]): Promise<Commit[]> {
-  return parse(await execGitOrThrow(cwd, ['log', '--no-show-signature', '--topo-order', '-i', '--grep=Relay-Item:', '--grep=This reverts commit', '--grep=^Revert "', FORMAT, ...range, '--'],
+  return parseLog(await execGitOrThrow(cwd, ['log', '--no-show-signature', '--topo-order', '-i', '--grep=Relay-Item:', '--grep=This reverts commit', '--grep=^Revert "', LOG_FORMAT, ...range, '--'],
     { ...o, timeoutMs: 120_000, maxBuffer: 64 * 1024 * 1024 }));
 }
 
@@ -81,7 +81,7 @@ export class History {
       let known = older.find((x) => x.sha.startsWith(sha));
       out.add(known?.sha ?? sha);
       // Reverted under the name it had elsewhere, on the lane's own branch say.
-      if (!known) known = parse((await execGit(cwd, ['show', '-s', '--no-show-signature', FORMAT, `${sha}^{commit}`], o)).stdout)[0];
+      if (!known) known = parseLog((await execGit(cwd, ['show', '-s', '--no-show-signature', LOG_FORMAT, `${sha}^{commit}`], o)).stdout)[0];
       if (known) out.add(known.sha);
       for (const x of older) {
         if (out.has(x.sha) || !(x.key === known?.key || x.pickedFrom.some((p) => p.startsWith(sha)))) continue;

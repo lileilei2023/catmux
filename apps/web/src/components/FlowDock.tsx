@@ -25,7 +25,10 @@ export function laneRows(entries: HomeEntry[]): HomeEntry[][] {
   return [...lanes.values()];
 }
 
-function Lane({ entries, folded }: { entries: HomeEntry[]; folded: boolean }) {
+/** Why it stopped is on the card in the chat; here one line has to do. */
+export const stepText = (e: HomeEntry): string => (e.item.status === 'blocked' && e.needs_you.length ? '停下了，等你处理' : e.step);
+
+function Lane({ entries, folded, usual }: { entries: HomeEntry[]; folded: boolean; usual?: string }) {
   const { openItem, reloadHome, showToast } = useRelay();
   const first = entries.find(e => e.group === 'needs_you') ?? entries[0];
   const stages = first.stages!;
@@ -36,7 +39,8 @@ function Lane({ entries, folded }: { entries: HomeEntry[]; folded: boolean }) {
   return <div className={`flow-lane ${first.group === 'needs_you' ? 'is-stuck' : ''}`}>
     <button type="button" className="flow-now" title={entries.map(e => `#${e.item.number} ${e.item.title}`).join('\n')} onClick={() => openItem(first.item.id)}>
       <span className="item-no">{entries.map(e => `#${e.item.number}`).slice(0, 3).join(' ')}{entries.length > 3 && ' …'}</span>
-      <b>{first.step}</b>
+      {first.pipeline && first.pipeline !== usual && <span className="small" title="这一组单独选的流水线">{first.pipeline}</span>}
+      <b className="cut">{stepText(first)}</b>
       {counting && !hold && <span className="small">{formatDuration(now - at!.started_at!)}</span>}
       {folded && <span className="small">第 {stages.indexOf(at ?? stages[0]) + 1}/{stages.length} 步</span>}
     </button>
@@ -81,8 +85,8 @@ export function FlowDock({ session }: { session: Session }) {
         {entries.length} 项需求{entries.length > open.length && `，完成 ${entries.length - open.length}`}</button>}
     </div>
     {asking && canAsk && <AssistBar project={project} request={{ pipeline_id: pipeline.id, session_id: session.id }} inChat autoFocus placeholder="例如：以后改接口都要跑刚才那个测试" onSent={() => setAsking(false)} />}
-    {rows.slice(0, folded ? 1 : ROWS).map(list => <Lane key={list[0].item.task_id ?? list[0].item.id} entries={list} folded={folded} />)}
+    {rows.slice(0, folded ? 1 : ROWS).map(list => <Lane key={list[0].item.task_id ?? list[0].item.id} entries={list} folded={folded} usual={pipeline?.name} />)}
     {rows.length > (folded ? 1 : ROWS) && <button type="button" className="textbtn flow-more" onClick={() => { setInspectorTab('progress'); setInspectorHidden(false); }}>还有 {rows.length - (folded ? 1 : ROWS)} 组在走</button>}
-    {!rows.length && open.length > 0 && <p className="small flow-more">{open[0].step}</p>}
+    {!rows.length && open.length > 0 && <p className="small flow-more cut">{stepText(open[0])}</p>}
   </section>;
 }

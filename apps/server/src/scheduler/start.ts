@@ -4,6 +4,7 @@
 import { PRIORITIES, groupItems, originProblem, type BatchPlan, type Item, type PlannedItem, type PoolLaunchChoice, type Project, type Session, type Task, type TaskContext } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { inPool } from './issues.js';
+import { usablePipeline } from './manual.js';
 import { TaskAdmissionError } from './queue.js';
 
 export interface Started { tasks: Task[]; session?: Session | null }
@@ -56,6 +57,7 @@ export async function launchPoolGroup(ctx: RouteContext, ids: string[], choice: 
   }
   const { db, engine } = ctx;
   const project = engine.project(chosen[0].project_id);
+  const pipeline = choice.pipeline_id ? usablePipeline(engine, project.id, choice.pipeline_id) : null;
   const execution = { runner_mode: 'native' as const, remote_host_id: project.remote_host_id };
   const missing = await ctx.missingCli(execution, choice.agent_cli);
   if (missing) throw new TaskAdmissionError(missing, 'CLI_MISSING');
@@ -80,6 +82,7 @@ export async function launchPoolGroup(ctx: RouteContext, ids: string[], choice: 
         project_id: project.id, context, title: titleOf(chosen), description: detail,
         acceptance: chosen.flatMap(x => x.accept), status: 'ready', runner_mode: 'native',
       });
+      if (pipeline) engine.store.pinPipeline('tasks', made.id, pipeline);
       for (const x of chosen) engine.store.updateItem(x.id, { task_id: made.id, status: 'doing' });
       return made;
     });

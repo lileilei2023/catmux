@@ -37,6 +37,8 @@ export interface PoolLaunchChoice {
   effort: EffortLevel;
   fast_mode: boolean;
   permission_mode: PermissionMode;
+  /** For this launch only; otherwise the project's. */
+  pipeline_id?: string | null;
 }
 
 export interface PoolLaunchRequest {

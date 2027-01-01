@@ -185,7 +185,7 @@ export function Row({ row }: { row: TimelineRow }) {
       ? ['CirclePause', 'orange', row.need.resolved_at ? `停下来等你，${formatDuration(row.need.resolved_at - row.need.created_at)}后继续` : '停下来等过你',
         text(row.need.payload.detail) ?? row.need.title] as const
       : row.kind === 'action'
-      ? ['Hand', 'blue', `你${ACTION[row.log.action].did}`, row.log.note ? `${row.log.note}（${row.log.detail}）` : row.log.detail] as const
+      ? ['Hand', 'blue', `你${row.log.action === 'pipeline' ? '换了流水线' : ACTION[row.log.action].did}`, row.log.note ? `${row.log.note}（${row.log.detail}）` : row.log.detail] as const
       : row.kind === 'lane'
       ? ['ListPlus', 'green', `lane ${row.lane.key} 上车了`, row.lane.title] as const
       : [row.state === 'created' || row.state === 'opened' ? 'Pencil' : row.state === 'cancelled' ? 'Ban' : 'CircleCheck',

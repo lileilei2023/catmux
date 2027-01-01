@@ -261,11 +261,15 @@ export function WorkbenchPage() {
   const atProjectRoot = !!target && (!activeSession || (activeSession.project_id === target.id && activeSession.cwd === target.cwd));
   /** The chat itself can split requirements and board them, no extra session. */
   const inChat = canPlan(agentNow) && atProjectRoot;
+  const drafting = Boolean(poolDraft);
   const [pipelines, setPipelines] = useState(BUILTIN_PIPELINES);
   const pipelineId = target ? target.pipeline_id ?? pipelineIdForTemplate(target.workflow_template) : null;
   useEffect(() => {
-    if (target && pipelineId && !pipelineId.startsWith('builtin:')) listPipelines(target.id).then(setPipelines, () => {});
-  }, [target?.id, pipelineId, pipelinesVersion]);
+    if (target && pipelineId && (drafting || !pipelineId.startsWith('builtin:'))) listPipelines(target.id).then(setPipelines, () => {});
+  }, [target?.id, pipelineId, pipelinesVersion, drafting]);
+  /** For the draft at hand only. */
+  const [draftPipeline, setDraftPipeline] = useState<{ key: string; id: string } | null>(null);
+  const launchPipeline = pipelines.find(p => p.id === (draftPipeline && draftPipeline.key === poolDraft?.key ? draftPipeline.id : pipelineId));
   /** Only work that ends in a pull request is split by itself. */
   const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge')));
   const autoFlow = inChat && ships;
@@ -340,7 +344,7 @@ export function WorkbenchPage() {
             })),
             launch: {
               agent_cli: quickPicker.agentCli, model: quickPicker.model || null, effort: quickPicker.effort,
-              fast_mode: quickPicker.fastMode, permission_mode: quickPerm,
+              fast_mode: quickPicker.fastMode, permission_mode: quickPerm, pipeline_id: launchPipeline?.id ?? null,
             },
           });
           if (result.failed.length) {
@@ -441,6 +445,12 @@ export function WorkbenchPage() {
                 取消需求池草稿
               </button>
             </div>}
+            {poolDraft && pipelineId && <label className="row draft-pipeline small"><Icon name="Workflow" size={14} />流水线
+              <select value={launchPipeline?.id ?? pipelineId} disabled={busy} onChange={e => setDraftPipeline({ key: poolDraft.key, id: e.target.value })}>
+                {!launchPipeline && <option value={pipelineId}>项目默认</option>}
+                {pipelines.filter(p => p.lane.some(b => b.on && b.kind === 'develop')).map(p => <option key={p.id} value={p.id}>{p.name}{p.id === pipelineId ? '（项目默认）' : ''}</option>)}
+              </select>
+              <span className="cut" title={launchPipeline?.description}>{launchPipeline?.description}</span></label>}
             {poolDraft && poolFailure?.key === poolDraft.key && <div className="notice err" role="alert">{poolFailure.message}</div>}
             <textarea
               ref={textareaRef}
