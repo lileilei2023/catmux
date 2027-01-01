@@ -265,6 +265,7 @@ interface RelayContextValue {
   updateArtifact: (artifactId: number, req: UpdateArtifactRequest) => Promise<Artifact | null>;
   deleteArtifact: (sessionId: string, artifactId: number) => Promise<boolean>;
   openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main', artifactId?: number) => Promise<void>;
+  openFileTab: (sessionId: string, path: string) => Promise<void>;
 }
 
 const RelayContext = createContext<RelayContextValue | null>(null);
@@ -1553,6 +1554,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
+  const openFileTab = useCallback((sessionId: string, path: string) => openFilePreview(sessionId, path), [openFilePreview]);
+
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) ?? null,
     [projects, activeProjectId],
@@ -1691,6 +1694,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     updateArtifact,
     deleteArtifact,
     openFilePreview,
+    openFileTab,
   };
 
   return <RelayContext.Provider value={value}>{children}</RelayContext.Provider>;
