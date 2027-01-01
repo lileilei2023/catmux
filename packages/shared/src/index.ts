@@ -2,6 +2,7 @@ export * from './types.js';
 export * from './events.js';
 export * from './runner.js';
 export * from './api.js';
+export * from './lane-model.js';
 export * from './flow.js';
 export * from './tabs.js';
 export * from './pipeline.js';

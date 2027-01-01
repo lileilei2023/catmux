@@ -9,6 +9,7 @@
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
+import type { LaneHelper } from './lane-model.js';
 import type { AgentCli, FlowItem } from './types.js';
 
 /** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
@@ -210,6 +211,8 @@ export interface LaneBrief {
   files: string[];
   /** The agent cannot commit from its sandbox; Relay does it. */
   noCommit?: boolean;
+  /** A subagent with this model builds it, also when there is only one lane. */
+  helper?: LaneHelper;
   /** Extra context that is not a requirement of its own. */
   detail?: string;
   items: Array<{ number: number; title: string; accept: string[]; note?: string | null }>;
@@ -240,16 +243,28 @@ function laneSection(lane: LaneBrief): string {
   ].join('\n');
 }
 
-/** Sent once the worktrees exist. One lane is built by the chat itself, several by subagents. */
+const helperArgs = (x: LaneHelper) => `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
+
+/** Goes before what a lane is told to repair. strong: what the weaker model did not get right, the chat's own model does. */
+export function viaHelper(lane: Pick<LaneBrief, 'key'>, helper: LaneHelper, strong: boolean, text: string): string {
+  return [strong
+    ? `lane ${lane.key} 上次没修好，这次换强一点的模型：新开一个子代理，不要写 model 和 effort 参数，它就和你用同一个模型。你自己不要改代码，把下面这段原样给它：`
+    : `把下面这段交给做 lane ${lane.key} 的那个子代理接着做（用 SendMessage）；它不在了就新开一个，${helperArgs(helper)}。你自己不要改代码：`, '', text].join('\n');
+}
+
+/** Sent once the worktrees exist. Several lanes are built by subagents, and so is a single one that another model is to build. */
 export function buildLanesPrompt(lanes: LaneBrief[]): string {
   const count = lanes.reduce((n, x) => n + x.items.length, 0);
   if (lanes.length === 1) {
-    return [`Saidone 已登记 ${count} 项需求，现在开始做（lane ${lanes[0].key}）。`, '', laneSection(lanes[0]), '',
+    const { helper, key } = lanes[0];
+    return [`Saidone 已登记 ${count} 项需求，现在开始做（lane ${key}）。`,
+      ...(helper ? [`用一个后台子代理做，${helperArgs(helper)}，子代理描述以「lane ${key}」开头。把下面这一段原样给它，你自己不用读代码，也不要改代码：`] : []), '', laneSection(lanes[0]),
+      ...(helper ? ['做完只回复每项的编号、结果和验证方式，几句话即可，不贴代码和过程。'] : []), '',
       '全部做完后输出：', REPORT_RULES].join('\n');
   }
   return [
     `Saidone 已登记 ${count} 项需求，分成 ${lanes.length} 条 lane，现在开始做。`,
-    '每条 lane 用一个后台子代理同时做，子代理描述以「lane 名」开头，把它那一段原样给它，不用自己先读代码。',
+    `每条 lane 用一个后台子代理同时做，${lanes[0].helper ? `${helperArgs(lanes[0].helper)}，` : ''}子代理描述以「lane 名」开头，把它那一段原样给它，不用自己先读代码。`,
     '',
     ...lanes.flatMap((x) => [`=== lane ${x.key} ===`, laneSection(x), '做完只回复每项的编号、结果和验证方式，几句话即可，不贴代码和过程。', '']),
     '哪条 lane 先做完，就先为它输出一个代码块，不用等其他 lane：', REPORT_RULES,

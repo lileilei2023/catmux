@@ -70,3 +70,12 @@ it('knows which files a pattern means', () => {
   expect(touches(['README.md'], ['!*.md'])).toBe(false);
   expect(touches(['README.md', 'a.ts'], ['!*.md'])).toBe(true);
 });
+
+it('writes and reads who builds', () => {
+  const draft = { name: 'x', lane: [newBlock('prepare'), { ...newBlock('develop'), model: 'sonnet' as const, effort: 'medium' as const }], train: [] };
+  const text = toYaml(draft);
+  expect(text).toContain('model: sonnet');
+  expect(fromYaml(text, draft).draft!.lane[1]).toMatchObject({ model: 'sonnet', effort: 'medium' });
+  expect(fromYaml('lane:\n  - develop\n  - check\n    model: x', draft).problems).not.toEqual([]);
+  expect(fromYaml('lane:\n  - develop: same\n    effort: 很高', draft).problems.join()).toContain('effort');
+});

@@ -2,7 +2,7 @@
 // blocks when somebody looks, and read back into blocks when it is saved.
 
 import { isScalar, LineCounter, parseDocument, stringify, type Document } from 'yaml';
-import { PIPELINE_LIMITS, blockLabel, mayContinue, type BlockKind, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import { LANE_EFFORTS, LANE_MODELS, PIPELINE_LIMITS, blockLabel, isLaneEffort, isLaneModel, mayContinue, type BlockKind, type PipelineBlock, type PipelineDraft } from '@relay/shared';
 import { COLUMN_KINDS, newBlock, type Column } from './pipeline';
 
 const WORD = (kind: BlockKind) => (kind === 'custom' ? 'run' : kind);
@@ -16,6 +16,8 @@ function write(b: PipelineBlock): string | Record<string, Value> {
   const fail = b.onFail ?? 'stop';
   const more: Record<string, Value> = {
     ...(b.kind === 'custom' && b.name ? { name: b.name } : {}),
+    ...(b.model ? { model: b.model } : {}),
+    ...(b.effort ? { effort: b.effort } : {}),
     ...(b.prompt ? { prompt: b.prompt } : {}),
     ...(b.paths?.length ? { when: b.paths.length === 1 ? b.paths[0] : b.paths } : {}),
     ...(b.retry ? { retry: b.retry } : {}),
@@ -36,6 +38,8 @@ export function toYaml(p: PipelineDraft): string {
 
 const EXTRA: Record<string, (kind: BlockKind) => boolean> = {
   name: k => k === 'custom',
+  model: k => k === 'develop',
+  effort: k => k === 'develop',
   prompt: k => k === 'develop' || k === 'review',
   when: k => k === 'custom' || k === 'review',
   retry: k => k === 'custom' || k === 'check',
@@ -89,6 +93,8 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
         if (!EXTRA[key](kind)) { say(`「${blockLabel({ kind })}」不能设 ${key}`); continue; }
         if (key === 'name') block.name = String(value).trim().slice(0, 40);
         else if (key === 'prompt') block.prompt = String(value).trim().slice(0, PIPELINE_LIMITS.prompt);
+        else if (key === 'model') { if (isLaneModel(value)) block.model = value; else say(`model 写 same、${LANE_MODELS.join('、')} 之一`); }
+        else if (key === 'effort') { if (isLaneEffort(value)) block.effort = value; else say(`effort 写 ${LANE_EFFORTS.join('、')} 之一`); }
         else if (key === 'when') block.paths = list1(value).slice(0, PIPELINE_LIMITS.paths);
         else if (key === 'off') { if (typeof value === 'boolean') block.on = !value; else say('off 只能写 true 或 false'); }
         else if (key === 'retry') {
@@ -125,6 +131,8 @@ function lineOf(doc: Document, lines: LineCounter, path: Array<string | number>)
 export const YAML_HELP = `lane:                 # 每组需求各走一遍
   - prepare: npm ci   # 冒号后面可以不写，就用项目设置里的
   - develop: same     # same 当前对话 / claude / codex
+    model: sonnet     # 写代码用哪个模型；不写就用项目设置里的
+    effort: medium
     prompt: 改界面时顺手截图
   - check
   - run: npm run e2e  # 自己的命令，不花 token

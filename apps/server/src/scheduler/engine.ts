@@ -10,6 +10,8 @@ import {
   MAX_STRIKE_RETRIES,
   buildLaneContinuePrompt,
   buildLanesPrompt,
+  laneHelper,
+  viaHelper,
   isRunOf,
   mayContinue,
   pipelineIdForTemplate,
@@ -30,6 +32,7 @@ import {
   type RemoteHost,
   type ReportedItem,
   type ReviewResult,
+  type LaneHelper,
   type QuotaHold,
   type Run,
   type Session,
@@ -549,12 +552,20 @@ export class FlowEngine {
       || this.store.listRuns({ trainId: train.id, status: 'passed' }).some((x) => x.block === 'confirm');
   }
 
+  /** The cheaper model a subagent builds this lane with; null when the chat's own does it. */
+  helperOf(task: Task): LaneHelper | null {
+    // An unattended chat is done when its turn ends, so nothing may go on behind it.
+    if (this.builtByCodex(task) || !task.session_id || task.context?.auto) return null;
+    return laneHelper(this.blocksOf(task).find((x) => x.kind === 'develop'), this.project(task.project_id).config, this.db.getSession(task.session_id));
+  }
+
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
+    const helper = this.helperOf(task);
     const mind = this.blocksOf(task).find((x) => x.kind === 'develop')?.prompt;
     const detail = [detailOf(task), task.context?.handover, mind && `流水线对开发的要求：${mind}`].filter(Boolean).join('\n\n');
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
-      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detail ? { detail } : {}),
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(helper ? { helper } : {}), ...(detail ? { detail } : {}),
       items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
     };
   }
@@ -663,10 +674,14 @@ export class FlowEngine {
         this.setTask(taskId, { block_index: at + 1 });
         continue;
       }
+      const tries = (block.retry ?? 0) + (block.fixes ?? MAX_STRIKE_RETRIES);
+      // What a cheaper model could not repair, the chat's own gets one go at before a person is asked.
+      const weak = this.helperOf(now) !== null;
       if (out.do === 'fix' && block.onFail !== 'stop' && !this.noRepair.has(taskId) &&
-          failed <= (block.retry ?? 0) + (block.fixes ?? MAX_STRIKE_RETRIES) &&
+          failed <= tries + (weak ? 1 : 0) &&
           (this.chatOf(now) || this.builtByCodex(now))) {
-        this.sendBack(now, out.text);
+        // Once it took the stronger one, it stays with it, also after a person asked for another go.
+        this.sendBack(now, out.text, weak && (failed > tries || now.retry_count > tries));
         continue;
       }
       const what = block.kind === 'custom' ? `「${blockLabel(block)}」没有通过：${out.summary}` : out.summary;
@@ -1077,9 +1092,9 @@ done`, { timeoutMs: 5_000 });
   }
 
   /** Back to the chat it came from; the fix is reported and checked like the first time. */
-  sendBack(task: Task, text: string): void {
+  sendBack(task: Task, text: string, strong = false): void {
     for (const x of this.laneItems(task)) if (x.verify) this.setItem(x.id, { verify: null });
-    this.store.setOutbox(task.id, { kind: 'text', text });
+    this.store.setOutbox(task.id, { kind: 'text', text, ...(strong ? { strong } : {}) });
     this.setTask(task.id, {
       status: 'repairing', retry_count: task.retry_count + 1,
       block_index: this.blocksOf(task).findIndex((x) => x.kind === 'develop'),
@@ -1121,7 +1136,9 @@ done`, { timeoutMs: 5_000 });
       // Codex gets the full brief again for whatever is open; only a lane with nothing open needs to be told more.
       if ((!this.builtByCodex(task) || items.every((x) => x.verify)) && !this.store.outbox(taskId) && this.store.listRuns({ taskId }).some((x) => x.block === 'develop')) {
         const open = items.filter((x) => x.status === 'blocked' || !x.verify);
-        this.store.setOutbox(taskId, { kind: 'text', text: buildLaneContinuePrompt(this.brief(task, open.length ? open : items)) });
+        this.store.setOutbox(taskId, { kind: 'text', text: buildLaneContinuePrompt(this.brief(task, open.length ? open : items)),
+          // A person asks for another go: the cheaper model has had its chance.
+          ...(task.retry_count > 0 && this.helperOf(task) ? { strong: true } : {}) });
       }
       // Codex takes them one by one: what it has finished stays finished.
       if (!this.builtByCodex(task)) for (const x of items) if (x.status === 'blocked') this.setItem(x.id, { verify: null });
@@ -1262,7 +1279,7 @@ done`, { timeoutMs: 5_000 });
     // Codex takes the requirements of its lane one by one, so it comes to these as well.
     if (this.builtByCodex(task)) return;
     const numbers = [...(box?.kind === 'brief' ? box.items! : []), ...items.map((x) => x.number)];
-    if (box?.kind === 'text') this.store.setOutbox(task.id, { kind: 'text', text: `${box.text}\n\n${buildLanesPrompt([this.brief(task, items)])}` });
+    if (box?.kind === 'text') this.store.setOutbox(task.id, { ...box, text: `${box.text}\n\n${buildLanesPrompt([this.brief(task, items)])}` });
     else this.store.setOutbox(task.id, { kind: 'brief', items: numbers });
     void this.flush(task.session_id!);
   }
@@ -1288,7 +1305,11 @@ done`, { timeoutMs: 5_000 });
       const only = (box as Extract<OutboxEntry, { kind: 'brief' }>).items;
       return this.brief(task, this.laneItems(task).filter((x) => !only || only.includes(x.number)));
     });
-    return [...boxes.flatMap((x) => (x.box.kind === 'text' ? [x.box.text] : [])), ...(briefs.length ? [buildLanesPrompt(briefs)] : [])].join('\n\n');
+    return [...boxes.flatMap((x) => {
+      if (x.box.kind !== 'text') return [];
+      const helper = this.blockOf(x.task)?.kind === 'develop' ? this.helperOf(x.task) : null;
+      return [helper ? viaHelper({ key: x.task.lane_key ?? 'A' }, helper, x.box.strong === true, x.box.text) : x.box.text];
+    }), ...(briefs.length ? [buildLanesPrompt(briefs)] : [])].join('\n\n');
   }
 
   /** The message has gone out: from here the lanes wait for the chat's report. */

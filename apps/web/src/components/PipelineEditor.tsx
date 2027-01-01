@@ -6,6 +6,7 @@ import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
 import { YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
 import { Icon } from './Icon';
+import { LaneModelFields } from './LaneModel';
 import { AssistBar, Asking, PipelineChanges, ProposalCard, TrialPanel, summary } from './PipelineAssist';
 import { copyToClipboard, formatWhen } from '../utils/format';
 import { Cautions, Stages } from './Stages';
@@ -45,7 +46,7 @@ function BlockSettings({ block, column, change }: { block: PipelineBlock; column
     <textarea rows={2} value={block.prompt ?? ''} maxLength={PIPELINE_LIMITS.prompt} placeholder={placeholder} onChange={e => change({ prompt: e.target.value || undefined })} /></label>;
   switch (block.kind) {
     case 'prepare': return command('安装命令', '不填就用项目设置里的');
-    case 'develop': return <>{agent('谁来做')}{prompt('额外要求', '可以不填。每条 lane 都会带上，例如：改界面时顺手截图')}</>;
+    case 'develop': return <>{agent('谁来做')}{block.agent !== 'codex' && <LaneModelFields model={block.model} effort={block.effort} onChange={change} unset="用项目设置里的" />}{prompt('额外要求', '可以不填。每条 lane 都会带上，例如：改界面时顺手截图')}</>;
     case 'check': return <>{command('额外的检查命令', '项目设置里的检查总会跑，这里可以再加一条')}{retry}{onFail}</>;
     case 'review': return <>{agent('谁来看')}{prompt('重点看什么', '可以不填，例如：权限和数据迁移')}{paths}{onFail}</>;
     case 'open_pr': return <ListField label="GitHub 标签" placeholder="用逗号分开，可以不填" value={block.labels} onChange={v => change({ labels: v })} />;

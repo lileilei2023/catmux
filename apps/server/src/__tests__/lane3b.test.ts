@@ -301,6 +301,7 @@ describe('Lane 3B: Strike-1 Compact Repair & Strike-2 Freeze + Downstream BFS Bl
       name: 'StrikeProj',
       cwd: repoDir,
       workflow_template: 'direct_pr',
+      config: { laneModel: 'same' },
     });
 
     const tRoot = handle.db.createTask({

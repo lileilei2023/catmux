@@ -7,6 +7,7 @@ import { applyPipelines, assistPipeline, startTrial, type PipelineExtras } from 
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
+import { LANE_EFFORT_LABEL, LANE_MODEL_LABEL } from './LaneModel';
 import { AGENT_META } from './ModelEffortPicker';
 
 /** What a block is set to, for its closed state. Commands are for the settings and the code view. */
@@ -14,6 +15,7 @@ export function summary(b: PipelineBlock): string {
   const agent = b.agent && { same: '当前对话', claude: 'Claude', codex: 'Codex' }[b.agent];
   return [
     b.kind === 'develop' || b.kind === 'review' ? agent : null,
+    b.model ? (b.model === 'same' ? '和对话用同一个模型' : `用 ${LANE_MODEL_LABEL[b.model]}`) : null, b.effort ? `强度${LANE_EFFORT_LABEL[b.effort]}` : null,
     b.kind === 'custom' ? (b.command ? null : '还没有命令') : b.command ? '用单独设的命令' : null,
     b.labels?.length ? `标签 ${b.labels.join('、')}` : null,
     b.paths?.length ? `改到 ${b.paths.join('、')} 才跑` : null,
@@ -73,7 +75,7 @@ export function Asking({ sessionId }: { sessionId: string }) {
     <button type="button" className="btn tiny" onClick={() => selectSession(sessionId, true)}>{waits ? '去回答' : '看过程'}</button></div>;
 }
 
-const FIELD: Record<string, string> = { on: '开关', name: '名字', command: '命令', agent: '谁来做', onFail: '没通过时', fixes: '修几次', retry: '重跑次数', timeoutMin: '最长时间', paths: '什么时候跑', prompt: '额外要求', labels: '标签' };
+const FIELD: Record<string, string> = { on: '开关', name: '名字', command: '命令', agent: '谁来做', model: '模型', effort: '推理强度', onFail: '没通过时', fixes: '修几次', retry: '重跑次数', timeoutMin: '最长时间', paths: '什么时候跑', prompt: '额外要求', labels: '标签' };
 const MARK = { added: '＋ 新增', removed: '－ 删掉', changed: '改了', same: '' } as const;
 
 function Change({ change }: { change: BlockChange }) {

@@ -231,7 +231,7 @@ export async function world(options: WorldOptions = {}) {
     exists: (path: string) => existsSync(path),
   };
   await w.open();
-  w.projectId = w.db.createProject({ name: 'P', cwd, config: options.config ?? {} }).id;
+  w.projectId = w.db.createProject({ name: 'P', cwd, config: { laneModel: 'same', ...options.config } }).id;
   if (options.pipeline) w.db.updateProject(w.projectId, { pipeline_id: options.pipeline });
   return w;
 }

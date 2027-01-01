@@ -6,6 +6,7 @@ import { useRelay } from '../store/RelayContext';
 import { formatDuration } from '../utils/format';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
+import { LaneModelButton } from './LaneModel';
 import { AssistBar } from './PipelineAssist';
 import { entriesOfChat } from './ProgressPanel';
 import { Stages } from './Stages';
@@ -74,6 +75,7 @@ export function FlowDock({ session }: { session: Session }) {
         {steps.map(({ b, train }, i) => <span key={i} className={train && !steps[i - 1]?.train ? 'starts-train' : ''}>{blockLabel(b)}</span>)}</span>}
       {!rows.length && folded && <span className="small">{steps.length} 步</span>}
       <span className="push" />
+      {pipeline && !session.archived && <LaneModelButton session={session} project={project} block={pipeline.lane.find(b => b.kind === 'develop' && b.on)} />}
       {canAsk && <button type="button" className="textbtn" aria-expanded={asking} title="在这个对话里改流水线，AI 知道刚才做了什么" onClick={() => setAsking(!asking)}>改流程</button>}
       {entries.length > 0 && <button type="button" className="textbtn" aria-label="在右侧查看进展" aria-expanded={shown} onClick={() => { setInspectorTab('progress'); setInspectorHidden(false); }}>
         {entries.length} 项需求{entries.length > open.length && `，完成 ${entries.length - open.length}`}</button>}

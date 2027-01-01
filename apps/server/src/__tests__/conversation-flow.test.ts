@@ -132,7 +132,7 @@ it('splits a dictated message, builds in the same chat and boards once every ite
 }, 20000);
 
 it('sends one gate failure back to the chat, then freezes', async () => {
-  const t = await setup({ testCmd: 'false' });
+  const t = await setup({ testCmd: 'false', laneModel: 'same' });
   try {
     const session = await t.chat('改一下', 'train');
     t.runner.say(plan('改一下'));

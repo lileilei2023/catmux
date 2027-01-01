@@ -2,6 +2,7 @@
 // Relay Frozen Domain Types & Constants (Wave 0 Baseline — v2.0)
 // ============================================================================
 
+import type { LaneEffort, LaneModelChoice } from './lane-model.js';
 export const RELAY_SERVER_HOST = '127.0.0.1';
 export const RELAY_SERVER_PORT = 48740;
 export const RELAY_WEB_PORT = 5173;
@@ -326,6 +327,9 @@ export interface ProjectConfig {
   /** Set once the user has looked at the suggested commands. */
   commandsReviewed?: boolean;
   maxLanes?: number;
+  /** Who builds the lanes of Claude chats; see lane-model.ts. */
+  laneModel?: LaneModelChoice;
+  laneEffort?: LaneEffort;
   lintCmd?: string;
   typecheckCmd?: string;
   testCmd?: string;

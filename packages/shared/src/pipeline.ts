@@ -3,6 +3,7 @@
 // first list on its own; the whole train walks the second one once.
 // ============================================================================
 
+import type { LaneEffort, LaneModelChoice } from './lane-model.js';
 import type { WorkflowTemplate } from './types.js';
 
 export type BlockKind =
@@ -19,6 +20,9 @@ export interface PipelineBlock {
   command?: string;
   /** develop / review: who does it. "same" is the chat's own agent. */
   agent?: 'same' | 'claude' | 'codex';
+  /** develop, in Claude chats: the model and effort of the subagent that builds a lane. Left out: as the project has it. */
+  model?: LaneModelChoice;
+  effort?: LaneEffort;
   /** continue: written down as failed, but nothing waits for it. Custom steps and reviews only. */
   onFail?: 'fix_once' | 'stop' | 'continue';
   /** With fix_once: how often it is sent back before a person is asked; 1 when left out. */

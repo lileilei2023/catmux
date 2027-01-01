@@ -1,7 +1,7 @@
 // What may be stored of a pipeline, whoever wrote it: only known fields, within their limits.
 
 import { randomUUID } from 'node:crypto';
-import { BLOCK_INFO, PIPELINE_LIMITS, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import { BLOCK_INFO, PIPELINE_LIMITS, isLaneEffort, isLaneModel, type PipelineBlock, type PipelineDraft } from '@relay/shared';
 
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
 
@@ -25,6 +25,8 @@ export function draftOf(body: unknown): PipelineDraft | null {
     ...(x.kind === 'custom' ? { id: idOf(x), name: typeof x.name === 'string' ? x.name.trim().slice(0, 40) : '' } : {}),
     ...(typeof x.command === 'string' && x.command.trim() ? { command: x.command.trim() } : {}),
     ...(['same', 'claude', 'codex'].includes(x.agent ?? '') ? { agent: x.agent } : {}),
+    ...(x.kind === 'develop' && isLaneModel(x.model) ? { model: x.model } : {}),
+    ...(x.kind === 'develop' && isLaneEffort(x.effort) ? { effort: x.effort } : {}),
     ...(x.onFail === 'stop' || x.onFail === 'fix_once' || x.onFail === 'continue' ? { onFail: x.onFail } : {}),
     ...whole('fixes', x.onFail === 'fix_once' ? x.fixes : undefined, 2),
     ...whole('retry', x.kind === 'custom' || x.kind === 'check' ? x.retry : undefined, 1),
