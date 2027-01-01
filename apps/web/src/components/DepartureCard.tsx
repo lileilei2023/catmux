@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Departure } from '@relay/shared';
-import { depart, getDeparture } from '../api/flowApi';
+import { depart, getDeparture, skipTrainStep } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
+import { ManualDialog } from './TrainDetail';
 
 export const CHECK = {
   pass: { icon: 'CircleCheck', tone: 'green', label: '通过' },
@@ -12,17 +13,20 @@ export const CHECK = {
 } as const;
 
 /** What leaves with one click: pull requests, checks, and the command that will run. */
-export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
+export function DepartureCard({ trainId, titled = true, stopped, skip, onClose }: {
   trainId: string;
   titled?: boolean;
   /** Why it stopped on the way; the same button sends it on. */
   stopped?: string | null;
+  /** The step it stopped at, when it can go on without it. */
+  skip?: string | null;
   onClose?: () => void;
 }) {
   const { flowVersion, reloadHome, showToast, openItem, openTrain, openTrainId } = useRelay();
   const [data, setData] = useState<Departure | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
 
   const load = useCallback(async () => {
     try { setData(await getDeparture(trainId)); setError(null); } catch (err) { setError(errorText(err)); }
@@ -41,6 +45,11 @@ export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
       onClose?.();
       await reloadHome();
     } catch (err) { showToast(`没有发出去：${errorText(err)}`); void load(); } finally { setBusy(false); }
+  }
+
+  async function pass() {
+    setBusy(true);
+    try { await skipTrainStep(trainId); showToast('已跳过，继续往下走'); await reloadHome(); } catch (err) { showToast(errorText(err)); void load(); } finally { setBusy(false); }
   }
 
   if (!data) return <div className="departure">
@@ -95,12 +104,15 @@ export function DepartureCard({ trainId, titled = true, stopped, onClose }: {
       {data.release_command ? <>，{merged ? '发车后' : '再'}运行 <code>{data.release_command}</code></> : '，不运行发布命令'}
     </div>
     {blocked && <div className="notice err"><b>现在还不能发车</b>{data.problems.map(p => <span key={p}>{p}</span>)}</div>}
-    <div className="row">
+    <div className="row wrap">
       <button type="button" className="btn primary" disabled={busy || blocked} onClick={() => void go()}>
         <Icon name={busy ? 'LoaderCircle' : 'Play'} size={14} className={busy ? 'spin' : ''} />{busy ? '请稍等…' : stopped ? '重试' : '发车'}
       </button>
+      {stopped && skip && <button type="button" className="btn" disabled={busy} onClick={() => void pass()}>跳过「{skip}」，继续</button>}
       {blocked && <button type="button" className="btn" onClick={() => void load()}>重新核对</button>}
       {openTrainId !== trainId && <button type="button" className="btn" onClick={() => openTrain(trainId)}>看这趟车的经过</button>}
+      {!merged && openTrainId !== trainId && <button type="button" className="textbtn red" disabled={busy} onClick={() => setCancelling(true)}>取消整趟班车</button>}
     </div>
+    {cancelling && <ManualDialog trainId={trainId} branch={data.target_branch} on={{ kind: 'cancel' }} onClose={() => setCancelling(false)} onDone={() => { setCancelling(false); void reloadHome(); }} />}
   </section>;
 }

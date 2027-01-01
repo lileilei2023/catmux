@@ -11,6 +11,7 @@ import {
   buildLaneContinuePrompt,
   buildLanesPrompt,
   isRunOf,
+  mayContinue,
   pipelineIdForTemplate,
   planLanes,
   type FlowItem,
@@ -54,6 +55,7 @@ import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
 import { inPool } from './issues.js';
 import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
+import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
 import { aboutLane } from './lane-name.js';
@@ -546,9 +548,11 @@ export class FlowEngine {
   }
 
   brief(task: Task, items = this.laneItems(task)): LaneBrief {
+    const mind = this.blocksOf(task).find((x) => x.kind === 'develop')?.prompt;
+    const detail = [detailOf(task), task.context?.handover, mind && `流水线对开发的要求：${mind}`].filter(Boolean).join('\n\n');
     return {
       key: task.lane_key ?? 'A', worktree: task.worktree_path ?? this.project(task.project_id).cwd, branch: task.branch_name,
-      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detailOf(task) || task.context?.handover ? { detail: [detailOf(task), task.context?.handover].filter(Boolean).join('\n\n') } : {}),
+      files: task.context?.files ?? [], ...(this.builtByCodex(task) || this.sandboxed(task) ? { noCommit: true } : {}), ...(detail ? { detail } : {}),
       items: items.map((x) => ({ number: x.number, title: x.title, accept: x.accept, note: x.note })),
     };
   }
@@ -626,7 +630,7 @@ export class FlowEngine {
       if (block.kind === 'prepare') for (const x of this.laneItems(task)) if (x.status === 'todo') this.setItem(x.id, { status: 'doing' });
       const run = this.openRun({ task }, block);
       const out = await this.attempt(() => this.execution.run({ taskId, runId: run.id },
-        () => LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run })), () => this.kickLane(taskId), run, { task });
+        async () => await notMeant(this, this.project(task!.project_id), { task: task! }, block, run) ?? LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run })), () => this.kickLane(taskId), run, { task });
       if (!out || this.stopped) return;
       const now = this.db.getTask(taskId);
       if (!now || this.store.getRun(run.id)?.status === 'interrupted' || (!LIVE.has(now.status) && !(out.do === 'next' && out.advanced))) return;
@@ -645,15 +649,26 @@ export class FlowEngine {
         continue;
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
+      const failed = out.do === 'fix' ? this.failures({ task: now }, block) : 0;
+      if (out.do === 'fix' && failed <= (block.retry ?? 0)) {
+        this.setRun(run.id, { summary: `${out.summary}；自动重跑第 ${failed} 次` });
+        continue;
+      }
+      if (out.do === 'fix' && block.onFail === 'continue' && mayContinue(block.kind)) {
+        this.setRun(run.id, { summary: `${out.summary}；按设置不拦，继续往下走` });
+        this.settleCards({ taskId });
+        this.setTask(taskId, { block_index: at + 1 });
+        continue;
+      }
       if (out.do === 'fix' && block.onFail !== 'stop' && !this.noRepair.has(taskId) &&
-          this.failures({ task: now }, block) <= MAX_STRIKE_RETRIES &&
+          failed <= (block.retry ?? 0) + (block.fixes ?? MAX_STRIKE_RETRIES) &&
           (this.chatOf(now) || this.builtByCodex(now))) {
         this.sendBack(now, out.text);
         continue;
       }
       const what = block.kind === 'custom' ? `「${blockLabel(block)}」没有通过：${out.summary}` : out.summary;
       const detail = out.do === 'fix' && out.detail ? `${what}：\n${out.detail}` : what;
-      this.stopLane(now, detail, { ...(out.do === 'stop' ? out : {}), payload: { ...(out.do === 'stop' ? out.payload : {}), block: block.kind, ...(block.kind === 'custom' && this.store.getRun(run.id)?.log_ref ? { runId: run.id } : {}) } });
+      this.stopLane(now, detail, { ...(out.do === 'stop' ? out : {}), payload: { ...(out.do === 'stop' ? out.payload : {}), block: block.kind, label: blockLabel(block), ...(block.kind === 'custom' && this.store.getRun(run.id)?.log_ref ? { runId: run.id } : {}) } });
       return;
     }
   }
@@ -693,7 +708,7 @@ export class FlowEngine {
       }
       const run = block.kind === 'release' && releaseCommand(this, project, train)
         ? releaseRuns(this, train).at(-1) ?? nextAttempt(this, train) : this.openRun({ train }, block);
-      const out = await this.attempt(() => TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId), run, { train });
+      const out = await this.attempt(async () => await notMeant(this, project, { train: train! }, block, run) ?? TRAIN_BLOCKS[block.kind]!(this, { project, train: train!, block, run }), () => this.kickTrain(trainId), run, { train });
       if (!out || this.stopped) return;
       const now = this.db.getTrain(trainId);
       if (!now || now.status === 'aborted') return;
@@ -711,12 +726,24 @@ export class FlowEngine {
         continue;
       }
       this.setRun(run.id, { status: 'failed', summary: out.summary });
+      const failed = out.do === 'fix' ? this.failures({ train: now }, block) : 0;
+      if (out.do === 'fix' && failed <= (block.retry ?? 0)) {
+        this.setRun(run.id, { summary: `${out.summary}；自动重跑第 ${failed} 次` });
+        continue;
+      }
+      if (out.do === 'fix' && block.onFail === 'continue' && mayContinue(block.kind)) {
+        this.setRun(run.id, { summary: `${out.summary}；按设置不拦，继续往下走` });
+        this.settleCards({ trainId });
+        if (at + 1 >= this.trainBlocks(now).length) await finishTrain(this, project, now);
+        this.setTrain(trainId, { block_index: at + 1 });
+        continue;
+      }
       // Sent off by the timetable: nobody is there, so no agent starts to repair.
-      if (out.do === 'fix' && block.onFail !== 'stop' && !now.due_at && this.failures({ train: now }, block) <= MAX_STRIKE_RETRIES &&
+      if (out.do === 'fix' && block.onFail !== 'stop' && !now.due_at && failed <= (block.retry ?? 0) + (block.fixes ?? MAX_STRIKE_RETRIES) &&
           this.fixTrain(now, `修复「${now.name}」：${out.summary}`.slice(0, 200), out.text)) return;
       const stop = out.do === 'stop' ? out : undefined;
       this.ask(stop?.reason ?? 'confirm_departure', stop?.title ?? `「${now.name}」停下了：${out.summary}`.slice(0, 200), { train: now },
-        { stopped: true, detail: out.do === 'fix' && out.detail ? `${out.summary}\n${out.detail}` : out.summary, ...stop?.payload });
+        { stopped: true, block: block.kind, label: blockLabel(block), detail: out.do === 'fix' && out.detail ? `${out.summary}\n${out.detail}` : out.summary, ...stop?.payload });
       // Not out yet: a lane that repairs it may still board, and leaving is asked for again.
       if (!stop?.reason && now.status === 'verifying' && !now.merged_sha) {
         this.withdrawConfirm(now);
@@ -1019,12 +1046,13 @@ done`, { timeoutMs: 5_000 });
     });
   }
 
-  /** A review is an opinion: a person may read it and go on without another round. */
-  skipReview(taskId: string): Task {
+  /** A person has looked at it and goes on without it. What the train checks later is not affected. */
+  skipStep(taskId: string): Task {
     const task = this.db.getTask(taskId);
-    if (!task || task.status !== 'frozen' || this.blockOf(task)?.kind !== 'review') throw new Error('这条 lane 不是停在审查上');
+    const kind = task && this.blockOf(task)?.kind;
+    if (!task || task.status !== 'frozen' || (kind !== 'review' && kind !== 'custom' && kind !== 'check')) throw new Error('这条 lane 没有停在可以跳过的步骤上');
     const run = this.openRun({ task }, this.blockOf(task)!);
-    this.setRun(run.id, { status: 'skipped', summary: '你看过审查意见，决定不处理' });
+    this.setRun(run.id, { status: 'skipped', summary: kind === 'review' ? '你看过审查意见，决定不处理' : '你决定跳过这一步' });
     this.settleCards({ taskId });
     for (const x of this.laneItems(task)) this.setItem(x.id, { status: 'doing', note: null });
     const now = this.setTask(taskId, { status: 'verifying', block_index: task.block_index! + 1 });

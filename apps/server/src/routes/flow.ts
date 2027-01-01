@@ -2,11 +2,11 @@
 
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { BLOCK_INFO, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
+import { PIPELINE_LIMITS, BLOCK_INFO, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
-import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest } from '../scheduler/finish.js';
+import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest, skipTrainStep } from '../scheduler/finish.js';
 import { backToPool, completeItem, handOver } from '../scheduler/manual.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
@@ -42,12 +42,21 @@ function draftOf(body: unknown): PipelineDraft | null {
     ids.add(id);
     return id;
   };
+  /** Left out when it says no more than the default. */
+  const whole = (key: 'fixes' | 'retry' | 'timeoutMin', value: unknown, least: number): Partial<PipelineBlock> =>
+    (typeof value === 'number' && Number.isFinite(value) && value >= least ? { [key]: Math.min(PIPELINE_LIMITS[key], Math.floor(value)) } : {});
   const pick = (x: PipelineBlock): PipelineBlock => ({
     kind: x.kind, on: x.on,
     ...(x.kind === 'custom' ? { id: idOf(x), name: typeof x.name === 'string' ? x.name.trim().slice(0, 40) : '' } : {}),
     ...(typeof x.command === 'string' && x.command.trim() ? { command: x.command.trim() } : {}),
     ...(['same', 'claude', 'codex'].includes(x.agent ?? '') ? { agent: x.agent } : {}),
-    ...(x.onFail === 'stop' || x.onFail === 'fix_once' ? { onFail: x.onFail } : {}),
+    ...(x.onFail === 'stop' || x.onFail === 'fix_once' || x.onFail === 'continue' ? { onFail: x.onFail } : {}),
+    ...whole('fixes', x.onFail === 'fix_once' ? x.fixes : undefined, 2),
+    ...whole('retry', x.kind === 'custom' || x.kind === 'check' ? x.retry : undefined, 1),
+    ...whole('timeoutMin', x.kind === 'custom' ? x.timeoutMin : undefined, 1),
+    ...((x.kind === 'custom' || x.kind === 'review') && strings(x.paths) && x.paths.some((p) => p.trim())
+      ? { paths: x.paths.map((p) => p.trim().slice(0, 200)).filter(Boolean).slice(0, PIPELINE_LIMITS.paths) } : {}),
+    ...((x.kind === 'develop' || x.kind === 'review') && typeof x.prompt === 'string' && x.prompt.trim() ? { prompt: x.prompt.trim().slice(0, PIPELINE_LIMITS.prompt) } : {}),
     ...(strings(x.labels) && x.labels.length ? { labels: x.labels.map((l) => l.trim()).filter(Boolean) } : {}),
   });
   return { name: b.name.slice(0, 80), description: typeof b.description === 'string' ? b.description.slice(0, 400) : '', lane: b.lane.map(pick), train: b.train.map(pick) };
@@ -260,9 +269,15 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     try { return await engine.retryLane(req.params.id); } catch (err) { return failed(reply, err); }
   });
 
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/skip-review', async (req, reply) => {
+  /** skip-review is what pages from before call it. */
+  for (const path of ['/api/tasks/:id/skip-step', '/api/tasks/:id/skip-review']) app.post<{ Params: { id: string } }>(path, async (req, reply) => {
     if (!db.getTask(req.params.id)) return missing(reply, '任务');
-    try { return engine.skipReview(req.params.id); } catch (err) { return failed(reply, err); }
+    try { return engine.skipStep(req.params.id); } catch (err) { return failed(reply, err); }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/trains/:id/skip-step', async (req, reply) => {
+    if (!db.getTrain(req.params.id)) return missing(reply, '班车');
+    try { return skipTrainStep(engine, req.params.id); } catch (err) { return failed(reply, err); }
   });
 
   // ---- Pipelines ----

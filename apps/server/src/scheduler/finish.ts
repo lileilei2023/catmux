@@ -1,7 +1,7 @@
 // Everything after the blocks: letting a train go, noticing merges made on
 // GitHub, sending CI trouble back to the chat, and tidying up.
 
-import { MAX_PR_FIX_ATTEMPTS, buildFixPrompt, type Departure, type Project, type PullRequest, type Task, type Train } from '@relay/shared';
+import { MAX_PR_FIX_ATTEMPTS, blockLabel, buildFixPrompt, type Departure, type Project, type PullRequest, type Task, type Train } from '@relay/shared';
 import { execGit, isAncestor, listLabelled, removeDetachedWorktree, syncPrSignals, viewPullRequest, type PrSignalsResult } from '../git/index.js';
 import { cleanLane, cleanRemoteBranch, landLane, landTrain, recordLanePullRequest, recordTrainPullRequest, syncPullRequest, trainLabels } from './blocks/publish.js';
 import { nextAttempt, releaseCommand, releaseRuns } from './blocks/release.js';
@@ -119,6 +119,31 @@ export async function depart(e: FlowEngine, trainId: string, answer?: 'done' | '
   }
   void e.kickTrain(train.id, true);
   return e.db.getTrain(train.id)!;
+}
+
+/** A step that stopped the train is left out this once. Checks of the whole are not: merging relies on them. */
+export function skipTrainStep(e: FlowEngine, trainId: string): Train {
+  const train = e.db.getTrain(trainId);
+  if (!train) throw new DepartError(['班车不存在']);
+  const at = train.block_index ?? -1;
+  const blocks = e.trainBlocks(train);
+  const block = blocks[at];
+  if (!block || !e.cards({ trainId }).some((x) => x.payload.stopped)) throw new DepartError(['这趟班车没有停在某一步上']);
+  if (block.kind !== 'custom' && block.kind !== 'review') throw new DepartError([`「${blockLabel(block)}」不能跳过`]);
+  const base = { project_id: train.project_id, train_id: train.id, kind: 'block' as const };
+  const run = e.createRun({ ...base, block: block.kind, block_id: block.id ?? null, title: blockLabel(block), status: 'waiting' });
+  e.setRun(run.id, { status: 'skipped', summary: '你决定跳过这一步' });
+  // Stopping took the word to leave back. It was given once already for the steps behind the confirmation.
+  const confirm = blocks.findIndex((x) => x.kind === 'confirm');
+  const leaving = confirm >= 0 && confirm < at;
+  if (leaving && !e.confirmed(train)) {
+    const word = e.createRun({ ...base, block: 'confirm', title: '确认', status: 'waiting' });
+    e.setRun(word.id, { status: 'passed', summary: `你跳过「${blockLabel(block)}」，继续发车` });
+  }
+  if (leaving) leaveBehind(e, train);
+  const now = e.setTrain(trainId, { block_index: at + 1, ...(leaving && !train.merged_sha ? { status: 'verifying' as const } : {}) });
+  void e.kickTrain(trainId, true);
+  return now;
 }
 
 // ---- GitHub, after the fact ----

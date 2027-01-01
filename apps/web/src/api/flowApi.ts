@@ -73,7 +73,9 @@ export const answerMenu = (needId: string, index: number) =>
 
 // ---- Lanes and trains ----
 
-export const skipReview = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/skip-review`);
+/** Goes on without the step a lane or a train stopped at. */
+export const skipLaneStep = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/skip-step`);
+export const skipTrainStep = (trainId: string) => send<unknown>('POST', `/api/trains/${id(trainId)}/skip-step`);
 export const retryLane = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/retry`);
 export const listTrains = () => requestJson<{ items: Train[] }>('/api/trains').then(r => r.items ?? []);
 /** Trains under way, with where they are. */

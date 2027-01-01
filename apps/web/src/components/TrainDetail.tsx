@@ -46,7 +46,7 @@ const MANUAL: Record<Manual['kind'], { title: string; confirm: string; done: str
 };
 
 /** Says what will be affected before anything is done, and why not when it cannot be. */
-function ManualDialog({ trainId, branch, on, onClose, onDone }: { trainId: string; branch: string; on: Manual; onClose: () => void; onDone: () => void }) {
+export function ManualDialog({ trainId, branch, on, onClose, onDone }: { trainId: string; branch: string; on: Manual; onClose: () => void; onDone: () => void }) {
   const { openItem, showToast } = useRelay();
   const [plan, setPlan] = useState<TrainManual | null>(null);
   const [error, setError] = useState<string | null>(null);

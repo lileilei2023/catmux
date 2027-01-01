@@ -19,7 +19,18 @@ export interface PipelineBlock {
   command?: string;
   /** develop / review: who does it. "same" is the chat's own agent. */
   agent?: 'same' | 'claude' | 'codex';
-  onFail?: 'fix_once' | 'stop';
+  /** continue: written down as failed, but nothing waits for it. Custom steps and reviews only. */
+  onFail?: 'fix_once' | 'stop' | 'continue';
+  /** With fix_once: how often it is sent back before a person is asked; 1 when left out. */
+  fixes?: number;
+  /** check / custom: run again this often before it counts as failed. Costs no tokens. */
+  retry?: number;
+  /** custom: minutes before it is ended; 120 when left out. */
+  timeoutMin?: number;
+  /** custom / review: only when the change touches a file that matches. "!" in front leaves files out. */
+  paths?: string[];
+  /** develop / review: what to mind, in the user's words; goes along with the request. */
+  prompt?: string;
   /** open_pr: labels to put on the pull request at GitHub. */
   labels?: string[];
 }
@@ -53,6 +64,37 @@ export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens
 
 /** What a block is called: a custom one by the name its owner gave it. */
 export const blockLabel = (b: Pick<PipelineBlock, 'kind' | 'name'>): string => (b.kind === 'custom' && b.name?.trim()) || BLOCK_INFO[b.kind].label;
+
+export const PIPELINE_LIMITS = { fixes: 5, retry: 5, timeoutMin: 24 * 60, paths: 20, prompt: 2000 } as const;
+export const DEFAULT_TIMEOUT_MIN = 120;
+export const mayContinue = (kind: BlockKind): boolean => kind === 'custom' || kind === 'review';
+
+function globPattern(glob: string): RegExp {
+  let g = glob.trim().replace(/^\.?\//, '');
+  if (g.endsWith('/')) g += '**';
+  // Without a folder it means the file's name, wherever it is.
+  if (!g.includes('/')) g = `**/${g}`;
+  let out = ''; let depth = 0;
+  for (let i = 0; i < g.length; i += 1) {
+    const c = g[i];
+    if (c === '*' && g[i + 1] === '*') {
+      if (g[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else if (c === '{' && g.indexOf('}', i) > 0) { out += '(?:'; depth += 1; }
+    else if (c === '}' && depth) { out += ')'; depth -= 1; }
+    else if (c === ',' && depth) out += '|';
+    else out += c.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** Whether any of the files is meant by these patterns. Only "!" patterns: everything else is meant. */
+export function touches(files: string[], patterns: string[]): boolean {
+  const out = patterns.filter((x) => x.startsWith('!')).map((x) => globPattern(x.slice(1)));
+  const on = patterns.filter((x) => !x.startsWith('!')).map(globPattern);
+  return files.some((f) => (!on.length || on.some((x) => x.test(f))) && !out.some((x) => x.test(f)));
+}
 
 /** Whether a run belongs to this block. Custom steps share a kind, so they are told apart by id. */
 export const isRunOf = (run: { block: BlockKind | null; block_id?: string | null }, b: Pick<PipelineBlock, 'kind' | 'id'>): boolean =>
@@ -136,6 +178,7 @@ export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): 
 
 function customProblems(lane: PipelineBlock[], train: PipelineBlock[]): string[] {
   const problems: string[] = [];
+  for (const x of [...lane, ...train]) if (x.onFail === 'continue' && !mayContinue(x.kind)) problems.push(`「${blockLabel(x)}」没通过时不能照样往下走`);
   const custom = [...lane, ...train].filter((x) => x.kind === 'custom');
   if (custom.some((x) => !x.name?.trim())) problems.push('给自定义步骤起个名字');
   for (const x of custom) if (!x.command?.trim()) problems.push(`「${blockLabel(x)}」还没有写命令`);
@@ -148,8 +191,8 @@ function customProblems(lane: PipelineBlock[], train: PipelineBlock[]): string[]
   const merge = train.findIndex((x) => x.kind === 'merge');
   for (const [i, x] of train.entries()) {
     if (x.kind !== 'custom' || x.onFail !== 'fix_once') continue;
-    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成修一次：整趟班车不由 Relay 合并，修好的改动上不了车`);
-    else if (i > merge) problems.push(`「${blockLabel(x)}」不能设成修一次：它在「合并」后面，改动已经进了主干，只能停下来`);
+    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成发回去修：整趟班车不由 Relay 合并，修好的改动上不了车`);
+    else if (i > merge) problems.push(`「${blockLabel(x)}」不能设成发回去修：它在「合并」后面，改动已经进了主干，只能停下来`);
   }
   return problems;
 }
@@ -184,7 +227,9 @@ export function pipelineCautions(
   const confirm = train.findIndex((x) => x.kind === 'confirm');
   const early = train.slice(0, Math.max(0, confirm)).filter((x) => x.kind === 'custom');
   if (early.length) out.push({ level: 'info', text: `${early.map((x) => `「${blockLabel(x)}」`).join('、')}在「确认」前面，全部上车后就会自动跑` });
-  if (release && !command) out.push({ level: 'info', text: `没有配置发布命令，走到「发布」会跳过，只合进 ${project.branch}` });
+  if (release && !command) out.push(has(train, 'merge')
+    ? { level: 'info', text: `没有配置发布命令，走到「发布」会跳过，只合进 ${project.branch}` }
+    : { level: 'warn', text: `没有配置发布命令，这条流水线自己也不「合并」，PR 开好后要由你合进 ${project.branch}` });
   if (!train.length) {
     out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Relay 会认出来并收尾` });
   }

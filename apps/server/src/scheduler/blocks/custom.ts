@@ -2,19 +2,23 @@
 // detached job on the executor with an id of its own, so a restart or a lost
 // connection goes on reading the same job instead of starting it again.
 
-import { buildFixPrompt, blockLabel, type PipelineBlock, type Project, type Run } from '@relay/shared';
+import { DEFAULT_TIMEOUT_MIN, buildFixPrompt, blockLabel, type PipelineBlock, type Project, type Run } from '@relay/shared';
 import { addDetachedWorktree, execGit, removeDetachedWorktree, resolveBaseRef, revParse } from '../../git/index.js';
 import { detachedLogPath, readDetachedTail, startDetached, stopDetached } from '../../runners/detached.js';
 import type { FlowEngine } from '../engine.js';
 import { installDependencies } from './prepare.js';
 import type { LaneBlock, Outcome, TrainBlock } from './types.js';
 
-const LIMIT_MS = 2 * 3600_000;
+const limitText = (min: number) => (min % 60 ? `${min} 分钟` : `${min / 60} 小时`);
+const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
+/** What a command may want to know about the work it looks at. */
+const withEnv = (command: string, env: Record<string, string | null | undefined>) =>
+  `${Object.entries(env).map(([key, value]) => `export ${key}=${quote(value ?? '')}`).join('\n')}\n${command}`;
 const FIX_TAIL = 2_000;
 
 type Result = { do: 'passed' } | { do: 'failed'; summary: string; tail: string } | Extract<Outcome, { do: 'wait' | 'stop' }>;
 
-async function runCommand(e: FlowEngine, on: { project: Project; block: PipelineBlock; run: Run; again: () => unknown; cwd: () => Promise<string> }): Promise<Result> {
+async function runCommand(e: FlowEngine, on: { project: Project; block: PipelineBlock; run: Run; again: () => unknown; cwd: () => Promise<string>; env: Record<string, string | null | undefined> }): Promise<Result> {
   const { project, block } = on;
   let { run } = on;
   const command = block.command?.trim();
@@ -25,25 +29,27 @@ async function runCommand(e: FlowEngine, on: { project: Project; block: Pipeline
     // Starting the same id twice is harmless: its folder on the executor is the lock.
     const cwd = await on.cwd();
     if (e.stopped) return { do: 'wait' };
-    await startDetached(exec, { id, cwd, command });
+    await startDetached(exec, { id, cwd, command: withEnv(command, on.env) });
     run = e.setRun(run.id, { status: 'running', external_id: id, log_ref: detachedLogPath(id), started_at: Date.now(), summary: command.slice(0, 300) });
   }
   const state = await readDetachedTail(exec, id);
   if (state.state === 'unknown') return { do: 'stop', summary: '执行机上找不到这次运行的结果，可能中途断电或重启过' };
   if (state.state === 'running') {
-    if (Date.now() - run.started_at < LIMIT_MS) {
+    const limit = block.timeoutMin ?? DEFAULT_TIMEOUT_MIN;
+    if (Date.now() - run.started_at < limit * 60_000) {
       e.later(e.pollJobsMs, on.again);
       return { do: 'wait' };
     }
     await stopDetached(exec, id);
-    return { do: 'failed', summary: '跑了 2 小时还没结束，已经中止', tail: state.tail };
+    return { do: 'failed', summary: `跑了 ${limitText(limit)}还没结束，已经中止`, tail: state.tail };
   }
   return state.exitCode === 0 ? { do: 'passed' } : { do: 'failed', summary: `退出码 ${state.exitCode}`, tail: state.tail };
 }
 
 export const custom: LaneBlock = async (e, { project, task, block, run }) => {
   const dir = task.worktree_path ?? project.cwd;
-  const out = await runCommand(e, { project, block, run, cwd: async () => dir, again: () => e.kickLane(task.id) });
+  const out = await runCommand(e, { project, block, run, cwd: async () => dir, again: () => e.kickLane(task.id),
+    env: { RELAY_LANE: task.lane_key ?? 'A', RELAY_BRANCH: task.branch_name, RELAY_BASE: task.base_sha, RELAY_ITEMS: e.laneItems(task).map((x) => x.number).join(',') } });
   if (out.do === 'wait' || out.do === 'stop') return out;
   if (out.do === 'failed') {
     return { do: 'fix', summary: out.summary, detail: out.tail.trim(),
@@ -57,7 +63,8 @@ export const custom: LaneBlock = async (e, { project, task, block, run }) => {
 export const trainCustom: TrainBlock = async (e, { project, train, block, run }) => {
   const o = e.git(project);
   const name = `stp-${train.id}`;
-  const out = await runCommand(e, { project, block, run, again: () => e.kickTrain(train.id), cwd: async () => {
+  const out = await runCommand(e, { project, block, run, again: () => e.kickTrain(train.id),
+    env: { RELAY_TRAIN: train.name, RELAY_BRANCH: train.branch_name, RELAY_BASE: train.base_branch, RELAY_ITEMS: e.aboard(train).flatMap((x) => e.store.listItems({ taskId: x.id })).map((x) => x.number).join(',') }, cwd: async () => {
     let sha = train.merged_sha ?? (e.trainMerges(train) ? await revParse(project.cwd, `refs/heads/${train.branch_name}`, o) : null);
     if (!sha) { await e.fetch(project); sha = (await resolveBaseRef(project.cwd, train.base_branch, o)).sha; }
     const dir = await addDetachedWorktree(project.cwd, name, sha, o);

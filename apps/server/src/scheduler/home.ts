@@ -1,8 +1,9 @@
 // What the home page says about each requirement, worked out from the records.
 
-import { blockLabel, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
+import { blockLabel, type Stage, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
 import { itemActions } from './manual.js';
+import { stagesOf } from './record.js';
 import { whyWaiting } from './rules.js';
 
 const LANE_STEP: Record<string, string> = {
@@ -11,7 +12,7 @@ const LANE_STEP: Record<string, string> = {
 const TRAIN_STEP: Record<string, string> = { check: '正在检查班车', review: '正在审查班车', confirm: '等你确认发车', merge: '正在合进主干', release: '正在发布' };
 const MAX_CLOSED = 200;
 
-interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[]; why: (item: Item) => string }
+interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[]; why: (item: Item) => string; ways: Map<string, Stage[]> }
 
 function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | undefined, r: Records): string {
   if (item.status === 'done') return train?.released_at ? '已发布' : '已完成';
@@ -43,6 +44,23 @@ function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | 
   return session.status === 'running' ? '正在开发' : session.status === 'needs_you' ? '对话在等你' : session.active_subagents ? '子代理正在开发' : '等对话回报';
 }
 
+/** The blocks a lane goes through, and those of the train after it. */
+function wayOf(e: FlowEngine, task: Task | null | undefined, train: Train | null | undefined, ways?: Map<string, Stage[]>): Stage[] {
+  if (!task || task.block_index == null) return [];
+  const key = `${task.id} ${train?.id ?? ''}`;
+  const known = ways?.get(key);
+  if (known) return known;
+  const on = train && (task.status === 'boarded' || task.status === 'pr_ready' || task.status === 'done') ? train : null;
+  const blocks = on ? e.trainBlocks(on) : e.pipelineOf(task).train.filter((x) => x.on);
+  const way = [
+    ...stagesOf(e.blocksOf(task), e.store.listRuns({ taskId: task.id }), task.block_index),
+    ...stagesOf(blocks, on ? e.store.listRuns({ trainId: on.id }).filter((x) => !x.task_id) : [], on ? (e.trainOver(on) && on.status !== 'aborted' ? blocks.length : on.block_index ?? null) : null)
+      .map((x) => ({ ...x, train: true })),
+  ];
+  ways?.set(key, way);
+  return way;
+}
+
 function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
   const task = item.task_id ? r.tasks.get(item.task_id) : undefined;
   const train = item.train_id ? r.trains.get(item.train_id) : undefined;
@@ -56,12 +74,13 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
   });
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
   return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you,
-    builder: task?.block_index != null ? e.builderOf(task) : null };
+    builder: task?.block_index != null ? e.builderOf(task) : null, ...(closed ? {} : { stages: wayOf(e, task, train, r.ways) }) };
 }
 
 function records(e: FlowEngine, projectId?: string): Records {
   const pools = new Map<string, (item: Item) => string>();
   return {
+    ways: new Map(),
     why(item) {
       const known = pools.get(item.project_id) ?? whyWaiting(e.ctx, item.project_id);
       pools.set(item.project_id, known);
@@ -92,6 +111,6 @@ export function itemDetail(e: FlowEngine, item: Item): ItemDetail {
     artifacts: task ? e.db.listArtifactsByTask(task.id) : [], usage: e.usage(item.task_id ?? ''),
     stops: task ? e.db.listNeedsYou({ status: 'resolved' }).filter((x) => x.task_id === task.id && x.payload.reason === 'lane_blocked') : [],
     pipeline: task?.block_index != null ? e.pipelineOf(task).name : null,
-    log: e.store.listItemLog(item.id), actions: itemActions(e, item),
+    stages: wayOf(e, task, train, r.ways), log: e.store.listItemLog(item.id), actions: itemActions(e, item),
   };
 }

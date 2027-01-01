@@ -1,7 +1,7 @@
 import type { HomeEntry, TrainView } from '@relay/shared';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
-import { Cautions, Stages } from './Stages';
+import { Cautions, Stages, Way } from './Stages';
 import { PHASE } from './TrainDetail';
 
 const ITEMS_SHOWN = 4;
@@ -26,7 +26,7 @@ export function TrainCard({ view, entries, project }: { view: TrainView; entries
         <Icon name={lane.state === 'aboard' ? 'CircleCheck' : lane.state === 'building' ? 'CircleDashed' : 'CirclePause'} size={14}
           className={lane.state === 'aboard' ? 'green' : lane.state === 'building' ? 'blue' : 'orange'} />
         <button type="button" className="linkrow cut" onClick={() => openItem(item.id)}>#{item.number} {item.title}</button>
-        {lane.state !== 'aboard' && <span className="item-step push">{entries.get(item.id)?.step}</span>}
+        {lane.state !== 'aboard' && <span className="item-step push"><Way stages={entries.get(item.id)?.stages} />{entries.get(item.id)?.step}</span>}
         {entries.get(item.id)?.unseen && <span className="dot blue" title="有新进展" />}
       </li>)}
       {items.length > ITEMS_SHOWN && <li><button type="button" className="textbtn" onClick={() => openTrain(train.id)}>还有 {items.length - ITEMS_SHOWN} 项</button></li>}

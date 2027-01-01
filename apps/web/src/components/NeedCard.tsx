@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import type { GateReport, NeedsYouItem } from '@relay/shared';
-import { depart, retryLane, skipReview } from '../api/flowApi';
+import { depart, retryLane, skipLaneStep } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { needScope, needTask, needTasks, needTrain } from '../utils/home';
 import { BatchCard, TidyCard, TidyResult } from './Batch';
 import { DepartureCard } from './DepartureCard';
+import { LaneActions } from './ItemActions';
 import { PermissionCard } from './PermissionCard';
 import { Icon } from './Icon';
 
@@ -14,11 +15,14 @@ const REASON: Record<string, string> = {
   local_changes: '主目录里有没提交的改动，会和这次合并撞在一起',
 };
 
+/** What a lane can go on without. */
+const SKIPPABLE: Record<string, string> = { check: '检查', review: '审查', custom: '这一步' };
+
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 /** Why Relay stopped, and the buttons that move it on. */
 export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?: boolean }) {
-  const { sessions, resolveNeedsYou, selectSession, setTerminalOpen, reloadHome, openRun, showToast } = useRelay();
+  const { home, sessions, resolveNeedsYou, selectSession, setTerminalOpen, reloadHome, openRun, showToast } = useRelay();
   const payload = need.payload ?? {};
   const reason = str(payload.reason);
   const taskId = needTask(need);
@@ -43,7 +47,8 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
   const ignore = button('忽略', () => resolveNeedsYou(need.id, { decision: 'dismiss' }, 'dismissed'));
 
   if (reason === 'confirm_departure' && trainId) return <DepartureCard trainId={trainId} titled={inChat}
-    stopped={payload.stopped ? str(payload.detail) ?? need.title : null} />;
+    stopped={payload.stopped ? str(payload.detail) ?? need.title : null}
+    skip={payload.stopped && (payload.block === 'custom' || payload.block === 'review') ? str(payload.label) ?? '这一步' : null} />;
 
   const later = () => resolveNeedsYou(need.id, { decision: 'dismiss' }, 'dismissed');
   if (reason === 'batch_ready') return <BatchCard need={need} onIgnore={later} />;
@@ -89,6 +94,7 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
   if (reason === 'release_failed' && trainId) actions = <>
     {runId && <button type="button" className="btn primary" onClick={() => openRun(runId)}>看日志</button>}
     {button('重试发布', () => depart(trainId, 'again'), !runId, '正在重新发布')}
+    {button('其实已经发布了', () => depart(trainId, 'done'))}
   </>;
   else if (reason === 'release_unknown' && trainId) actions = <>
     {button('已经发布了', () => depart(trainId, 'done'), true)}
@@ -96,8 +102,15 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
     {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看日志</button>}
   </>;
   else if (reason === 'local_changes' && trainId && needScope(need) === 'train') actions = button('重试', () => depart(trainId), true);
-  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) actions = <>{button('重试', async () => { for (const id of needTasks(need)) await retryLane(id); }, true, '正在重试')}{payload.block === 'review' && button('不处理，继续', () => skipReview(taskId))}
-    {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看输出</button>}{chat}</>;
+  else if ((reason === 'lane_blocked' || reason === 'local_changes') && taskId) {
+    const lanes = needTasks(need);
+    const open = home.filter(e => e.item.task_id && lanes.includes(e.item.task_id) && e.item.status !== 'done' && e.item.status !== 'cancelled').map(e => e.item.id);
+    const step = typeof payload.block === 'string' ? SKIPPABLE[payload.block] : undefined;
+    actions = <>{button(session || payload.block ? '重试' : '新开对话继续', async () => { for (const id of lanes) await retryLane(id); }, true, '正在重试')}
+      {step && button(payload.block === 'review' ? '不处理，继续' : `跳过${payload.block === 'custom' && str(payload.label) ? `「${str(payload.label)}」` : step}，继续`, () => skipLaneStep(taskId), false, '已跳过，继续往下走')}
+      {runId && <button type="button" className="btn" onClick={() => openRun(runId)}>看输出</button>}{chat}
+      <LaneActions itemIds={open} oneLane={lanes.length === 1} onDone={() => void reloadHome()} /></>;
+  }
   else if (need.kind === 'review') actions = <>{button('确认', () => resolveNeedsYou(need.id, { decision: 'accept' }), true)}{chat}{ignore}</>;
   else actions = <>
     {prUrl && <a className="btn primary" href={prUrl} target="_blank" rel="noreferrer">打开 PR</a>}
@@ -118,8 +131,9 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
 
 /** A lane that stopped without a question attached to it. */
 export function StuckLane({ taskId, sessionId, note }: { taskId: string | null; sessionId: string | null; note: string | null }) {
-  const { selectSession, sessions, reloadHome, showToast } = useRelay();
+  const { home, selectSession, sessions, reloadHome, showToast } = useRelay();
   const [busy, setBusy] = useState(false);
+  const open = home.filter(e => taskId && e.item.task_id === taskId && e.item.status !== 'done' && e.item.status !== 'cancelled').map(e => e.item.id);
   return <div className="need">
     <p>{note || '停下来了'}</p>
     <div className="row wrap">
@@ -129,6 +143,7 @@ export function StuckLane({ taskId, sessionId, note }: { taskId: string | null; 
       }}><Icon name="RotateCcw" size={13} />重试</button>}
       {sessionId && sessions.some(s => s.id === sessionId) &&
         <button type="button" className="btn" onClick={() => selectSession(sessionId, true)}>打开对话</button>}
+      <LaneActions itemIds={open} oneLane onDone={() => void reloadHome()} />
     </div>
   </div>;
 }

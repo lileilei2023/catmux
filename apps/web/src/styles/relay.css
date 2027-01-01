@@ -233,7 +233,8 @@ pre {
   height: 100vh;
   height: 100dvh;
   display: grid;
-  grid-template-columns: var(--side) minmax(0, 1fr);
+  grid-template-columns: var(--side-user, var(--side)) minmax(0, 1fr);
+  position: relative;
   overflow: hidden;
 }
 #app.fold { grid-template-columns: 0 minmax(0, 1fr); }
@@ -324,12 +325,22 @@ main {
 /* Workbench Layout */
 .work {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--right);
+  grid-template-columns: minmax(0, 1fr) min(var(--right-user, var(--right)), 60vw);
+  position: relative;
   min-height: 0;
   min-width: 0;
 }
 .work.noright { grid-template-columns: 1fr; }
 .noright .inspect { display: none; }
+
+/* Lies over the edge, so it takes no room of its own. */
+.splitter { position: absolute; top: 0; bottom: 0; z-index: 4; width: 11px; cursor: col-resize; touch-action: none; }
+.splitter.is-left { left: calc(var(--side-user, var(--side)) - 6px); }
+.splitter.is-right { right: calc(min(var(--right-user, var(--right)), 60vw) - 5px); }
+.splitter::after { content: ''; position: absolute; top: 0; bottom: 0; left: 4px; width: 3px; background: var(--accent); opacity: 0; transition: opacity .12s; }
+.splitter:hover::after, .splitter:focus-visible::after { opacity: .45; }
+.splitter.is-dragging::after { opacity: .9; }
+.splitter:focus { outline: none; }
 
 .chat {
   min-width: 0;
@@ -1196,6 +1207,7 @@ label.field > * {
 @media (max-width: 1060px) {
   :root { --side: 212px; --right: 340px; }
   .work { display: flex; position: relative; }
+  .splitter.is-right { display: none; }
   .chat { flex: 1; min-width: 0; }
   .inspect {
     position: absolute;
@@ -1229,6 +1241,7 @@ label.field > * {
     box-shadow: 0 0 0 100vw #85391f52;
   }
   #app { display: block; }
+  .splitter { display: none; }
   main { height: 100%; }
   .top { padding: 0 9px; gap: 6px; }
   /* A finger needs more room than a pointer. */
@@ -3136,3 +3149,22 @@ label.field > * {
 .stray-head { width: 100%; justify-content: flex-start; gap: 8px; padding: 7px 11px; border-radius: 10px; text-align: left; font-size: 12.5px; color: #6b4a3a; }
 .stray-head:hover { background: #fbf0e8; }
 .stray-note .runlog { margin: 0; padding: 2px 12px 8px; }
+
+/* How far along the pipeline, on one row */
+.way { display: inline-flex; align-items: center; gap: 2px; margin-right: 8px; vertical-align: middle; }
+.way i { width: 9px; height: 4px; border-radius: 2px; background: #dedacd; }
+.way i.is-passed { background: var(--green); }
+.way i.is-skipped { background: #a9c9bd; }
+.way i.is-running, .way i.is-waiting { background: var(--accent); animation: pulse 1.7s ease-in-out infinite; }
+.way i.is-failed, .way i.is-interrupted { background: var(--red); }
+.way i.starts-train { margin-left: 4px; }
+.way small { margin-left: 4px; font-size: 11px; color: var(--soft); }
+.stage.starts-train::before { width: 2px !important; height: 14px !important; margin: 0 11px !important; }
+.need > .row { gap: 7px; }
+
+/* A pipeline as text */
+.pipe-yaml { margin-top: 14px; }
+.pipe-yaml textarea { width: 100%; padding: 12px 14px; line-height: 1.6; font-size: 13px; white-space: pre; overflow: auto; }
+.pipe-yaml pre { margin: 6px 0 0; padding: 12px 14px; border-radius: 9px; background: #f5f4ed; font-size: 12.5px; line-height: 1.6; overflow: auto; }
+.pipe-yaml summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+.pipe-head .segment { flex: none; }

@@ -1,4 +1,5 @@
 import { Sidebar } from './components/Sidebar';
+import { Splitter, restoreWidths } from './components/Splitter';
 import { Topbar } from './components/Topbar';
 import { Modals } from './components/Modals';
 import { ItemDetail } from './components/ItemDetail';
@@ -17,6 +18,8 @@ const PAGES: Record<PageKey, { name: string; Page: () => JSX.Element | null }> =
   settings: { name: '设置', Page: SettingsPage },
 };
 
+restoreWidths();
+
 const BACK = { item: '返回事项', train: '返回班车' };
 
 function RelayShell() {
@@ -31,6 +34,7 @@ function RelayShell() {
         className={`${sidebarFolded ? 'fold' : ''} ${mobileMenuOpen ? 'showmenu' : ''}`.trim()}
       >
         <Sidebar />
+        {!sidebarFolded && <Splitter side="left" />}
         <main
           onClick={() => {
             if (mobileMenuOpen) setMobileMenuOpen(false);

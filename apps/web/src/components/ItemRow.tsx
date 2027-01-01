@@ -2,6 +2,7 @@ import type { HomeEntry, Item } from '@relay/shared';
 import { useRelay } from '../store/RelayContext';
 import { formatAgo, formatWhen } from '../utils/format';
 import { Icon } from './Icon';
+import { Way } from './Stages';
 
 export const ITEM_STATUS: Record<Item['status'], string> = {
   todo: '还没开始', doing: '进行中', blocked: '需要你', ready: '等发车', done: '已完成', cancelled: '已取消',
@@ -25,7 +26,7 @@ export function ItemRow({ entry, needsYou = false, project, tag }: { entry: Home
     <span className="item-no">#{item.number}</span>
     <span className="item-main">
       <span className="item-title" title={item.title}>{item.title}</span>
-      <span className="item-step">{project && <span className="item-project">{project}</span>}{tag && <span className="item-project">{tag}</span>}{entry.builder?.agent === 'codex' && !/Codex/.test(step) && <span className="item-project">Codex</span>}{step}</span>
+      <span className="item-step">{project && <span className="item-project">{project}</span>}{tag && <span className="item-project">{tag}</span>}{entry.builder?.agent === 'codex' && !/Codex/.test(step) && <span className="item-project">Codex</span>}<Way stages={entry.stages} />{step}</span>
     </span>
     {entry.unseen && <span className="dot blue" title="有新进展" />}
     <time title={formatWhen(item.updated_at)}>{formatAgo(item.updated_at)}</time>

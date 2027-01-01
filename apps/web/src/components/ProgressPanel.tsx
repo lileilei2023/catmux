@@ -9,6 +9,7 @@ import { isLive, isSubtask } from '../utils/timeline';
 import { Icon } from './Icon';
 import { ItemDetail } from './ItemDetail';
 import { ItemRow } from './ItemRow';
+import { Way } from './Stages';
 import { statusForRun, RunHeader, RunLog, RunMeta, runTitle } from './RunView';
 import { TrainDetail } from './TrainDetail';
 
@@ -119,6 +120,7 @@ export function ChatProgress({ session }: { session: Session }) {
     <Icon name="ListChecks" size={15} className="blue" />
     <span>{entries.length} 项需求{entries.length > open.length && `，完成 ${entries.length - open.length} 项`}</span>
     <span className="cut dim">{open.length > 1 ? `#${front.item.number} ` : ''}{front.step}</span>
+    <Way stages={front.stages} />
     {!shown && <Icon name="ChevronRight" size={14} className="dim push" />}
   </button>;
 }

@@ -164,6 +164,8 @@ export interface HomeEntry {
   needs_you: NeedsYouItem[];
   /** null while nothing was started. */
   builder?: Pick<LaneBuilder, 'agent' | 'model'> | null;
+  /** Every block it passes, its lane's and then the train's. Only while it is under way. */
+  stages?: Stage[];
 }
 
 export interface ItemUsage {
@@ -207,6 +209,8 @@ export interface ItemDetail {
   pipeline: string | null;
   /** What was done to it by hand, oldest first. */
   log: ItemLog[];
+  /** Every block it passes, its lane's and then the train's. */
+  stages: Stage[];
   /** Empty once it is over. `refused` says why one is not possible right now. */
   actions: Array<{ action: ItemAction; refused: string | null }>;
 }
@@ -230,6 +234,8 @@ export interface PipelineUsage {
 
 /** One block of a pipeline as it went for a lane or a train. */
 export interface Stage {
+  /** In a requirement's whole way: this one is walked by the train it is on. */
+  train?: boolean;
   kind: BlockKind;
   label: string;
   /** todo: not reached yet, or to be done again after a repair. */

@@ -20,6 +20,7 @@ import { ChatTabs } from '../components/ChatTabs';
 import { TerminalDrawer } from '../components/TerminalDrawer';
 import { MessageModePicker } from '../components/MessageModePicker';
 import { DeviceChip } from '../components/DeviceChip';
+import { Splitter } from '../components/Splitter';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
 import { ChatProgress } from '../components/ProgressPanel';
@@ -381,6 +382,7 @@ export function WorkbenchPage() {
 
     return (
       <div className={`work ${inspectorHidden ? 'noright' : ''}`}>
+      {!inspectorHidden && <Splitter side="right" />}
       <section className="page empty-workbench-page">
         <div className="empty-workbench">
           <div className="empty-workbench-head">
@@ -626,6 +628,7 @@ export function WorkbenchPage() {
 
   return (
     <div className={`work ${inspectorHidden ? 'noright' : ''}`}>
+      {!inspectorHidden && <Splitter side="right" />}
       <section className="chat">
         <ChatTabs session={activeSession}>
         <div className="flow-dock"><ChatProgress session={activeSession} /></div>

@@ -10,6 +10,8 @@ import type { LaneBlock, Outcome, TrainBlock } from './types.js';
 
 const MAX_DIFF_BYTES = 120_000;
 
+const mind = (block: { prompt?: string }) => (block.prompt ? `特别留意：${block.prompt}\n\n` : '');
+
 async function changeText(e: FlowEngine, project: Project, dir: string, base: string): Promise<string> {
   const diff = await execGitOrThrow(dir, ['diff', '--no-color', '--no-ext-diff', base, 'HEAD'], e.git(project));
   return Buffer.byteLength(diff) <= MAX_DIFF_BYTES ? `改动：\n${diff}` : `改动较大，用 \`git diff ${base} HEAD\` 分文件看。`;
@@ -39,7 +41,7 @@ export const review: LaneBlock = async (e, step) => {
   const base = await laneBase(e, project, task);
   if (block.agent === 'codex') {
     const out = await runCodex(e, { project, task, cwd: dir, block: run, title: TITLE, sandbox: 'read-only', effort: 'medium',
-      prompt: async () => buildReviewPrompt(brief, await changeText(e, project, dir, base), await earlierIssues(e, project, task, run)) });
+      prompt: async () => buildReviewPrompt(brief, mind(block) + await changeText(e, project, dir, base), await earlierIssues(e, project, task, run)) });
     if (out.do !== 'done') return out;
     const result = parseReview(out.message);
     return result ? verdict(brief, result) : { do: 'stop', summary: '审查没有给出能识别的结论，不能当作通过' };
@@ -48,7 +50,7 @@ export const review: LaneBlock = async (e, step) => {
   if (result) return verdict(brief, result);
   if (!e.chatOf(task)) return { do: 'stop', summary: '来源对话不在了，没法审查' };
   if (run.status === 'running' && !run.agent) {
-    const change = `在 ${dir} 里用 \`git diff ${base} HEAD\` 看改动。`;
+    const change = `${mind(block)}在 ${dir} 里用 \`git diff ${base} HEAD\` 看改动。`;
     e.store.setOutbox(task.id, { kind: 'text', text: `用一个新的子代理做下面的审查，把它给出的代码块原样输出，先不要改代码。${e.store.listRuns({ taskId: task.id }).some((x) => x.block === 'review' && x.status === 'failed') ? '这是复审：只核对上次提出的问题，不找新的。' : ''}\n\n${buildReviewPrompt(brief, change)}` });
     e.setRun(run.id, { status: 'waiting' });
     void e.flush(task.session_id!);
@@ -67,7 +69,7 @@ async function reviewTrain(e: FlowEngine, step: Parameters<TrainBlock>[1]): Prom
   const cwd = await addDetachedWorktree(project.cwd, name, head, o);
   const base = (await execGitOrThrow(project.cwd, ['merge-base', head, (await resolveBaseRef(project.cwd, train.base_branch, o)).sha], o)).trim();
   const out = await runCodex(e, { project, train, cwd, block: run, title: TITLE, sandbox: 'read-only', effort: 'medium',
-    prompt: async () => buildReviewPrompt(brief, await changeText(e, project, cwd, base)) });
+    prompt: async () => buildReviewPrompt(brief, mind(block) + await changeText(e, project, cwd, base)) });
   if (out.do !== 'done') return out;
   await removeDetachedWorktree(project.cwd, name, o);
   const result = parseReview(out.message);

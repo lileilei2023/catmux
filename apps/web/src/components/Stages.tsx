@@ -26,13 +26,24 @@ export function Stages({ stages, small = false }: { stages: Stage[]; small?: boo
         <span>{stage.label}</span>
         {stage.failures > 0 && <em aria-hidden="true">失败 {stage.failures}</em>}
       </>;
-      return <li key={i} className={`stage is-${stage.state}`} title={hint(stage)}>
+      return <li key={i} className={`stage is-${stage.state} ${stage.train && !stages[i - 1]?.train && i > 0 ? 'starts-train' : ''}`} title={hint(stage)}>
         {stage.run_id && !small
           ? <button type="button" aria-label={`${hint(stage)}，看日志`} onClick={() => openRun(stage.run_id!)}>{body}</button>
           : <span className="row" role="img" aria-label={hint(stage)}>{body}</span>}
       </li>;
     })}
   </ol>;
+}
+
+/** The same on a row: one mark for each block, and how many are behind it. */
+export function Way({ stages }: { stages?: Stage[] }) {
+  if (!stages?.length) return null;
+  const behind = stages.filter(x => x.state === 'passed' || x.state === 'skipped').length;
+  const text = stages.map(hint).join('\n');
+  return <span className="way" role="img" aria-label={`流水线走了 ${behind}/${stages.length} 步`} title={text}>
+    {stages.map((x, i) => <i key={i} className={`is-${x.state} ${x.train && !stages[i - 1]?.train && i > 0 ? 'starts-train' : ''}`} />)}
+    <small>{behind}/{stages.length}</small>
+  </span>;
 }
 
 /** What to watch out for, the surprising ones first. */
