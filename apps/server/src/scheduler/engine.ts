@@ -1080,7 +1080,10 @@ done`, { timeoutMs: 5_000 });
     const current = this.db.getTask(task.id);
     if (!current || current.status === 'done' || ABOARD.has(current.status) || current.status === 'interrupted') return;
     const data = this.setTask(task.id, { status: 'frozen' });
-    for (const x of this.laneItems(data)) if (x.status !== 'done' && x.status !== 'ready') this.setItem(x.id, { status: 'blocked', note: detail.split('\n')[0].replace(/：$/, '').slice(0, 500) });
+    // Where there is a line for each requirement, each gets its own.
+    const lines = detail.split('\n');
+    const noteFor = (x: Item) => { const head = `#${x.number} ${x.title}：`; return lines.find((l) => l.startsWith(head))?.slice(head.length) ?? lines[0]; };
+    for (const x of this.laneItems(data)) if (x.status !== 'done' && x.status !== 'ready') this.setItem(x.id, { status: 'blocked', note: noteFor(x).replace(/：$/, '').slice(0, 500) });
     const blockedTaskIds = this.ctx.orchestrator.propagateDependencyBlock(task.id, task.project_id);
     this.ask('lane_blocked', `需要你处理：${data.title}`, { task: data }, {
       detail, pipelineId: this.pipelineOf(data).id, worktreePath: data.worktree_path, branchName: data.branch_name, blockedTaskIds, gateReport: data.gate_report, ...extra.payload,
@@ -1566,7 +1569,8 @@ done`, { timeoutMs: 5_000 });
   private migrate(): void {
     this.store.adoptIssues();
     for (const task of this.db.listTasks()) {
-      this.ensureItems(task);
+      // A lane without requirements was emptied by hand: they are in the pool, or in another lane by now.
+      if (task.block_index == null) this.ensureItems(task);
       if (task.block_index == null && task.worktree_path && ['interrupted', 'frozen'].includes(task.status)) {
         this.store.pinPipeline('tasks', task.id, this.pipelineOf(task));
         this.store.setLane(task.id, { batch_id: task.id, lane_key: 'A', block_index: Math.max(0, this.blocksOf(task).findIndex((x) => x.kind === 'develop')) });

@@ -10,6 +10,7 @@ import { LaneModelButton } from './LaneModel';
 import { AssistBar } from './PipelineAssist';
 import { entriesOfChat } from './ProgressPanel';
 import { Stages } from './Stages';
+import { SwitchPipeline } from './SwitchPipeline';
 
 const ROWS = 3;
 const FOLD_KEY = 'relay_flow_folded';
@@ -39,11 +40,13 @@ function Lane({ entries, folded, usual }: { entries: HomeEntry[]; folded: boolea
   return <div className={`flow-lane ${first.group === 'needs_you' ? 'is-stuck' : ''}`}>
     <button type="button" className="flow-now" title={entries.map(e => `#${e.item.number} ${e.item.title}`).join('\n')} onClick={() => openItem(first.item.id)}>
       <span className="item-no">{entries.map(e => `#${e.item.number}`).slice(0, 3).join(' ')}{entries.length > 3 && ' …'}</span>
-      {first.pipeline && first.pipeline !== usual && <span className="small" title="这一组单独选的流水线">{first.pipeline}</span>}
       <b className="cut">{stepText(first)}</b>
       {counting && !hold && <span className="small">{formatDuration(now - at!.started_at!)}</span>}
       {folded && <span className="small">第 {stages.indexOf(at ?? stages[0]) + 1}/{stages.length} 步</span>}
     </button>
+    {first.pipeline && first.item.task_id && (first.item.status === 'doing' && !first.needs_you.length
+      ? <SwitchPipeline taskIds={[first.item.task_id]} projectId={first.item.project_id} currentId={first.pipeline.id} primary={false} live={first.pipeline.name} onDone={() => void reloadHome()} />
+      : first.pipeline.name !== usual && <span className="small" title="这一组单独选的流水线">{first.pipeline.name}</span>)}
     {hold && <button type="button" className="btn tiny" onClick={async () => { try { await ignoreQuota(first.item.project_id); await reloadHome(); } catch (err) { showToast(errorText(err)); } }}>不等了，现在继续</button>}
     {!folded && <Stages stages={stages} small />}
   </div>;

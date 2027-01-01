@@ -169,7 +169,7 @@ export interface HomeEntry {
   /** Ready to go on, but held back because of the agent's quota. */
   hold?: QuotaHold | null;
   /** Name of the pipeline its lane goes through; it may have been chosen for this lane alone. */
-  pipeline?: string;
+  pipeline?: { id: string; name: string };
 }
 
 export interface QuotaHold {

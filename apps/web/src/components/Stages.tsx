@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Caution, Stage } from '@relay/shared';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration } from '../utils/format';
@@ -14,12 +15,24 @@ function hint(stage: Stage): string {
   ].filter(Boolean).join(' · ');
 }
 
+const BRIEF = 8;
+
+/** How many of a long row are shown at first: up to where it stands and a little beyond. */
+export function inBrief(stages: Stage[]): number {
+  if (stages.length <= BRIEF + 1) return stages.length;
+  const at = stages.reduce((last, x, i) => (x.state === 'todo' ? last : i), 0);
+  const shown = Math.max(BRIEF, at + 3);
+  return stages.length - shown <= 1 ? stages.length : shown;
+}
+
 /** The blocks of a pipeline in a row, each with how it went. One that kept a log can be opened. */
 export function Stages({ stages, small = false }: { stages: Stage[]; small?: boolean }) {
   const { openRun } = useRelay();
+  const [all, setAll] = useState(false);
   if (!stages.length) return null;
+  const shown = small && !all ? inBrief(stages) : stages.length;
   return <ol className={`stages ${small ? 'is-small' : ''}`}>
-    {stages.map((stage, i) => {
+    {stages.slice(0, shown).map((stage, i) => {
       const status = stage.state === 'todo' ? TODO : RUN_STATUS[stage.state];
       const body = <>
         <Icon name={status.icon} size={small ? 13 : 15} className={status.tone} />
@@ -32,6 +45,7 @@ export function Stages({ stages, small = false }: { stages: Stage[]; small?: boo
           : <span className="row" role="img" aria-label={hint(stage)}>{body}</span>}
       </li>;
     })}
+    {shown < stages.length && <li className="stage"><button type="button" title={stages.slice(shown).map(x => x.label).join(' → ')} onClick={() => setAll(true)}>后面还有 {stages.length - shown} 步</button></li>}
   </ol>;
 }
 

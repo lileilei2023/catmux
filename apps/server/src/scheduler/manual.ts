@@ -231,9 +231,37 @@ export function usablePipeline(e: FlowEngine, projectId: string, id: string): Pi
   return found;
 }
 
+/** A lane at work only changes what is still ahead of it: nothing is stopped or told anew. */
+function changeAhead(e: FlowEngine, task: Task, next: Pipeline): Task {
+  const old = e.pipelineOf(task); const at = task.block_index!;
+  const now = moving(e, task);
+  if (now) throw refuse(`现在不能换流水线：${now}`, 'CONFLICT');
+  if (old.id === next.id) throw refuse(`已经是「${next.name}」了`, 'SAME_PIPELINE');
+  const [from, to] = [enabled(old.lane), enabled(next.lane)];
+  const has = (list: typeof from, kind: string) => list.some((x) => x.kind === kind);
+  const passed = from.slice(0, at + 1).every((x, i) => to[i]?.kind === x.kind && (x.kind !== 'custom' || x.id === to[i].id) && (x.agent === 'codex') === (to[i].agent === 'codex'));
+  if (!passed || has(from, 'merge') !== has(to, 'merge') || has(from, 'open_pr') !== has(to, 'open_pr') || Boolean(enabled(old.train).length) !== Boolean(enabled(next.train).length)) {
+    throw refuse(`这条 lane 正在做，「${next.name}」前面的步骤或交付方式和现在不一样，不能中途换。先中断它，再换`, 'CONFLICT');
+  }
+  change(e, (c) => {
+    e.store.pinPipeline('tasks', task.id, next);
+    c.task(task.id, {});
+    for (const x of e.laneItems(task).filter(isOpen)) {
+      c.item(x.id, {});
+      e.store.addItemLog(x, { action: 'pipeline', note: '', detail: `从「${old.name}」换成「${next.name}」，接着往下走` });
+    }
+  });
+  e.note(task.session_id, `${nameOf(task)} 已从「${old.name}」换成「${next.name}」，正在做的不受影响，后面按新的步骤走。`);
+  return e.db.getTask(task.id)!;
+}
+
 /** A stopped lane starts over from developing, by the rules of another pipeline. What it has written stays. */
 export async function switchPipeline(ctx: RouteContext, taskId: string, pipelineId: string): Promise<{ task: Task; earlier: string[] }> {
   const { engine: e, db } = ctx;
+  const live = db.getTask(taskId);
+  if (live && LIVE.has(live.status) && live.block_index != null && !e.cards({ taskId }).length) {
+    return { task: changeAhead(e, live, usablePipeline(e, live.project_id, pipelineId)), earlier: [] };
+  }
   const look = () => {
     const task = db.getTask(taskId);
     if (!task) throw refuse('任务不存在', 'NOT_FOUND', 404);

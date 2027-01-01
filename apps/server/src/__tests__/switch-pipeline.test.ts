@@ -23,10 +23,11 @@ it('sends a stopped lane on by another pipeline, from developing, in the same wo
   use(quick.id);
   const chat = await w.begin([item('甲'), item('乙')]);
   const lane = w.lane('A');
-  expect((await swap(lane.id, daily.id)).json().error).toContain('没有停下');
   w.chat.say(chat, blocked(1, 2));
   const card = await w.wait(() => w.cards('lane_blocked')[0]);
   expect(card.payload.pipelineId).toBe(quick.id);
+  // Each requirement has its own reason, without the number and title in front.
+  expect(w.items().map((x) => x.note)).toEqual(Array(2).fill('本线程只准改说明文字，需改走日常'));
   // The chat has one line of it, and the rest to unfold.
   const said = w.db.listEvents(chat).filter((x) => x.payload.code === 'relay_flow').at(-1)!;
   expect(String(said.payload.message).length).toBeLessThan(100);
@@ -110,4 +111,35 @@ it('finds nothing where nothing was written, or only on main', async () => {
   w.git('add', '.'); w.git('commit', '-qm', '改 m\n\nRelay-Item: 1');
   const chat = await w.begin([item('甲')]);
   expect(w.chat.to(chat)[1]).not.toContain('以前已经有人写过');
+});
+
+it('does not make up a requirement for a lane that was emptied, when Relay starts again', async () => {
+  await start();
+  const chat = await w.begin([item('甲'), item('乙')]);
+  w.chat.say(chat, blocked(1, 2));
+  await w.wait(() => w.cards('lane_blocked')[0]);
+  for (const x of w.items()) expect((await w.post(`/api/items/${x.id}/release`)).statusCode).toBe(200);
+  await w.restart();
+  await w.handle.engine.recovering;
+  expect(w.items().map((x) => [x.number, x.status])).toEqual([[1, 'todo'], [2, 'todo']]);
+  expect(w.cards('lane_blocked')).toEqual([]);
+});
+
+it('changes what is ahead of a lane at work, without stopping it', async () => {
+  await start();
+  const long = make('严谨', '都要验', LANE, ['check', 'review', 'confirm', 'merge']); const quick = make('快修', '只跑相关的');
+  const alone = make('单独', 'x', ['prepare', 'develop', 'check'], []);
+  use(long.id);
+  const chat = await w.begin([item('甲')]);
+  const lane = w.lane('A');
+  expect((await swap(lane.id, alone.id)).statusCode).toBe(409);
+  expect((await swap(lane.id, quick.id)).statusCode).toBe(200);
+  expect((await swap(lane.id, quick.id)).statusCode).toBe(409);
+  expect(w.lane('A')).toMatchObject({ status: 'running', block_index: lane.block_index });
+  expect(w.chat.to(chat)).toHaveLength(2);
+  w.commit(lane, 'x.txt', 'x\n', 1);
+  w.chat.say(chat, report(done(1)));
+  // The train goes by the same one: nothing is reviewed.
+  await w.confirmed();
+  expect(w.blocks(w.train().id).map((x) => x.block)).not.toContain('review');
 });
