@@ -124,7 +124,7 @@ function isInsideRoot(realRoot: string, realTarget: string): boolean {
  * - Symlink escape (verifies every symlink target via `fs.realpathSync` stays inside `realpath(rootCwd)`)
  * - Sensitive files (`.env*`, private keys `*.pem`/`*.key`/`id_rsa*`, `.ssh`, `.git`, etc.)
  */
-function resolveFileSafe(rootCwd: string, relPath: string): { path: string; realTarget: string; size: number } {
+export function resolveFileSafe(rootCwd: string, relPath: string): { path: string; realTarget: string; size: number } {
   if (typeof relPath !== 'string' || relPath.length === 0 || relPath.length > 4096) {
     throw new Error('Invalid relative path');
   }

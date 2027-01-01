@@ -43,6 +43,7 @@ export {
   isProtectedName,
   isSafeRelativePath,
   readBytesSafe,
+  resolveFileSafe,
   readFileSafe,
   getGitChanges,
   getGitDiff,

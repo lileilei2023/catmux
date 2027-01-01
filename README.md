@@ -261,6 +261,10 @@ CATMUX_LIVE_HOST=<ssh 别名> npm run test:live   # 对真实设备的只读检�
 
 第三方前端文件（xterm.js、highlight.js）的许可证见 [`web/vendor/LICENSES.md`](web/vendor/LICENSES.md)。
 
+## Relay 对话产物
+
+每个对话有自己的 `RELAY_OUT`：本机位于 Relay 数据库旁的 `out/<会话 ID>/`，SSH 位于执行机的 `~/.relay/out/<会话 ID>/`（可通过服务端的 `RELAY_STATE_DIR` 改变远端基目录）。把供人查看的文件放在这里，Relay 会自动登记。归档保留文件和登记；删除对话撤销登记和预览权限，磁盘文件保留，需在该执行机上自行清理。
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。

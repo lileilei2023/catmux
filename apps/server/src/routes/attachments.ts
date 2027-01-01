@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { FastifyInstance } from 'fastify';
-import type { RemoteHost } from '@relay/shared';
+import { ATTACHMENT_MAX_BYTES, type RemoteHost } from '@relay/shared';
 import { buildSshBaseArgs, formatSshDestination, shellQuote } from '../runners/remote/ssh-control.js';
 import type { RouteContext } from './context.js';
 
@@ -47,7 +47,7 @@ export function registerAttachmentRoutes(app: FastifyInstance, ctx: RouteContext
       await writeFile(join(dir, basename(path)), bytes, { mode: 0o600 });
     } catch { /* a missing thumbnail must not fail the upload */ }
   };
-  const limit = 20 * 1024 * 1024;
+  const limit = ATTACHMENT_MAX_BYTES;
   app.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: limit },
     (_req, body, done) => done(null, body));
   app.post<{ Body: Buffer; Querystring: { name: string; host?: string } }>(

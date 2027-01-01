@@ -7,7 +7,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import type { CreateSessionResponse, NeedsYouItem, RollbackSessionResponse, Session, ToolStatus } from '@relay/shared';
+import { withOutputNote, type CreateSessionResponse, type NeedsYouItem, type RollbackSessionResponse, type Session, type ToolStatus } from '@relay/shared';
 import { createRelayApp, type RelayAppHandle } from '../app.js';
 import { HookRoute, loadHookToken } from '../runners/hook-route.js';
 import { createNativeCliObserverRunner } from '../runners/native/index.js';
@@ -33,7 +33,7 @@ const tmux = (...args: string[]) => {
 const sessions = () => tmux('list-sessions', '-F', '#{session_name}').split('\n').filter(Boolean);
 const clients = () => tmux('list-clients', '-F', '#{client_pid}').split('\n').filter(Boolean).map(Number);
 
-interface Entry { id: string; got?: string; toAgent?: string; stopped?: string; interrupted?: boolean; start?: string[]; tmux?: string | null; hook?: string; ms?: number; allowed?: boolean; chose?: number | null; keys?: string }
+interface Entry { id: string; got?: string; wireText?: string; relayOut?: string; toAgent?: string; stopped?: string; interrupted?: boolean; start?: string[]; tmux?: string | null; hook?: string; ms?: number; allowed?: boolean; chose?: number | null; keys?: string }
 const journal = (): Entry[] => {
   try {
     return fs.readFileSync(path.join(home, 'fake.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Entry);
@@ -153,6 +153,11 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
     const s = await newChat(long, remote);
     await until('first answer', () => chat(s.id).status === 'idle' && texts(s.id, 'assistant').length === 1);
     expect(got()).toEqual([long]);
+    expect(journal().find(e => e.got === long)?.wireText).toBe(withOutputNote(long));
+    const started = journal().find(e => e.start)!;
+    expect(started.relayOut).toMatch(new RegExp(`/out/${s.id}$`));
+    expect(started.start?.slice(started.start.indexOf('--add-dir'), started.start.indexOf('--add-dir') + 2))
+      .toEqual(['--add-dir', started.relayOut]);
     expect(journal().find((e) => e.start)?.tmux).toBeNull();
 
     await call('POST', `/api/sessions/${s.id}/messages`, { text: 'slow 1500 a' });

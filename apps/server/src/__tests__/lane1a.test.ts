@@ -77,6 +77,7 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         .sort();
       expect(tables).toEqual([
         'agent_limits',
+        'artifact_files',
         'artifacts',
         'departure_runs',
         'departures',
@@ -470,6 +471,7 @@ describe('Lane 1A: MockRunner E2E, NeedsYou Wakeup, Hooks, SSE, Diff, & File Tra
       payload: { text: '请帮我检查项目结构并更新 demo' },
     });
     expect(msgRes.statusCode).toBe(200);
+    fs.writeFileSync(path.join(tmpDir, 'relay-demo.md'), '# Demo deliverable');
 
     // Wait for assistant reply & idle status
     await waitFor(() => {
@@ -484,13 +486,14 @@ describe('Lane 1A: MockRunner E2E, NeedsYou Wakeup, Hooks, SSE, Diff, & File Tra
     expect(events.some((e) => e.parent_tool_use_id != null)).toBe(true);
     expect(events.some((e) => e.kind === 'assistant')).toBe(true);
 
-    // Artifacts emitted via 0-Token callback
+    // Artifacts discovered from actual output (code edits stay in diff)
     const artRes = await handle.app.inject({
       method: 'GET',
       url: `/api/sessions/${session.id}/artifacts`,
     });
     expect(artRes.statusCode).toBe(200);
     expect(artRes.json().artifacts.length).toBeGreaterThanOrEqual(1);
+    expect(artRes.json().artifacts.map((a: { path_or_ref: string }) => a.path_or_ref)).toEqual(['relay-demo.md']);
 
     // Session cache TTL upgraded to 1h via ephemeral1hTokens and high hit rate recorded
     const afterNormal = handle.db.getSession(session.id)!;

@@ -1262,6 +1262,7 @@ export class RelayDatabase {
     // Its lane chats stay where it was: under its own origin, or on top.
     this.db.prepare('UPDATE sessions SET origin_session_id = (SELECT origin_session_id FROM sessions WHERE id = ?) WHERE origin_session_id = ?').run(id, id);
     this.db.prepare('DELETE FROM events WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM artifact_files WHERE artifact_id IN (SELECT id FROM artifacts WHERE session_id = ?)').run(id);
     this.db.prepare('DELETE FROM artifacts WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM needs_you WHERE session_id = ?').run(id);
     this.db.prepare('DELETE FROM outbox WHERE session_id = ?').run(id);
@@ -1637,6 +1638,29 @@ export class RelayDatabase {
     return row ? mapArtifact(row) : null;
   }
 
+  /** Automatic file notices retain their identity across turns (and SSE updates). */
+  public recordFileArtifact(session: Session, ref: string, kind: 'file_create' | 'file_edit', meta: Record<string, unknown> = {}): Artifact {
+    const row = this.db.prepare(
+      "SELECT * FROM artifacts WHERE session_id = ? AND path_or_ref = ? AND kind IN ('doc','file_create','file_edit') ORDER BY id LIMIT 1",
+    ).get(session.id, ref) as RawRow | undefined;
+    if (!row) return this.createArtifact({ session_id: session.id, task_id: session.task_id, kind, path_or_ref: ref, meta });
+    const existing = mapArtifact(row);
+    this.db.prepare('UPDATE artifacts SET meta_json = ? WHERE id = ?')
+      .run(JSON.stringify({ ...existing.meta, ...meta, updated_at: Date.now() }), existing.id);
+    return this.getArtifact(existing.id)!;
+  }
+
+  public bindArtifactFile(artifact: Artifact, root: string, file: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO artifact_files (artifact_id, ref, root, file) VALUES (?, ?, ?, ?)')
+      .run(artifact.id, artifact.path_or_ref, root, file);
+  }
+
+  public artifactFile(sessionId: string, id: number): { root: string; file: string } | null {
+    return (this.db.prepare(
+      'SELECT f.root, f.file FROM artifact_files f JOIN artifacts a ON a.id = f.artifact_id AND a.path_or_ref = f.ref WHERE a.session_id = ? AND a.id = ?',
+    ).get(sessionId, id) as { root: string; file: string } | undefined) ?? null;
+  }
+
   public updateArtifact(
     id: number,
     patch: {
@@ -1648,6 +1672,7 @@ export class RelayDatabase {
     const existing = this.getArtifact(id);
     if (!existing) return null;
     const nextPath = patch.path_or_ref !== undefined ? patch.path_or_ref : existing.path_or_ref;
+    if (nextPath !== existing.path_or_ref) this.db.prepare('DELETE FROM artifact_files WHERE artifact_id = ?').run(id);
     const nextSummary = patch.summary !== undefined ? patch.summary : existing.summary;
     const nextMeta = patch.meta !== undefined ? { ...existing.meta, ...patch.meta } : existing.meta;
     this.db
@@ -1657,6 +1682,7 @@ export class RelayDatabase {
   }
 
   public deleteArtifact(id: number): boolean {
+    this.db.prepare('DELETE FROM artifact_files WHERE artifact_id = ?').run(id);
     const res = this.db.prepare('DELETE FROM artifacts WHERE id = ?').run(id);
     return Number(res.changes) > 0;
   }

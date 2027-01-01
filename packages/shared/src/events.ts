@@ -48,7 +48,16 @@ export interface ToolUseEventPayload {
   messageId?: string;
 }
 
+export interface TranscriptImage {
+  format: string;
+  /** Only between a transcript parser and the server; never sent in an API event. */
+  data?: string;
+  url?: string;
+  reason?: string;
+}
+
 export interface ToolResultEventPayload {
+  images?: TranscriptImage[];
   toolUseId: string;
   name?: string;
   content: string;
@@ -145,6 +154,8 @@ export type SseEnvelope =
   | { type: 'suggestion'; data: { sessionId: string; text: string | null } }
   | { type: 'tab'; data: ChatTab }
   | { type: 'tab_closed'; data: { id: string; sessionId: string } }
+  /** A chat's connection to its machine broke or came back. Only the state of now; nothing of it is kept. */
+  | { type: 'host_link'; data: { hostId: string; online: boolean } }
   | { type: 'heartbeat'; data: { ts: number } };
 
 /**

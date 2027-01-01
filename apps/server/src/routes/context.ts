@@ -1,5 +1,5 @@
 import { TerminalScreen } from './terminal-screen.js';
-import { messageKey, stripFlowNote } from '@relay/shared';
+import { fileReferences, mediaKind, messageKey, splitAttachments, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
 import type {
   AgentCli,
@@ -9,6 +9,7 @@ import type {
   NeedsYouResolution,
   NewArtifactNotice,
   NewNeedsYouRequest,
+  TranscriptImage,
   NormalizedEvent,
   RemoteHost,
   RunnerAdapter,
@@ -26,7 +27,8 @@ import { MockRunner } from '../runners/mock.js';
 import { describeRequest, isAsked, MenuWatcher } from '../runners/menu-watcher.js';
 import { SuggestionWatcher } from '../runners/suggestions.js';
 import { ToolChecker } from '../runners/tools.js';
-import { shellExec, type TmuxOptions } from '../runners/tmux.js';
+import { relayStateDir, shellExec, type TmuxOptions } from '../runners/tmux.js';
+import { plainExec } from '../runners/transcript-files.js';
 import { cutTranscript, isInterruptNote, promptKey, type CutResult } from '../runners/transcript-cut.js';
 import type { VerificationGateInput } from '../gate/index.js';
 import type { CommandRunner, GhExecFn } from '../git/index.js';
@@ -41,6 +43,10 @@ import type { FlowEngine } from '../scheduler/engine.js';
 import type { Intake } from '../scheduler/intake.js';
 import type { TaskOrchestrator } from '../scheduler/queue.js';
 import type { SseHub } from '../sse.js';
+import { changedDeliverables, snapshot, type Snapshot } from './turn-artifacts.js';
+import { registerReplyFiles } from './artifact-files.js';
+import { OutputFiles } from './output-files.js';
+import { keepTranscriptImages } from './transcript-images.js';
 
 /** Hooks and the transcript arrive on separate ways; a request this new is not settled by a turn's end. */
 const FRESH_REQUEST_MS = 3000;
@@ -87,11 +93,14 @@ export class RouteContext {
   /** User events whose transcript echo has been seen (or that came from it). */
   private readonly echoed = new Set<number>();
   private readonly startingSessions = new Map<string, Promise<void>>();
+  private readonly turnFiles = new Map<string, { cwd: string; before: Promise<Snapshot | null> }>();
+  private readonly finishingFiles = new Map<string, Promise<void>>();
 
   public readonly menus: MenuWatcher = new MenuWatcher(this);
   public readonly suggestions: SuggestionWatcher = new SuggestionWatcher(this);
   public readonly settings: SettingsStore;
   public readonly tabs: ChatTabs;
+  public readonly outputFiles: OutputFiles;
   /** What a chat was doing when a question came up; it goes back to that. */
   private readonly beforeAsk = new Map<string, SessionStatus>();
   /** Chats whose settings changed while their CLI ran with the old ones. */
@@ -126,6 +135,7 @@ export class RouteContext {
     gitRunner?: CommandRunner;
     claudeProjectsRoot?: string;
     tmux?: TmuxOptions;
+    stateDir?: string;
   }) {
     this.db = params.db;
     this.settings = new SettingsStore(params.db.db);
@@ -147,6 +157,7 @@ export class RouteContext {
     this.limits = new LimitsTracker(this);
     this.git = new GitStates(this);
     this.tabs = new ChatTabs(this, params.tmux);
+    this.outputFiles = new OutputFiles(this, params.stateDir ?? relayStateDir());
   }
 
   public attachScheduler(orchestrator: TaskOrchestrator, cronScheduler: CronScheduler, engine: FlowEngine): void {
@@ -205,6 +216,57 @@ export class RouteContext {
     return worktree ? { ...session, cwd: worktree } : session;
   }
 
+  private captureFiles(session: Session, cwd: string, before?: Snapshot) {
+    const host = session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null;
+    if (session.remote_host_id && !host) return Promise.resolve(null);
+    return snapshot(plainExec(host, { ...this.remoteSshOpts, connectTimeoutSec: this.remoteSshOpts?.connectTimeoutSec ?? 2 }), cwd, before).catch(() => null);
+  }
+
+  public async beginTurnFiles(session: Session): Promise<void> {
+    const finishing = this.finishingFiles.get(session.id);
+    if (finishing) await finishing;
+    if (this.isClosed || !this.db.getSession(session.id)) return;
+    const current = this.turnFiles.get(session.id);
+    if (current) { await current.before; return; }
+    const cwd = this.withWorkRoot(this.db.getSession(session.id) ?? session).cwd;
+    const before = this.captureFiles(session, cwd);
+    this.turnFiles.set(session.id, { cwd, before });
+    await before;
+  }
+
+  private finishTurnFiles(session: Session): void {
+    const turn = this.turnFiles.get(session.id);
+    if (!turn) return;
+    this.turnFiles.delete(session.id);
+    const work = (async () => {
+      const before = await turn.before;
+      if (!before || this.isClosed) return;
+      await this.recordTurnFiles(session, turn.cwd, before);
+    })().catch(() => {}).finally(() => this.finishingFiles.delete(session.id));
+    this.finishingFiles.set(session.id, work);
+  }
+
+  public async recordTurnFiles(session: Session, cwd: string, before: Snapshot): Promise<void> {
+    const after = await this.captureFiles(session, cwd, before);
+    const current = this.isClosed ? null : this.db.getSession(session.id);
+    if (!after || !current) return;
+    for (const file of changedDeliverables(before, after)) {
+      const artifact = this.db.recordFileArtifact(current, file, before.files.has(file) || after.committed.includes(file) ? 'file_edit' : 'file_create');
+      this.sse.broadcast({ type: 'artifact', data: artifact });
+    }
+  }
+
+  public waitForTurnFiles(id: string): Promise<void> | undefined {
+    return this.finishingFiles.get(id);
+  }
+
+  public observeMediaPaths(session: Session, payload: Record<string, unknown>): void {
+    const refs = Array.isArray(payload.files) ? payload.files.filter((x): x is string => typeof x === 'string') :
+      typeof payload.text === 'string' ? [...fileReferences(payload.text), ...splitAttachments(payload.text).files.map(f => f.path)] : [];
+    const absoluteMedia = refs.filter(file => (file.startsWith('/') || file.startsWith('~/')) && mediaKind(file));
+    if (absoluteMedia.length) void registerReplyFiles(this, session, [...new Set(absoluteMedia)]).catch(() => {});
+  }
+
   private startInput(session: Session, remoteHost: RemoteHost | null): StartSessionInput {
     return {
       sessionId: session.id,
@@ -237,7 +299,8 @@ export class RouteContext {
     const { runner, remoteHost } = resolved;
     const start = async () => {
       this.clearTerminalBuffer(session.id);
-      const { claudeSessionId } = await runner.start(this.startInput(session, remoteHost), this.createRunnerCallbacks(session));
+      const relayOut = await this.outputFiles.root(session, true);
+      const { claudeSessionId } = await runner.start({ ...this.startInput(session, remoteHost), relayOut }, this.createRunnerCallbacks(session));
       this.markSessionActive(session.id);
       if (claudeSessionId && claudeSessionId !== session.claude_session_id) {
         const updated = this.db.updateSession(session.id, { claude_session_id: claudeSessionId });
@@ -313,7 +376,8 @@ export class RouteContext {
       onStatus(status, detail);
     };
     try {
-      if (await runner.reattach(this.startInput(session, remoteHost), callbacks) === 'gone') this.markSessionInactive(session.id);
+      const relayOut = await this.outputFiles.root(session);
+      if (await runner.reattach({ ...this.startInput(session, remoteHost), relayOut }, callbacks) === 'gone') this.markSessionInactive(session.id);
     } catch {
       this.markSessionInactive(session.id);
       // Unknown is not gone: retry attachment without changing the task.
@@ -502,6 +566,7 @@ export class RouteContext {
     const resolved = this.resolveRunnerForSession(session);
     await this.ensureStarted(session, resolved);
     const lanes = Array.isArray(extra.lanes) ? extra.lanes.filter((id): id is string => typeof id === 'string') : [];
+    await this.beginTurnFiles(session);
     if (!this.db.getSession(session.id) || (lanes.length && !this.engine.ownsExecution(lanes))) throw new Error('任务已停止，消息未发送');
     const event = this.db.appendEvent({
       session_id: session.id, kind: 'user', payload: { text, relay: true, ...extra },
@@ -611,6 +676,13 @@ export class RouteContext {
         // Native observers report usage both as a delta and as a display event.
         // onUsage below persists and broadcasts the canonical record.
         if (session.runner_mode === 'native' && event.kind === 'usage') return;
+        // A state of now, shown at the device's name; in the chat it would only pile up.
+        if (event.payload?.code === 'cli_connection_lost' || event.payload?.code === 'cli_connection_restored') {
+          if (session.remote_host_id) {
+            this.sse.broadcast({ type: 'host_link', data: { hostId: session.remote_host_id, online: event.payload.code === 'cli_connection_restored' } });
+          }
+          return;
+        }
         // The question itself is on screen as a card with its options.
         if (event.payload?.code === 'cli_waiting_for_confirmation' &&
             this.db.listNeedsYou({ status: 'pending', sessionId }).length) return;
@@ -631,15 +703,24 @@ export class RouteContext {
             event = { ...event, payload: { ...event.payload, text: stripFlowNote(String(event.payload.text)) } };
           }
         }
+        const images = Array.isArray(event.payload.images) ? event.payload.images as TranscriptImage[] : [];
+        // Store binary payloads outside JSON events/SSE. Publish a small second
+        // update after materialization so a disk write never blocks turn handling.
         const saved = this.db.appendEvent({
           session_id: sessionId,
           kind: event.kind,
           parent_tool_use_id: event.parentToolUseId ?? null,
-          payload: event.payload,
+          payload: images.length ? { ...event.payload, images: images.map(({ format, reason }) => ({ format, reason })) } : event.payload,
           created_at: event.createdAt,
         });
         if (event.kind === 'user') this.echoed.add(saved.id);
         this.sse.broadcast({ type: 'event', data: saved });
+        if (images.length) void keepTranscriptImages(this.db.dbPath, sessionId, images).then(media => {
+          if (this.isClosed || !this.db.getEvent(saved.id)) return;
+          const updated = { ...saved, payload: { ...saved.payload, images: media } };
+          this.db.db.prepare('UPDATE events SET payload_json = ? WHERE id = ?').run(JSON.stringify(updated.payload), saved.id);
+          this.sse.broadcast({ type: 'event', data: updated });
+        }).catch(() => {});
         if (session.runner_mode === 'native') this.followClaude(session, saved);
         if (session.runner_mode === 'native' && event.kind === 'system' &&
             ['codex_turn_aborted', 'agy_turn_aborted', 'codex_turn_error', 'agy_turn_error'].includes(String(event.payload?.code))) {
@@ -650,6 +731,17 @@ export class RouteContext {
         // A slash command such as /compact ends with its output and without a Stop hook.
         if (session.runner_mode === 'native' && this.commandEnded(sessionId, saved)) callbacks.onStatus('idle', 'command_done');
         this.subagents.observe(sessionId, saved);
+        if (event.kind === 'assistant' && typeof event.payload.text === 'string') {
+          void registerReplyFiles(this, session, event.payload.text).catch(() => {});
+        }
+        if (event.kind === 'user') this.observeMediaPaths(session, event.payload);
+        if (event.kind === 'tool_result' && typeof event.payload.content === 'string') {
+          this.observeMediaPaths(session, { text: event.payload.content });
+        }
+        if (event.kind === 'tool_use') {
+          const input = event.payload.input as Record<string, unknown> | undefined;
+          this.observeMediaPaths(session, { files: [input?.file_path ?? input?.path] });
+        }
         if (event.kind === 'assistant' && !event.parentToolUseId && typeof event.payload.text === 'string') {
           this.flow.observe(sessionId, event.payload.text);
         }
@@ -712,6 +804,11 @@ export class RouteContext {
         // The hook can arrive when the next message is already on its way. The
         // transcript says for certain which turn ended.
         if (detail === 'claude_stop' && !this.turnIsOver(sessionId)) return;
+        if (status === 'running') void this.beginTurnFiles(session);
+        else if (status !== 'needs_you') {
+          this.finishTurnFiles(session);
+          if (this.outputFiles.known(session.id)) void this.outputFiles.scan(session);
+        }
         if (status === 'done' || status === 'error' || status === 'interrupted') {
           this.markSessionInactive(sessionId);
         }
@@ -751,6 +848,8 @@ export class RouteContext {
 
       onArtifact: (notice: NewArtifactNotice) => {
         if (this.isClosed || !this.db.getSession(sessionId)) return;
+        // File writes belong to the turn diff until a snapshot finds an actual deliverable.
+        if (notice.kind === 'file_create' || notice.kind === 'file_edit') return;
         const artifact = this.db.createArtifact({
           session_id: notice.sessionId || sessionId,
           task_id: notice.taskId ?? this.db.getSession(sessionId)?.task_id ?? null,

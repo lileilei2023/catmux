@@ -1,4 +1,5 @@
-import { splitAttachments, type MessageAttachment } from '@relay/shared';
+import { ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT, bareFileReferences, mediaKind, splitAttachments, type MessageAttachment } from '@relay/shared';
+import type { MarkdownFiles } from './MarkdownBlock';
 import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import { useRelay } from '../store/RelayContext';
 import { requestJson } from '../api/request';
@@ -38,8 +39,8 @@ export function useAttachments(key: string, busy: boolean, edit: (change: (text:
   const files = drafts[key] ?? [];
   function add(incoming: File[], at: number | null) {
     if (busy || !incoming.length) return;
-    if (incoming.length + files.length > 8 || incoming.some(f => f.size > 20 * 1024 * 1024)) {
-      return showToast('一次最多 8 个附件，每个不超过 20 MB');
+    if (incoming.length + files.length > ATTACHMENT_MAX_COUNT || incoming.some(f => f.size > ATTACHMENT_MAX_BYTES)) {
+      return showToast(`一次最多 ${ATTACHMENT_MAX_COUNT} 个附件，每个不超过 ${ATTACHMENT_MAX_BYTES / 1024 ** 2} MB`);
     }
     const next = [...files];
     for (const file of incoming) next.push({ file, label: label(next, file) });
@@ -129,7 +130,7 @@ function Picture({ file, onOpen }: { file: MessageAttachment; onOpen: () => void
 }
 
 /** A sent message with its pictures, each tied to its [图N] mark in the text. */
-export function MessageText({ text }: { text: string }) {
+export function MessageText({ text, media }: { text: string; media?: MarkdownFiles }) {
   const [open, setOpen] = useState<MessageAttachment | null>(null);
   useEffect(() => {
     if (!open) return;
@@ -138,16 +139,34 @@ export function MessageText({ text }: { text: string }) {
     return () => window.removeEventListener('keydown', close);
   }, [open]);
   const { body, files } = splitAttachments(text);
-  if (!files.length) return <>{text}</>;
+  const openAttachment = (file: MessageAttachment) => {
+    if (file.image) setOpen(file);
+    else if (mediaKind(file.path)) media?.link(file.path)?.();
+  };
+  const linkPaths = (value: string) => {
+    if (!media?.media) return value;
+    let at = 0;
+    const result: ReactNode[] = [];
+    for (const ref of bareFileReferences(value)) {
+      const link = mediaKind(ref.file) && media.link(ref.file);
+      if (!link) continue;
+      result.push(value.slice(at, ref.at), <Fragment key={ref.at}><button className="md-filelink" type="button" onClick={link}>{ref.label}</button>{media.media(ref.file)}</Fragment>);
+      at = ref.at + ref.label.length;
+    }
+    return [...result, value.slice(at)];
+  };
+  if (!files.length) return <>{linkPaths(text)}</>;
   const nodes: ReactNode[] = body.split(/(\[(?:图|附件)\d+\])/).map((part, i) => {
     const file = files.find(f => `[${f.label}]` === part);
     return file
-      ? <button key={i} type="button" className="msg-mark" onClick={() => file.image && setOpen(file)}>{file.label}</button>
-      : <Fragment key={i}>{part}</Fragment>;
+      ? <button key={i} type="button" className="msg-mark" onClick={() => openAttachment(file)}>{file.label}</button>
+      : <Fragment key={i}>{linkPaths(part)}</Fragment>;
   });
   return <>
     {nodes}
-    <span className="msg-files">{files.map(f => <Picture key={f.path} file={f} onOpen={() => setOpen(f)} />)}</span>
+    <span className="msg-files">{files.map(f => media?.media && !f.image && mediaKind(f.path)
+      ? <Fragment key={f.path}>{media.media(f.path)}</Fragment>
+      : <Picture key={f.path} file={f} onOpen={() => openAttachment(f)} />)}</span>
     {open && <span className="overlay" onClick={() => setOpen(null)}>
       <img className="msg-large" src={open.url} alt={open.label} />
     </span>}

@@ -19,6 +19,8 @@ import type {
 export interface StartSessionInput {
   sessionId: string;
   cwd: string;
+  /** Absolute path on the execution host; allocated by Relay, not agent input. */
+  relayOut?: string;
   remoteHost?: RemoteHost | null;
   agentCli?: AgentCli;
   model?: string | null;

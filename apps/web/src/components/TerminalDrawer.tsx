@@ -17,7 +17,9 @@ export function TerminalDrawer({ session }: { session: Session }) {
         <Icon name="Terminal" size={15} />
         <b>{label}</b>
         <span className="mono cut" title={session.cwd}>{session.cwd}</span>
-        <button type="button" className="btn tiny push" onClick={() => setTerminalOpen(true)}>展开终端</button>
+        {session.status === 'needs_you' && <span className="small" role="status">等待你的操作</span>}
+        <button type="button" className={`btn tiny push${session.status === 'needs_you' ? ' tint' : ''}`}
+          aria-expanded={false} onClick={() => setTerminalOpen(true)}>展开终端</button>
       </div>
     </div>
   );

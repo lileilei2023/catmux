@@ -71,6 +71,8 @@ it('distinguishes an external turn stop, an SSH reconnect, and CLI exits from a 
   ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_lost' } });
   expect(w.db.getTask(task.id)?.status).toBe('running');
   ssh.onEvent({ kind: 'system', payload: { code: 'cli_connection_restored' } });
+  // A passing state: the chat keeps no line of it.
+  expect(w.db.hasEventCode(chat, 'cli_connection_lost') || w.db.hasEventCode(chat, 'cli_connection_restored')).toBe(false);
   local.onEvent({ kind: 'system', payload: { code: 'codex_turn_aborted', message: 'stopped' } });
   expect((await home()).step).toContain('当前回合已中断');
   expect(w.db.getTask(task.id)?.status).toBe('interrupted');

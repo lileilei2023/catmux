@@ -5,7 +5,8 @@ export type LogBlock =
   | { kind: 'note'; text: string }
   /** What the subagent was told: first its task, then whatever was added later. */
   | { kind: 'task'; text: string; more: boolean; stray?: boolean }
-  | { kind: 'tool'; name: string; text: string; result: string | null }
+  | { kind: 'tool'; name: string; text: string; result: string | null; files?: string[]; images?: RunLogEntry['images'] }
+  | { kind: 'media'; images: NonNullable<RunLogEntry['images']> }
   | { kind: 'output'; text: string };
 
 // Colours and cursor moves of a terminal mean nothing in a page.
@@ -18,11 +19,15 @@ export function foldLog(entries: RunLogEntry[]): LogBlock[] {
   for (const entry of entries) {
     const text = entry.text.replace(ANSI, '');
     if (entry.kind === 'tool') {
-      const block = { kind: 'tool' as const, name: entry.name ?? '工具', text, result: null };
+      const block: Extract<LogBlock, { kind: 'tool' }> = { kind: 'tool', name: entry.name ?? '工具', text, result: null, ...(entry.files ? { files: entry.files } : {}) };
       waiting.push(block);
       out.push(block);
     } else if (entry.kind === 'result' && waiting.length) {
-      waiting.shift()!.result = text;
+      const tool = waiting.shift()!;
+      tool.result = text;
+      if (entry.images) tool.images = entry.images;
+    } else if (entry.images?.length) {
+      out.push({ kind: 'media', images: entry.images });
     } else if (entry.kind === 'text') {
       if (text.trim()) out.push({ kind: 'text', text });
     } else if (entry.kind === 'task') {

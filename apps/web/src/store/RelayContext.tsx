@@ -42,6 +42,7 @@ import type {
   UpdateSessionRequest,
   FlowMode,
 } from '@relay/shared';
+import { readTerminalPreference, saveTerminalPreference } from '../utils/terminal-preference';
 import { stepTo, type Detail } from '../utils/trail';
 import { apiClient, type FileScope, type SseConnectionState } from '../api/client';
 import { answerMenu as postMenuAnswer, getHome, getSuggestions, listSessionRuns } from '../api/flowApi';
@@ -261,7 +262,7 @@ interface RelayContextValue {
   createArtifact: (sessionId: string, req: CreateArtifactRequest) => Promise<Artifact | null>;
   updateArtifact: (artifactId: number, req: UpdateArtifactRequest) => Promise<Artifact | null>;
   deleteArtifact: (sessionId: string, artifactId: number) => Promise<boolean>;
-  openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main') => Promise<void>;
+  openFilePreview: (id: string, path: string, scope?: FileScope, root?: 'main', artifactId?: number) => Promise<void>;
 }
 
 const RelayContext = createContext<RelayContextValue | null>(null);
@@ -334,8 +335,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     () => typeof window !== 'undefined' && window.innerWidth <= 1060,
   );
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('files');
-  // The terminal stays shut until opened by hand, and only for the chat it was opened in.
-  const [terminalFor, setTerminalFor] = useState<string | null>(null);
+  const [, renderTerminalPreference] = useState(0);
+  const terminalChoices = useRef(new Map<string, boolean>());
 
   // Modals
   const [projectModalOpen, setProjectModalOpen] = useState(false);
@@ -468,7 +469,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
       setEventsBySession(prev => {
         const last = events.at(-1)?.id ?? 0;
         const newer = (prev[sessionId] ?? []).filter(e => e.id > last);
-        return { ...prev, [sessionId]: [...events, ...newer] };
+        // An SSE update may finish materializing an image while this history request is in flight.
+        const ready = new Map((prev[sessionId] ?? []).filter(e => e.kind === 'tool_result' && Array.isArray(e.payload.images)
+          && e.payload.images.some(image => image?.url)).map(e => [e.id, e]));
+        return { ...prev, [sessionId]: [...events.map(e => ready.get(e.id) ?? e), ...newer] };
       });
       setArtifactsBySession((prev) => ({ ...prev, [sessionId]: artifacts }));
       setDiffBySession((prev) => ({ ...prev, [sessionId]: diff }));
@@ -674,17 +678,17 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     };
   }, [activeProjectId]);
 
-  const terminalOpen = !!activeSessionId && terminalFor === activeSessionId;
-  const terminalOpenRef = useRef(terminalOpen);
-  terminalOpenRef.current = terminalOpen;
+  const terminalChoice = useCallback((id: string) => terminalChoices.current.get(id) ??
+    readTerminalPreference(window.localStorage, id), []);
+  const terminalOpen = !!activeSessionId && terminalChoice(activeSessionId);
   const setTerminalOpen = useCallback((v: boolean | ((p: boolean) => boolean), sessionId?: string) => {
-    const open = typeof v === 'function' ? v(terminalOpenRef.current) : v;
-    setTerminalFor(open ? sessionId ?? activeSessionIdRef.current : null);
-  }, []);
-  // Another chat starts with its terminal shut.
-  useEffect(() => {
-    setTerminalFor((f) => (f === activeSessionId ? f : null));
-  }, [activeSessionId]);
+    const id = sessionId ?? activeSessionIdRef.current;
+    if (!id) return;
+    const open = typeof v === 'function' ? v(terminalChoice(id)) : v;
+    terminalChoices.current.set(id, open);
+    saveTerminalPreference(window.localStorage, id, open);
+    renderTerminalPreference(n => n + 1);
+  }, [terminalChoice]);
 
   // Silent resync after SSE disconnect -> reconnect
   const prevSseStatusRef = useRef<SseConnectionState>(sseStatus);
@@ -744,7 +748,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
             const ev = env.data;
             setEventsBySession((prev) => {
               const list = prev[ev.session_id] ?? [];
-              if (list.some((x) => x.id === ev.id)) return prev;
+              if (list.some((x) => x.id === ev.id)) {
+                if (ev.kind !== 'tool_result' || !Array.isArray(ev.payload.images)) return prev;
+                return { ...prev, [ev.session_id]: list.map(x => x.id === ev.id ? ev : x) };
+              }
               return { ...prev, [ev.session_id]: [...list, ev] };
             });
             break;
@@ -809,6 +816,13 @@ export function RelayProvider({ children }: { children: ReactNode }) {
                 : undefined;
               return sameProject?.id ?? null;
             });
+            break;
+          }
+          case 'host_link': {
+            const { hostId, online } = env.data;
+            setRemoteHosts(prev => prev.map(h => h.id !== hostId ? h : online
+              ? { ...h, status: 'online', last_seen_at: Date.now(), last_error: null }
+              : { ...h, status: 'offline', last_error: '正在自动重连。对话仍在这台设备上继续，新消息会在连上后送达。' }));
             break;
           }
           case 'run':
@@ -1525,9 +1539,10 @@ export function RelayProvider({ children }: { children: ReactNode }) {
   );
 
   const openFilePreview = useCallback(
-    async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main') => {
+    async (id: string, path: string, scope: FileScope = 'sessions', root?: 'main', artifactId?: number) => {
       try {
-        setFilePreview({ ...await apiClient.readFile(scope, id, path, root), scope, id });
+        const file = artifactId === undefined ? await apiClient.readFile(scope, id, path, root) : await apiClient.readArtifactFile(id, artifactId);
+        setFilePreview({ ...file, scope, id });
       } catch (err) {
         showToast(`读取文件失败：${err instanceof Error ? err.message : String(err)}`);
       }

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, truncateSync, openSync, writeSync, closeSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -91,6 +91,33 @@ describe.each([['on this machine', false], ['over SSH', true]])('raw files %s', 
     expect((await get(`${base}/raw/work/site`)).statusCode).toBe(remote ? 404 : 400);
     expect((await get(`${base}/raw/other/README.md`)).statusCode).toBe(404);
   });
+
+  it('streams and seeks past the old 10 MB cap; states exact file errors', async () => {
+    const big = join(home, 'main', 'movie.webm');
+    const size = 12 * 1024 * 1024;
+    writeFileSync(big, 'header');
+    truncateSync(big, size);
+    const fd = openSync(big, 'r+');
+    writeSync(fd, Buffer.from('TAIL'), 0, 4, size - 4);
+    closeSync(fd);
+    const info = await file('movie.webm');
+    expect(info.statusCode).toBe(200);
+    const raw = info.json().raw_url;
+    const headers = await handle.app.inject({ method: 'HEAD', url: raw });
+    expect(headers.headers).toMatchObject({ 'content-length': String(size), 'accept-ranges': 'bytes' });
+    const tail = await get(raw, { range: 'bytes=-4' });
+    expect([tail.statusCode, tail.body, tail.headers['content-range']]).toEqual([206, 'TAIL', `bytes ${size - 4}-${size - 1}/${size}`]);
+    const first = await get(raw + '?download=1', { range: 'bytes=0-5' });
+    expect([first.statusCode, first.body, first.headers['content-disposition']]).toEqual([206, 'header', "attachment; filename*=UTF-8''movie.webm"]);
+    expect((await get(raw, { range: 'bytes=' + size + '-' })).statusCode).toBe(416);
+    expect((await file('big.png')).statusCode).toBe(413);
+    writeFileSync(join(home, 'main', 'manual.pdf'), '%PDF-1.7');
+    const pdf = (await file('manual.pdf')).json().raw_url;
+    expect((await get(pdf, { range: 'bytes=0-3' })).body).toBe('%PDF');
+    writeFileSync(join(home, 'main', 'sound.wav'), 'RIFFtest');
+    const audio = (await file('sound.wav')).json().raw_url;
+    expect((await get(audio)).headers['content-type']).toBe('audio/wav');
+  });
 });
 
 it('keeps a page away from the API, and lets it load module scripts, styles and fonts', async () => {
@@ -123,4 +150,110 @@ it('stays in the checkout a file was opened from', async () => {
   expect((await get(near.raw_url)).body).toBe('# lane');
   expect((await get(far.raw_url)).body).toBe('# main');
   expect((await file('path=site/index.html&root=main')).content).toBe('<h1>main</h1>');
+});
+
+it.each([false, true])('grants an external reply artifact only to its session and serves sandboxed assets (SSH=%s)', async (remote) => {
+  const host = remote ? handle.db.createRemoteHost({ name: 'h', host: 'example.test', username: 'u' }) : null;
+  const project = handle.db.createProject({ name: 'p', cwd: join(home, 'main'), remote_host_id: host?.id });
+  const session = () => handle.db.createSession({ project_id: project.id, runner_mode: 'native', title: 't', cwd: project.cwd, remote_host_id: host?.id });
+  const chat = session();
+  const other = session();
+  const base = '/api/sessions/' + chat.id;
+  const external = join(home, 'lane/site/index.html');
+  const callbacks = handle.engine.ctx.createRunnerCallbacks(chat);
+  callbacks.onEvent({ kind: 'assistant', payload: { text: '[结果](<' + external + '>)\n' + join(home, 'outside.html') + '\n' + join(home, 'nonexistent.pdf') } });
+  let items = handle.db.listArtifacts(chat.id);
+  for (let i = 0; i < 50 && items.length < 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+    items = handle.db.listArtifacts(chat.id);
+  }
+  expect(items.map(a => a.path_or_ref).sort()).toEqual([external, join(home, 'outside.html')].sort());
+  const artifact = items.find(a => a.path_or_ref === external)!;
+  const raw = base + '/raw/artifact-' + artifact.id + '/';
+  expect((await get(base + '/artifact-file/' + artifact.id)).json()).toMatchObject({ raw_url: raw + 'index.html' });
+  expect((await get(raw + 'index.html')).headers['content-security-policy']).toContain('sandbox allow-scripts');
+  expect((await get(raw + 'style.css')).headers['content-type']).toContain('text/css');
+  expect((await get(raw + 'app.js', { origin: 'null', 'sec-fetch-dest': 'script' })).statusCode).toBe(200);
+  expect((await get(raw + 'assets/a%20b%231.png')).rawPayload).toEqual(PNG);
+  expect((await get(raw + '..%2f..%2foutside.html')).statusCode).toBe(404);
+  expect((await get('/api/sessions/' + other.id + '/artifact-file/' + artifact.id)).statusCode).toBe(404);
+  expect((await get(base + '/file?path=' + encodeURIComponent(external))).statusCode).toBe(403);
+  const manual = await handle.app.inject({ method: 'POST', url: base + '/artifacts', payload: { kind: 'doc', path_or_ref: external, meta: { preview_ref: external } } });
+  expect((await get(base + '/artifact-file/' + manual.json().id)).statusCode).toBe(404);
+  await handle.app.inject({ method: 'PATCH', url: '/api/artifacts/' + artifact.id, payload: { path_or_ref: join(home, 'private.html') } });
+  expect((await get(raw + 'index.html')).statusCode).toBe(404);
+});
+
+it('sends small image references instead of base64 in chat and subagent logs', async () => {
+  const project = handle.db.createProject({ name: 'p', cwd: join(home, 'main') });
+  const session = handle.db.createSession({ project_id: project.id, runner_mode: 'native', title: 't', cwd: project.cwd });
+  const content = [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG.toString('base64') } }];
+  const { ClaudeTranscriptParser } = await import('../runners/transcript-parser.js');
+  const parser = new ClaudeTranscriptParser({ sessionId: session.id }, handle.engine.ctx.createRunnerCallbacks(session));
+  const record = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'read', content }] } });
+  parser.parseLine(record);
+  let imageUrl: string | undefined;
+  for (let i = 0; i < 30 && !imageUrl; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const result = handle.db.listEvents(session.id).find(event => event.kind === 'tool_result');
+    expect(JSON.stringify(result)).not.toContain(PNG.toString('base64'));
+    imageUrl = (result?.payload.images as { url?: string }[] | undefined)?.[0]?.url;
+  }
+  expect(imageUrl).toBeTruthy();
+  expect((await get(imageUrl!)).rawPayload).toEqual(PNG);
+  expect((await get(imageUrl!.replace(session.id, 'other'))).statusCode).toBe(404);
+  const log = join(home, 'agent.jsonl');
+  writeFileSync(log, record + '\n');
+  const run = handle.engine.createRun({ project_id: project.id, session_id: session.id, title: 'read', status: 'passed', kind: 'subagent', log_ref: log });
+  const progress = (await get('/api/runs/' + run.id + '/log')).json().entries;
+  expect(progress[0].images).toEqual([{ format: 'png', url: imageUrl }]);
+});
+
+it.each([false, true])('opens only external media recorded by the conversation (SSH=%s)', async (remote) => {
+  const host = remote ? handle.db.createRemoteHost({ name: 'h', host: 'example.test', username: 'u' }) : null;
+  const project = handle.db.createProject({ name: 'p', cwd: join(home, 'main'), remote_host_id: host?.id });
+  const session = handle.db.createSession({ project_id: project.id, runner_mode: 'native', title: 't', cwd: project.cwd, remote_host_id: host?.id });
+  const base = '/api/sessions/' + session.id;
+  const seen = join(home, 'seen.mov');
+  const unseen = join(home, 'unseen.mov');
+  writeFileSync(seen, 'first frame');
+  writeFileSync(unseen, 'CONFIDENTIAL');
+  expect((await get(base + '/file?path=' + encodeURIComponent(seen))).statusCode).toBe(403);
+  handle.engine.ctx.createRunnerCallbacks(session).onEvent({ kind: 'user', payload: { text: `@${seen}` } });
+  let item = handle.db.listArtifacts(session.id).find(a => a.path_or_ref === seen);
+  for (let i = 0; !item && i < 30; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+    item = handle.db.listArtifacts(session.id).find(a => a.path_or_ref === seen);
+  }
+  expect(item).toBeDefined();
+  const raw = (await get(base + '/artifact-file/' + item!.id)).json().raw_url;
+  const range = await get(raw, { range: 'bytes=6-' });
+  expect([range.statusCode, range.body, range.headers['content-type']]).toEqual([206, 'frame', 'video/quicktime']);
+  expect((await get(raw.replace('seen.mov', 'unseen.mov'))).statusCode).toBe(404);
+  unlinkSync(seen);
+  expect((await get(raw)).statusCode).toBe(404);
+});
+
+it('streams through the spawned SSH pipe, rather than the buffered test transport', async () => {
+  const fakeSsh = join(home, 'ssh');
+  writeFileSync(fakeSsh, '#!/bin/sh\nfor last do :; done\nexec /bin/sh -c "$last"\n', { mode: 0o700 });
+  const app = await createRelayApp({ dbPath: join(home, 'other.sqlite'), seedDefaultProject: false, startCron: false,
+    autoRegisterApiSdk: false, remoteSshOpts: { sshBinary: fakeSsh, controlDir: join(home, 'pipe-ctl') } });
+  try {
+    const host = app.db.createRemoteHost({ name: 'h', host: 'example.test', username: 'u' });
+    const dir = join(home, 'main');
+    const project = app.db.createProject({ name: 'p', cwd: dir, remote_host_id: host.id });
+    const movie = join(dir, 'large.mp4');
+    writeFileSync(movie, 'initial bytes');
+    truncateSync(movie, 14 * 1024 * 1024);
+    const fd = openSync(movie, 'r+');
+    writeSync(fd, 'last', 14 * 1024 * 1024 - 4);
+    closeSync(fd);
+    const url = `/api/projects/${project.id}/raw/work/large.mp4`;
+    const [head, tail] = await Promise.all([
+      app.app.inject({ url, headers: { range: 'bytes=0-6' } }),
+      app.app.inject({ url, headers: { range: 'bytes=-4' } }),
+    ]);
+    expect([head.statusCode, head.body, tail.statusCode, tail.body]).toEqual([206, 'initial', 206, 'last']);
+  } finally { await app.close(); }
 });

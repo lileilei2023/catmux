@@ -11,3 +11,4 @@ export * from './train-manual.js';
 export * from './grouping.js';
 export * from './cache-rate.js';
 export * from './chat-tree.js';
+export * from './file-references.js';

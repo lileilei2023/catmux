@@ -185,12 +185,12 @@ it('opens a new chat for a lane whose own is gone, or changes nothing when that 
   expect(w.cards('lane_blocked')).toHaveLength(1);
 
   // While the chat is being opened nothing else gets in between.
-  let go = () => {};
+  let go: (() => void) | undefined;
   w.chat.start = async (input, cb) => { await new Promise<void>((r) => { go = r; }); return real(input, cb); };
   const first = act(1, 'handover', { note: '接着做' });
-  await w.wait(() => w.handle.engine.handing.size && w.lane('A').session_id);
+  await w.wait(() => w.handle.engine.handing.size && w.lane('A').session_id && go);
   for (const [what, body] of [['handover', {}], ['release', {}], ['complete', { note: 'x' }]] as const) await refuses(1, what, body, 409, '正在换对话接手');
-  go();
+  go!();
   const res = await first;
   expect(res.statusCode).toBe(200);
   const next = res.json().session_id;

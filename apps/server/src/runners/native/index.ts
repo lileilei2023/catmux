@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import { withOutputNote } from '@relay/shared';
 import {
   normalizePermissionModeForAgent,
   type AgentCli,
@@ -72,6 +73,7 @@ export interface NativeCliObserverRunnerOptions extends NativeAgentBinaries {
 }
 
 interface ManagedNativeSession {
+  relayOut?: string;
   sessionId: string;
   agentCli: AgentCli;
   claudeSessionId: string;
@@ -199,6 +201,7 @@ export function buildNativeAgentInvocation(
     if (input.fastMode === true) {
       args.push('-c', 'service_tier="fast"');
     }
+    if (input.relayOut) args.push('--add-dir', input.relayOut);
     args.push(...resolveNativePermissionArgs('codex', input.permissionMode));
     return {
       agentCli,
@@ -243,6 +246,7 @@ export function buildNativeAgentInvocation(
   if (effort) {
     args.push('--effort', effort);
   }
+  if (input.relayOut) args.push('--add-dir', input.relayOut);
   args.push(...resolveNativePermissionArgs('claude', input.permissionMode));
   return {
     agentCli: 'claude',
@@ -292,7 +296,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
     if (statusLine && !this.options.tmux) await installStatusLine(this.options.env);
     managed.link.start({
       cwd: input.cwd, command: this.shellCommand(input, managed), prepare: statusLine ? STATUS_LINE_INSTALL : undefined,
-    }, input.prompt);
+    }, input.relayOut && input.prompt && (managed.agentCli === 'claude' || managed.agentCli === 'codex') ? withOutputNote(input.prompt) : input.prompt);
     managed.observer?.start();
     managed.codex?.start();
     cb.onStatus(input.prompt ? 'running' : 'idle');
@@ -322,7 +326,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
   private shellCommand(input: StartSessionInput, managed: ManagedNativeSession): string {
     const line = (next: StartSessionInput) => {
       const { command, args } = this.invocation(next, managed.claudeSessionId, managed.callbacks);
-      return `cd ${shellQuote(input.cwd)} && exec ${[command, ...args].map(shellQuote).join(' ')}`;
+      return `cd ${shellQuote(input.cwd)} && ${input.relayOut ? `export RELAY_OUT=${shellQuote(input.relayOut)} && ` : ''}exec ${[command, ...args].map(shellQuote).join(' ')}`;
     };
     return managed.agentCli === 'claude' && input.claudeSessionId && !input.forkFromClaudeSessionId
       ? claudeResumeCommand(input.claudeSessionId, line(input), line({ ...input, claudeSessionId: undefined }), this.options.claudeProjectsRoot)
@@ -388,6 +392,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
       : null;
 
     const managed: ManagedNativeSession = {
+      relayOut: input.relayOut,
       sessionId: input.sessionId,
       agentCli,
       claudeSessionId,
@@ -410,7 +415,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
             cwd: script === null ? input.cwd : os.homedir(),
             ...size,
             pythonBinary: this.options.pythonBinary,
-            env: { ...this.options.env, ...(script === null ? {} : { TERM: 'xterm-256color' }) },
+            env: { ...this.options.env, ...(input.relayOut ? { RELAY_OUT: input.relayOut } : {}), ...(script === null ? {} : { TERM: 'xterm-256color' }) },
           });
         },
         callbacks: cb,
@@ -447,7 +452,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
 
   async sendMessage(sessionId: string, text: string): Promise<void> {
     const managed = this.requireSession(sessionId);
-    managed.link.send(text);
+    managed.link.send(managed.relayOut && (managed.agentCli === 'claude' || managed.agentCli === 'codex') ? withOutputNote(text) : text);
     managed.sent.push(text);
     managed.callbacks.onStatus('running');
   }

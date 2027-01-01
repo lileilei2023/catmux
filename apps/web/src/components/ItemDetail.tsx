@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { BLOCK_INFO, splitAttachments, type Artifact, type GateReport, type ItemAction, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
+import { BLOCK_INFO, mediaKind, splitAttachments, type Artifact, type GateReport, type ItemAction, type ItemDetail as Detail, type ItemUsage, type PullRequest } from '@relay/shared';
 import { completeItem, fixPullRequest, getItem, getPullRequest, handOverItem, markItemSeen, releaseItem, syncPullRequest, updateItem } from '../api/flowApi';
 import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -15,6 +15,7 @@ import { ITEM_STATUS, ItemStatusIcon } from './ItemRow';
 import { IssueText } from './Pool';
 import { NeedCard, StuckLane } from './NeedCard';
 import { MarkdownLine } from './MarkdownBlock';
+import { MediaCard } from './MediaCard';
 import { statusForRun, RunMeta, agentText, runTitle } from './RunView';
 import { needScope } from '../utils/home';
 
@@ -100,12 +101,18 @@ function ArtifactRow({ art }: { art: Artifact }) {
   const { openFilePreview } = useRelay();
   const [large, setLarge] = useState(false);
   const name = basename(art.path_or_ref);
+  const artifact = art.meta.preview_ref === art.path_or_ref ? art.id : undefined;
+  const preview = () => void openFilePreview(art.session_id, art.path_or_ref, 'sessions', undefined, artifact);
+  if (mediaKind(name) && !splitAttachments(art.path_or_ref).files[0]?.url) return <li className="product">
+    <MediaCard session={art.session_id} file={art.path_or_ref} artifact={artifact} />
+    {art.summary && <small>{art.summary}</small>}
+  </li>;
   if (IMAGE.test(name)) {
     const url = splitAttachments(art.path_or_ref).files[0]?.url;
     return <li className="product">
       <button type="button" className="product-main" onClick={() => {
         if (url) setLarge(true);
-        else void openFilePreview(art.session_id, art.path_or_ref);
+        else preview();
       }}>
         {url ? <img src={url} alt="" loading="lazy" /> : <Icon name="Image" size={16} className="blue" />}
         <span className="cut">{art.summary || name}</span>
@@ -113,7 +120,7 @@ function ArtifactRow({ art }: { art: Artifact }) {
       {large && url && <Overlay title={name} onClose={() => setLarge(false)}><img className="msg-large" src={url} alt={art.summary || name} /></Overlay>}
     </li>;
   }
-  return <li className="product"><button type="button" className="product-main" onClick={() => void openFilePreview(art.session_id, art.path_or_ref)}>
+  return <li className="product"><button type="button" className="product-main" onClick={preview}>
     <Icon name="FileText" size={16} className="blue" /><span className="cut">{name}</span>
     {art.summary && <span className="small cut">{art.summary}</span>}
   </button></li>;

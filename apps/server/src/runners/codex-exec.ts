@@ -17,6 +17,7 @@ export interface CodexJob {
   resumeThread?: string;
   /** Left to the user's own Codex settings when absent. */
   effort?: 'low' | 'medium' | 'high';
+  relayOut?: string;
 }
 
 export interface CodexState {
@@ -39,12 +40,13 @@ export function codexCommand(o: CodexJob): string {
   if (o.resumeThread && !/^[\w-]+$/.test(o.resumeThread)) throw new Error('Invalid Codex thread id');
   // `resume` takes no --sandbox, only the setting behind it, and uses the folder it is started in.
   const effort = o.effort ? ` -c model_reasoning_effort=${o.effort}` : '';
+  const output = o.relayOut && o.sandbox === 'workspace-write' ? ` --add-dir ${shellQuote(o.relayOut)}` : '';
   const run = o.resumeThread
-    ? `codex exec resume --json${effort} --skip-git-repo-check -c ${shellQuote(`sandbox_mode="${o.sandbox}"`)} ${o.resumeThread} -`
-    : `codex exec --json${effort} -s ${o.sandbox} --skip-git-repo-check -C ${shellQuote(o.cwd)} -`;
+    ? `codex exec${output} resume --json${effort} --skip-git-repo-check -c ${shellQuote(`sandbox_mode="${o.sandbox}"`)} ${o.resumeThread} -`
+    : `codex exec --json${effort} -s ${o.sandbox}${output} --skip-git-repo-check -C ${shellQuote(o.cwd)} -`;
   // The size of the thread's record before and after marks which requests in it are this job's.
   const thread = o.resumeThread ?? `$(sed -n 's/^{"type":"thread.started","thread_id":"\\([A-Za-z0-9-]*\\)".*/\\1/p' "$HOME/.relay/jobs/${o.id}/out.log" | head -n 1)`;
-  return `mark() { printf '{"type":"relay.%s","bytes":%s}\\n' "$1" "$(($(find "\${CODEX_HOME:-$HOME/.codex}/sessions" -name "rollout-*-$2.jsonl" -exec cat {} + 2>/dev/null | wc -c)))"; }
+  return `${o.relayOut ? `export RELAY_OUT=${shellQuote(o.relayOut)}\n` : ''}mark() { printf '{"type":"relay.%s","bytes":%s}\\n' "$1" "$(($(find "\${CODEX_HOME:-$HOME/.codex}/sessions" -name "rollout-*-$2.jsonl" -exec cat {} + 2>/dev/null | wc -c)))"; }
 ${o.resumeThread ? `mark start ${thread}\n` : ''}${run}
 code=$?; mark end "${thread}"; exit $code`;
 }

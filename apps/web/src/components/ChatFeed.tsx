@@ -12,6 +12,7 @@ import type {
   ToolUseEventPayload,
   UserEventPayload,
 } from '@relay/shared';
+import { fileReferences, mediaKind } from '@relay/shared';
 import { FileTypeBadge, Icon } from './Icon';
 import { AGENT_META, AgentIcon } from './ModelEffortPicker';
 import { NeedCard } from './NeedCard';
@@ -21,6 +22,8 @@ import { useFork, useRollback } from './useChatActions';
 import { departs } from '../utils/home';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
+import { useChatFiles } from './ChatFiles';
+import { MediaCard } from './MediaCard';
 import { ContextMenu, useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { useRelay } from '../store/RelayContext';
 import { MessageText } from './Attachments';
@@ -33,6 +36,9 @@ interface ChatFeedProps {
   events: SessionEvent[];
   pendingNeedsYou: NeedsYouItem[];
 }
+
+/** Older chats hold these; the device's name in the status bar says it now. */
+const isLinkNotice = (ev: SessionEvent) => ev.kind === 'system' && (ev.payload.code === 'cli_connection_lost' || ev.payload.code === 'cli_connection_restored');
 
 /** A transcript may be discovered before (or without) its parent tool event. */
 export function orphanAgents(events: SessionEvent[], childIds: Iterable<string>, runs: Iterable<Run>): string[] {
@@ -140,7 +146,7 @@ function EditCodePreview({
 }
 
 /** Everything between two pieces of text on one line; open it for the single steps. */
-function StepGroup({ steps, results, live, children }: { steps: SessionEvent[]; results: Results; live: boolean; children: React.ReactNode }) {
+function StepGroup({ steps, results, live, media, children }: { steps: SessionEvent[]; results: Results; live: boolean; media: React.ReactNode[]; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const { text, failed, current } = summarizeSteps(steps, results);
   const now = live && current ? (current.payload as Partial<ToolUseEventPayload>) : null;
@@ -154,6 +160,7 @@ function StepGroup({ steps, results, live, children }: { steps: SessionEvent[]; 
         <Icon name="ChevronRight" size={14} className="chev dim" />
       </button>
       {open && <div className="stepgroup-body">{children}</div>}
+      {!open && media.length > 0 && <div className="msg-files">{media}</div>}
     </div>
   );
 }
@@ -176,6 +183,7 @@ function MessageActions({ at, onCopy, onFork, onRedo, busy }: {
 }
 
 export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
+  const files = useChatFiles(session.id);
   const {
     showToast,
     openFilePreview,
@@ -230,6 +238,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             toolUseId: p.toolUseId,
             name: p.name,
             content: String(p.content ?? ''),
+            images: p.images,
             isError: Boolean(p.isError),
           });
           continue;
@@ -301,7 +310,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     return ev.kind === 'tool_use' && (tu.name === 'Agent' || tu.name === 'Task' ||
       childrenByParentId.has(tu.toolUseId ?? '') || runByTool.get(tu.toolUseId ?? '')?.kind === 'subagent');
   };
-  const blocks = joinSubagents(groupSteps(topEvents.filter(ev => !historical.has(ev.id)), isSubagent), isSubagent);
+  const blocks = joinSubagents(groupSteps(topEvents.filter(ev => !historical.has(ev.id) && !isLinkNotice(ev)), isSubagent), isSubagent);
 
   // Coming from a requirement or a subtask: show the place it is about, not the end of the chat.
   useEffect(() => {
@@ -342,6 +351,19 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
         )}
       </div>
     ) : null;
+  };
+
+  const toolMedia = (ev: SessionEvent) => {
+    if (ev.kind !== 'tool_use') return null;
+    const { input, toolUseId } = ev.payload as Partial<ToolUseEventPayload>;
+    const target = input?.file_path ?? input?.path;
+    const file = typeof target === 'string' && mediaKind(target) ? target : null;
+    const result = toolUseId ? resultByToolId.get(toolUseId) : undefined;
+    const images = result?.images;
+    if (images && images.length) return <span key={ev.id} className="msg-files">{images.map((image, i) => <MediaCard key={i} session={session.id}
+      file={file?.split('/').at(-1) || `图片 ${i + 1}.${image.format}`} image={image} />)}</span>;
+    const refs = new Set([...(file ? [file] : []), ...(result?.content ? fileReferences(result.content.slice(0, 8000)).filter(mediaKind) : [])]);
+    return refs.size && files?.media ? <span key={ev.id} className="msg-files">{[...refs].slice(0, 8).map(files.media)}</span> : null;
   };
 
   const renderEvent = (ev: SessionEvent) => {
@@ -392,7 +414,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
         >
           {p.relay
             ? <details><summary>Relay 自动发送：{text.split('\n')[0]}</summary>{text}</details>
-            : <MessageText text={text} />}
+            : <MessageText text={text} media={files} />}
           {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>已附带需求拆解说明</summary>{flowNote(p.flow, agentCli)}</details>}
         </div>
         {strays.has(ev.id) && <StrayNote part={strays.get(ev.id)!} />}
@@ -471,7 +493,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               openMenu(e, items);
             }}
           >
-            <MarkdownBlock text={mdText} onCopy={showToast} />
+            <MarkdownBlock text={mdText} onCopy={showToast} files={files} />
           </div>
           {turnEnds.has(ev.id) && <MessageActions at={ev.created_at}
             onCopy={() => void copyMessage(mdText)} onFork={() => void handleForkFromEvent(ev.id)} />}
@@ -593,6 +615,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
                 )}
               </div>
             </details>
+            {toolMedia(ev)}
             {isFileEdit && (
               <EditCodePreview
                 name={tu.name}
@@ -739,6 +762,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
               <div key={`steps-${block[0].id}`} data-ev={block[0].id}>
                 {header}
                 <StepGroup steps={block} results={resultByToolId}
+                  media={block.map(toolMedia).filter(Boolean)}
                   live={session.status === 'running' && blockIndex === blocks.length - 1}>
                   {block.map(renderEvent)}
                 </StepGroup>

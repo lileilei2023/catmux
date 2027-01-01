@@ -115,6 +115,8 @@ export interface RunLogEntry {
   text: string;
   /** Tool name for kind "tool". */
   name?: string;
+  files?: string[];
+  images?: import('./events.js').TranscriptImage[];
   at?: number;
   /** A "task" the person at the terminal sent: meant for the chat, it reached this subagent. */
   stray?: boolean;

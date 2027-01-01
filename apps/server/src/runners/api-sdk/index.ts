@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { withOutputNote } from '@relay/shared';
+import { transcriptImageBlocks } from '../../routes/transcript-images.js';
 import type {
   CanUseTool,
   ModelUsage,
@@ -174,6 +176,7 @@ interface UsageAccumulator {
 }
 
 interface ManagedApiSdkSession {
+  relayOut?: string;
   sessionId: string;
   claudeSessionId: string;
   /** True once a real session exists on disk/API and subsequent turns should use `resume`. */
@@ -228,6 +231,7 @@ function stringifyToolResultContent(content: unknown): string {
   if (Array.isArray(content)) {
     const parts: string[] = [];
     for (const item of content) {
+      if (isRecord(item) && item.type === 'image') continue;
       if (typeof item === 'string') {
         parts.push(item);
       } else if (isRecord(item) && typeof item.text === 'string') {
@@ -456,6 +460,7 @@ export class ApiSdkRunner implements RunnerAdapter {
           : [...DEFAULT_ALLOWED_BASH_PREFIXES];
 
     const managed: ManagedApiSdkSession = {
+      relayOut: input.relayOut,
       sessionId: input.sessionId,
       claudeSessionId,
       hasEstablishedSession: isExplicitResume,
@@ -607,6 +612,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     abortController: AbortController,
   ): SdkQueryOptions {
     const sdkEnv = buildCompliantSdkEnv(this.resolveEnv());
+    if (managed.relayOut) sdkEnv.RELAY_OUT = managed.relayOut;
 
     const canUseTool: CanUseTool = async (
       toolName,
@@ -800,6 +806,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     const sdkOptions: SdkQueryOptions = {
       cwd: managed.cwd,
       env: sdkEnv,
+      ...(managed.relayOut ? { additionalDirectories: [managed.relayOut] } : {}),
       abortController,
       maxBudgetUsd: managed.budgetUsd,
       maxTurns: managed.maxTurns,
@@ -857,7 +864,7 @@ export class ApiSdkRunner implements RunnerAdapter {
     };
 
     try {
-      const stream = this.queryFn({ prompt, options: sdkOptions });
+      const stream = this.queryFn({ prompt: managed.relayOut ? withOutputNote(prompt) : prompt, options: sdkOptions });
       managed.activeQuery = stream;
 
       for await (const msg of stream) {
@@ -1172,10 +1179,12 @@ export class ApiSdkRunner implements RunnerAdapter {
       const isError = block.is_error === true || block.isError === true;
       const name = toolUseId ? managed.toolNameById.get(toolUseId) : undefined;
 
+      const images = transcriptImageBlocks(block.content);
       const payload: ToolResultEventPayload = {
         toolUseId,
         name,
         content: textContent,
+        ...(images.length ? { images } : {}),
         isError: isError || undefined,
       };
       managed.callbacks.onEvent({

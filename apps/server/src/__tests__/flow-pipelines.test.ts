@@ -179,7 +179,11 @@ function fakeCodex(answer: (prompt: string, cwd: string, n: number) => string | 
 const issues = (...list: object[]) => '看完了\n```relay-review\n' + JSON.stringify({ issues: list }) + '\n```';
 
 it('builds a lane with Codex, one job and one commit per requirement', async () => {
-  const codex = fakeCodex((_prompt, cwd, n) => { writeFileSync(join(cwd, `f${n}.txt`), `${n}\n`); return n === 3 ? report(done(1, 2)) : report(done(n)); });
+  const codex = fakeCodex((_prompt, cwd, n) => {
+    writeFileSync(join(cwd, `f${n}.txt`), `${n}\n`);
+    writeFileSync(join(cwd, 'report.html'), `<p>turn ${n}</p>`);
+    return n === 3 ? report(done(1, 2)) : report(done(n));
+  });
   await open({ config: { testCmd: 'test -f f3.txt' }, app: { engine: { codex: codex.runner } } });
   await use('train', ({ lane }) => { lane.find((x) => x.kind === 'develop')!.agent = 'codex'; });
   const chat = await w.say('做'); w.chat.say(chat, plan([item('甲'), item('乙')]));
@@ -189,6 +193,9 @@ it('builds a lane with Codex, one job and one commit per requirement', async () 
   expect(one.prompt).toContain('#1 甲');
   expect(one.prompt).not.toContain('乙');
   expect(one.prompt).toContain('不用提交');
+  expect(one.prompt).toContain('RELAY_OUT');
+  expect(w.db.listArtifacts(chat).filter(a => a.kind === 'file_create' || a.kind === 'file_edit'))
+    .toEqual([expect.objectContaining({ path_or_ref: 'report.html', meta: expect.objectContaining({ updated_at: expect.any(Number) }) })]);
   expect(two).toMatchObject({ resumeThread: 'th-1' });
   // The failed check went back to the same thread, not to the chat.
   expect(fix).toMatchObject({ resumeThread: 'th-1', prompt: expect.stringContaining('没有通过检查') });
