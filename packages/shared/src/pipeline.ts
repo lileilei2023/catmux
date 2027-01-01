@@ -136,7 +136,7 @@ const LANE_KINDS = new Set<BlockKind>(['prepare', 'develop', 'check', 'review', 
 const TRAIN_KINDS = new Set<BlockKind>(['check', 'review', 'confirm', 'merge', 'release', 'custom']);
 
 /** Reasons a pipeline cannot be saved, in plain words. Empty when it is fine. */
-export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): string[] {
+export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>, /** A template may leave commands open. */ template = false): string[] {
   const problems: string[] = [];
   const lane = p.lane.filter((x) => x.on).map((x) => x.kind);
   const train = p.train.filter((x) => x.on).map((x) => x.kind);
@@ -168,7 +168,7 @@ export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): 
   if (confirm >= 0 && train.some((k, i) => i < confirm && (k === 'merge' || k === 'release'))) {
     problems.push('「确认」要放在「合并」和「发布」前面');
   }
-  problems.push(...customProblems(p.lane.filter((x) => x.on), p.train.filter((x) => x.on)));
+  problems.push(...customProblems(p.lane.filter((x) => x.on), p.train.filter((x) => x.on), template));
   // Without a merge of its own, the project's script lands the pull requests.
   if (release >= 0 && !train.includes('merge') && !lane.includes('open_pr')) {
     problems.push('由项目脚本合并时，每条 lane 要先「开 PR」');
@@ -176,12 +176,12 @@ export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>): 
   return [...new Set(problems)];
 }
 
-function customProblems(lane: PipelineBlock[], train: PipelineBlock[]): string[] {
+function customProblems(lane: PipelineBlock[], train: PipelineBlock[], template: boolean): string[] {
   const problems: string[] = [];
   for (const x of [...lane, ...train]) if (x.onFail === 'continue' && !mayContinue(x.kind)) problems.push(`「${blockLabel(x)}」没通过时不能照样往下走`);
   const custom = [...lane, ...train].filter((x) => x.kind === 'custom');
   if (custom.some((x) => !x.name?.trim())) problems.push('给自定义步骤起个名字');
-  for (const x of custom) if (!x.command?.trim()) problems.push(`「${blockLabel(x)}」还没有写命令`);
+  if (!template) for (const x of custom) if (!x.command?.trim()) problems.push(`「${blockLabel(x)}」还没有写命令`);
   const names = custom.map((x) => x.name?.trim()).filter(Boolean);
   for (const name of new Set(names.filter((x, i) => names.indexOf(x) !== i))) problems.push(`有两个步骤都叫「${name}」，换个名字才分得清`);
   const develop = lane.findIndex((x) => x.kind === 'develop');

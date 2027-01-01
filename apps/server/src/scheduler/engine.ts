@@ -30,6 +30,7 @@ import {
   type RemoteHost,
   type ReportedItem,
   type ReviewResult,
+  type QuotaHold,
   type Run,
   type Session,
   type SseEnvelope,
@@ -58,6 +59,7 @@ import { finishTrain, pollPullRequests } from './finish.js';
 import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
+import { kickAfterQuota, quotaHold, waiveQuota } from './quota.js';
 import { aboutLane } from './lane-name.js';
 import { asksAgain } from './train-manual.js';
 
@@ -629,6 +631,7 @@ export class FlowEngine {
       if (task.status !== status) task = this.setTask(taskId, { status });
       if (block.kind === 'prepare') for (const x of this.laneItems(task)) if (x.status === 'todo') this.setItem(x.id, { status: 'doing' });
       const run = this.openRun({ task }, block);
+      if (this.holds(task, block, run)) return;
       const out = await this.attempt(() => this.execution.run({ taskId, runId: run.id },
         async () => await notMeant(this, this.project(task!.project_id), { task: task! }, block, run) ?? LANE_BLOCKS[block.kind]!(this, { project: this.project(task!.project_id), task: task!, block, run })), () => this.kickLane(taskId), run, { task });
       if (!out || this.stopped) return;
@@ -804,6 +807,43 @@ export class FlowEngine {
     }
     const card = state.cardId && this.db.resolveNeedsYou(state.cardId, { decision: 'accept' }, 'resolved');
     if (card) this.ctx.sse.broadcast({ type: 'needs_you', data: card });
+  }
+
+  // ---- Waiting for the quota ----
+
+  /** Codex starts its own jobs, so they are held back here; what a chat is told is held back in flush. */
+  private holds(task: Task, block: PipelineBlock, run: Run): boolean {
+    if (block.agent !== 'codex' || (block.kind !== 'develop' && block.kind !== 'review')) return false;
+    // What has begun is finished.
+    if (this.store.listRuns({ taskId: task.id }).some((x) => x.kind === 'agent' && x.started_at >= run.started_at)) return false;
+    const hold = quotaHold(this, this.project(task.project_id), 'codex');
+    if (hold) this.holdLane(task, hold);
+    return Boolean(hold);
+  }
+
+  /** The 5 hour window ends by itself; using up the week is for a person to decide. */
+  private holdLane(task: Task, hold: QuotaHold): void {
+    if (hold.window === 'seven_day') { this.stopLane(task, `${hold.text}。点「重试」就不管它、接着做，也可以换一个引擎的对话接手`, { payload: { quota: true } }); return; }
+    const run = this.store.listRuns({ taskId: task.id }).filter((x) => x.kind === 'block' && (x.status === 'waiting' || x.status === 'running')).at(-1);
+    if (run && run.summary !== hold.text) {
+      this.setRun(run.id, { summary: hold.text });
+      this.note(task.session_id, `lane ${task.lane_key ?? 'A'} 先等一等：${hold.text}。`);
+    }
+    kickAfterQuota(this, task.project_id);
+  }
+
+  ignoreQuota(project: Project): void {
+    waiveQuota(this, project);
+    this.resumeHeld(project.id);
+  }
+
+  /** Lanes that may have waited for the quota look again. */
+  resumeHeld(projectId: string): void {
+    for (const task of this.db.listTasks({ projectId })) {
+      if (task.block_index == null || !LIVE.has(task.status)) continue;
+      if (this.usesCodex(task)) void this.kickLane(task.id);
+      else if (task.session_id && this.store.outbox(task.id)) void this.flush(task.session_id);
+    }
   }
 
   // ---- Stopping, repairing, retrying ----
@@ -1072,6 +1112,7 @@ done`, { timeoutMs: 5_000 });
     if (!block || (LIVE.has(task.status) && !interrupted) || ABOARD.has(task.status) || task.status === 'done') {
       throw new Error('这条 lane 没有停下，不用重试');
     }
+    if (this.cards({ taskId }).some((x) => x.payload.quota)) waiveQuota(this, this.project(task.project_id));
     this.settleCards({ taskId });
     const items = this.laneItems(task).filter((x) => x.status !== 'done' && x.status !== 'ready');
     if (block.kind === 'develop') {
@@ -1256,7 +1297,7 @@ done`, { timeoutMs: 5_000 });
       if (!this.ownsExecution([task.id])) continue;
       this.store.setOutbox(task.id, null);
       const run = this.store.listRuns({ taskId: task.id }).filter((x) => (x.block === 'develop' || x.block === 'review') && x.status === 'waiting').at(-1);
-      if (run) this.setRun(run.id, { status: 'running', session_id: task.session_id, agent: task.context?.agent ?? 'claude', started_at: Date.now() });
+      if (run) this.setRun(run.id, { status: 'running', session_id: task.session_id, agent: task.context?.agent ?? 'claude', started_at: Date.now(), summary: null });
     }
   }
 
@@ -1274,6 +1315,11 @@ done`, { timeoutMs: 5_000 });
       }
       if (!this.idle(session)) {
         if (this.justSent.has(sessionId)) this.later(10_500, () => this.flush(sessionId));
+        return;
+      }
+      const held = quotaHold(this, this.project(session.project_id), session.agent_cli ?? 'claude');
+      if (held) {
+        for (const x of waiting) this.holdLane(x, held);
         return;
       }
       const early = new Set(mine.filter((x) => this.blockOf(x)?.kind === 'prepare').map((x) => x.batch_id));

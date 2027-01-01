@@ -74,7 +74,7 @@ export function useAttention({ sessions, needsYou, activeSessionId, openSession,
     const { sessions: list, openSession: toSession, openHome: toHome, openTrain: toTrain } = latest.current;
     const trainId = needScope(need) === 'train' ? needTrain(need) : null;
     const inChat = needScope(need) === 'chat' && list.some(s => s.id === need.session_id);
-    const title = need.kind === 'blocked' && !departs(need) && !['batch_ready', 'pool_tidy', 'tidy_ready'].includes(String(need.payload.reason)) ? '卡住了' : '需要你';
+    const title = need.kind === 'blocked' && !departs(need) && !['batch_ready', 'pool_tidy', 'tidy_ready', 'pipeline_ready'].includes(String(need.payload.reason)) ? '卡住了' : '需要你';
     showToast(`${title}：${need.title}`);
     notify('need:' + need.id, `Relay · ${title}`, need.title, () => (inChat ? toSession(need.session_id) : trainId ? toTrain(trainId) : toHome()));
   }, [notify, once, showToast]);

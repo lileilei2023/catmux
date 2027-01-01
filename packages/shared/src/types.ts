@@ -343,6 +343,9 @@ export interface ProjectConfig {
   /** How many chats a batch may open, and how many requirements each takes at most. */
   maxChats?: number;
   itemsPerChat?: number;
+  /** No new AI step begins once this much of the 5 hour or weekly quota is used; 0 never waits. */
+  quotaFiveHourPct?: number;
+  quotaWeekPct?: number;
   dailyBudgetUsd?: number;
   forbiddenPaths?: string[];
   maxBinaryBytes?: number;

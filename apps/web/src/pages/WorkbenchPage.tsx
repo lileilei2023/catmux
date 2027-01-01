@@ -23,7 +23,7 @@ import { DeviceChip } from '../components/DeviceChip';
 import { Splitter } from '../components/Splitter';
 import { StatusBar } from '../components/StatusBar';
 import { Inspector, ProjectInspector } from '../components/Inspector';
-import { ChatProgress } from '../components/ProgressPanel';
+import { FlowDock } from '../components/FlowDock';
 import {
   AGENT_META,
   AgentBadge,
@@ -631,7 +631,7 @@ export function WorkbenchPage() {
       {!inspectorHidden && <Splitter side="right" />}
       <section className="chat">
         <ChatTabs session={activeSession}>
-        <div className="flow-dock"><ChatProgress session={activeSession} /></div>
+        <div className="flow-dock"><FlowDock key={activeSession.id} session={activeSession} /></div>
         <ChatFeed
           session={activeSession}
           events={events}

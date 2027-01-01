@@ -9,7 +9,6 @@ import { isLive, isSubtask } from '../utils/timeline';
 import { Icon } from './Icon';
 import { ItemDetail } from './ItemDetail';
 import { ItemRow } from './ItemRow';
-import { Way } from './Stages';
 import { statusForRun, RunHeader, RunLog, RunMeta, runTitle } from './RunView';
 import { TrainDetail } from './TrainDetail';
 
@@ -105,22 +104,4 @@ function Overview({ session }: { session: Session }) {
         : !subtasks.length && <p className="small">没有子任务。</p>}
     </section>}
   </>;
-}
-
-/** One line above the chat; the details are in the side panel. */
-export function ChatProgress({ session }: { session: Session }) {
-  const { home, inspectorHidden, inspectorTab, setInspectorHidden, setInspectorTab } = useRelay();
-  const entries = entriesOfChat(home, session);
-  const open = entries.filter(e => e.group !== 'done');
-  if (!open.length) return null;
-  const front = open.find(e => e.group === 'needs_you') ?? open.find(e => e.item.status === 'doing') ?? open[0];
-  const shown = !inspectorHidden && inspectorTab === 'progress';
-  return <button type="button" className="chat-progress" aria-label="在右侧查看进展" aria-expanded={shown}
-    onClick={() => { setInspectorTab('progress'); setInspectorHidden(false); }}>
-    <Icon name="ListChecks" size={15} className="blue" />
-    <span>{entries.length} 项需求{entries.length > open.length && `，完成 ${entries.length - open.length} 项`}</span>
-    <span className="cut dim">{open.length > 1 ? `#${front.item.number} ` : ''}{front.step}</span>
-    <Way stages={front.stages} />
-    {!shown && <Icon name="ChevronRight" size={14} className="dim push" />}
-  </button>;
 }

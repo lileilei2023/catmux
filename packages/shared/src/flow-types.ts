@@ -166,7 +166,22 @@ export interface HomeEntry {
   builder?: Pick<LaneBuilder, 'agent' | 'model'> | null;
   /** Every block it passes, its lane's and then the train's. Only while it is under way. */
   stages?: Stage[];
+  /** Ready to go on, but held back because of the agent's quota. */
+  hold?: QuotaHold | null;
 }
+
+export interface QuotaHold {
+  agent: AgentCli;
+  /** five_hour: goes on by itself once the window ends. seven_day: a person decides. */
+  window: 'five_hour' | 'seven_day';
+  used_pct: number;
+  limit_pct: number;
+  resets_at: number;
+  text: string;
+}
+
+export const DEFAULT_QUOTA_FIVE_HOUR_PCT = 90;
+export const DEFAULT_QUOTA_WEEK_PCT = 95;
 
 export interface ItemUsage {
   cost_usd: number | null;

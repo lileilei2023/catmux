@@ -10,6 +10,7 @@ import type {
   ItemDetail,
   NeedsYouItem,
   Pipeline,
+  PipelineAssistRequest,
   PipelineDraft,
   PipelineUsage,
   PoolState,
@@ -17,7 +18,10 @@ import type {
   PoolLaunchResponse,
   Priority,
   PullRequest,
+  Project,
   RelaySettings,
+  Trial,
+  TrialResult,
   Run,
   RunLogResponse, StrayMessagesResponse,
   SuggestionsResponse,
@@ -112,6 +116,23 @@ export const listPipelines = (projectId: string) =>
 export const getPipelineUsage = (pipelineId: string) => requestJson<PipelineUsage>(`/api/pipelines/${id(pipelineId)}/usage`);
 export const createPipeline = (project_id: string, draft: PipelineDraft) =>
   send<Pipeline>('POST', '/api/pipelines', { project_id, ...draft });
+/** Asks a model: costs tokens, once. */
+export const assistPipeline = (projectId: string, body: PipelineAssistRequest) => send<{ session_id: string }>('POST', `/api/projects/${id(projectId)}/pipelines/assist`, body);
+export const applyPipelines = (projectId: string, need_id: string, pick: { keep?: number[]; use?: number | null; commands: boolean }) =>
+  send<{ pipeline_id: string | null; project: Project }>('POST', `/api/projects/${id(projectId)}/pipelines/apply`, { need_id, ...pick });
+export const sharePipeline = (pipelineId: string) => send<Pipeline>('POST', `/api/pipelines/${id(pipelineId)}/share`);
+export const useTemplateHere = (pipelineId: string, project_id: string) => send<{ pipeline: Pipeline; open: string[]; project: Project }>('POST', `/api/pipelines/${id(pipelineId)}/use`, { project_id });
+export const templateSeen = (projectId: string, pipeline_id: string) => send<{ ok: true }>('POST', `/api/projects/${id(projectId)}/template-seen`, { pipeline_id });
+export interface PipelineExtras {
+  trial: Trial | null;
+  tried: Record<string, TrialResult>;
+  /** Pipelines whose template has changed since. */
+  news: Record<string, { template: string; draft: PipelineDraft }>;
+  asking: Array<{ session_id: string; base: string | null }>;
+}
+export const getPipelineExtras = (projectId: string) => requestJson<PipelineExtras>(`/api/projects/${id(projectId)}/pipeline-extras`);
+export const startTrial = (projectId: string, commands: Array<{ command: string; label: string }>) => send<Trial>('POST', `/api/projects/${id(projectId)}/trial`, { commands });
+export const ignoreQuota = (projectId: string) => send<{ ok: true }>('POST', `/api/projects/${id(projectId)}/quota-go`);
 export const savePipeline = (pipelineId: string, draft: PipelineDraft) =>
   send<Pipeline>('PUT', `/api/pipelines/${id(pipelineId)}`, draft);
 export const deletePipeline = (pipelineId: string) =>

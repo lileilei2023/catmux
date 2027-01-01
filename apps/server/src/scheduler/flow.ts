@@ -7,6 +7,7 @@ import {
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { enabled } from './engine.js';
+import { readProposal } from './pipeline-ai.js';
 import { readTidy } from './tidy.js';
 
 export class ConversationFlow {
@@ -49,6 +50,7 @@ export class ConversationFlow {
       else this.ctx.engine.report(sessionId, block.items, block.lane);
     }
     const tidy = readTidy(this.ctx, sessionId, text);
+    readProposal(this.ctx, sessionId, text);
     const review = parseReview(text);
     if (review) this.ctx.engine.review(sessionId, review);
     if (!blocks.length && !review && !tidy && /^```relay-(plan|report|review)/m.test(text)) {

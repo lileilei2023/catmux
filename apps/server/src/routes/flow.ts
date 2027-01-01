@@ -1,8 +1,7 @@
 // The home page, requirements, pipelines, pull requests and departures.
 
-import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { PIPELINE_LIMITS, BLOCK_INFO, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, validatePipeline, type Item, type PipelineBlock, type PipelineDraft, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
+import { EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -11,6 +10,9 @@ import { backToPool, completeItem, handOver } from '../scheduler/manual.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
+import { applyProposal, askingNow, assist, seenTemplate, shareTemplate, templateNews, useTemplate } from '../scheduler/pipeline-ai.js';
+import { draftOf } from '../scheduler/pipeline-draft.js';
+import { startTrial, trialOf } from '../scheduler/trial.js';
 import { poolState } from '../scheduler/rules.js';
 import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
 import { applyTidy, startTidy } from '../scheduler/tidy.js';
@@ -28,38 +30,6 @@ function launchChoice(raw: unknown): PoolLaunchChoice | null {
       !(x.model === null || (typeof x.model === 'string' && x.model.trim().length > 0 && x.model.length <= 200 && !/[\x00-\x1f\x7f]/.test(x.model))) ||
       !getPermissionOptionsForAgent(x.agent_cli).some(opt => opt.mode === x.permission_mode)) return null;
   return { ...x, model: x.model?.trim() ?? null };
-}
-
-function draftOf(body: unknown): PipelineDraft | null {
-  const b = body as Partial<PipelineDraft> | null;
-  const ok = (list: unknown): list is PipelineBlock[] => Array.isArray(list) && list.length <= 30 &&
-    list.every((x) => x && typeof x === 'object' && typeof x.kind === 'string' && x.kind in BLOCK_INFO && typeof x.on === 'boolean');
-  if (!b || typeof b.name !== 'string' || !ok(b.lane) || !ok(b.train)) return null;
-  // A custom step keeps its id for life: that is how its runs are found again.
-  const ids = new Set<string>();
-  const idOf = (x: PipelineBlock) => {
-    const id = typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id) && !ids.has(x.id) ? x.id : randomUUID().slice(0, 8);
-    ids.add(id);
-    return id;
-  };
-  /** Left out when it says no more than the default. */
-  const whole = (key: 'fixes' | 'retry' | 'timeoutMin', value: unknown, least: number): Partial<PipelineBlock> =>
-    (typeof value === 'number' && Number.isFinite(value) && value >= least ? { [key]: Math.min(PIPELINE_LIMITS[key], Math.floor(value)) } : {});
-  const pick = (x: PipelineBlock): PipelineBlock => ({
-    kind: x.kind, on: x.on,
-    ...(x.kind === 'custom' ? { id: idOf(x), name: typeof x.name === 'string' ? x.name.trim().slice(0, 40) : '' } : {}),
-    ...(typeof x.command === 'string' && x.command.trim() ? { command: x.command.trim() } : {}),
-    ...(['same', 'claude', 'codex'].includes(x.agent ?? '') ? { agent: x.agent } : {}),
-    ...(x.onFail === 'stop' || x.onFail === 'fix_once' || x.onFail === 'continue' ? { onFail: x.onFail } : {}),
-    ...whole('fixes', x.onFail === 'fix_once' ? x.fixes : undefined, 2),
-    ...whole('retry', x.kind === 'custom' || x.kind === 'check' ? x.retry : undefined, 1),
-    ...whole('timeoutMin', x.kind === 'custom' ? x.timeoutMin : undefined, 1),
-    ...((x.kind === 'custom' || x.kind === 'review') && strings(x.paths) && x.paths.some((p) => p.trim())
-      ? { paths: x.paths.map((p) => p.trim().slice(0, 200)).filter(Boolean).slice(0, PIPELINE_LIMITS.paths) } : {}),
-    ...((x.kind === 'develop' || x.kind === 'review') && typeof x.prompt === 'string' && x.prompt.trim() ? { prompt: x.prompt.trim().slice(0, PIPELINE_LIMITS.prompt) } : {}),
-    ...(strings(x.labels) && x.labels.length ? { labels: x.labels.map((l) => l.trim()).filter(Boolean) } : {}),
-  });
-  return { name: b.name.slice(0, 80), description: typeof b.description === 'string' ? b.description.slice(0, 400) : '', lane: b.lane.map(pick), train: b.train.map(pick) };
 }
 
 export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): void {
@@ -292,7 +262,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post<{ Body: { project_id?: string | null } }>('/api/pipelines', async (req, reply) => {
     const draft = draftOf(req.body); const projectId = req.body?.project_id ?? null;
     if (projectId && !db.getProject(projectId)) return missing(reply, '项目');
-    const problems = draft ? validatePipeline(draft) : ['流水线的内容不完整'];
+    const problems = draft ? validatePipeline(draft, projectId === null) : ['流水线的内容不完整'];
     if (!draft || problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
     const made = store.createPipeline(projectId, draft);
     announce(projectId);
@@ -302,9 +272,9 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.put<{ Params: { id: string } }>('/api/pipelines/:id', async (req, reply) => {
     const old = store.getPipeline(req.params.id);
     if (!old) return missing(reply, '流水线');
-    if (old.id.startsWith('builtin:')) return reply.code(409).send({ error: '自带的流水线不能改，请复制一份', problems: ['自带的流水线不能改，请复制一份'] });
+    if (isShipped(old)) return reply.code(409).send({ error: '自带的流水线不能改，请复制一份', problems: ['自带的流水线不能改，请复制一份'] });
     const draft = draftOf(req.body);
-    const problems = draft ? validatePipeline(draft) : ['流水线的内容不完整'];
+    const problems = draft ? validatePipeline(draft, isTemplate(old)) : ['流水线的内容不完整'];
     if (!draft || problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
     const saved = store.updatePipeline(old.id, draft);
     announce(old.project_id);
@@ -314,7 +284,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.delete<{ Params: { id: string } }>('/api/pipelines/:id', async (req, reply) => {
     const old = store.getPipeline(req.params.id);
     if (!old) return missing(reply, '流水线');
-    if (old.id.startsWith('builtin:')) return reply.code(409).send({ error: '自带的流水线不能删' });
+    if (isShipped(old)) return reply.code(409).send({ error: '自带的流水线不能删' });
     store.deletePipeline(old.id);
     announce(old.project_id);
     return { ok: true, id: old.id };
@@ -325,6 +295,83 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (!project) return missing(reply, '项目');
     try { return await suggestCommands(engine.exec(project), project.cwd); }
     catch (err) { return reply.code(502).send({ error: err instanceof Error ? err.message : '读不到项目文件' }); }
+  });
+
+  // ---- Pipelines written by a model, templates, and trying commands out ----
+
+  /** Costs tokens, so only ever after a click. Opens a chat for it, or asks in the one that was named. */
+  app.post<{ Params: { id: string }; Body: Partial<PipelineAssistRequest> }>('/api/projects/:id/pipelines/assist', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    const b = req.body ?? {};
+    const text = typeof b.text === 'string' ? b.text.slice(0, 4000) : '';
+    if (b.agent_cli !== undefined && !FLOW_AGENTS.includes(b.agent_cli as AgentCli)) return reply.code(400).send({ error: '这个引擎不能用来改流水线' });
+    const draft = b.draft ? draftOf(b.draft) : undefined;
+    if (draft === null) return reply.code(400).send({ error: '流水线的内容不完整' });
+    try {
+      const session_id = await assist(ctx, project, { ...b, text, draft }, async (payload) => {
+        const res = await app.inject({ method: 'POST', url: '/api/sessions', payload });
+        const body = res.json() as { session?: { id: string }; error?: string };
+        if (!body.session) throw new Error(body.error ?? '没能打开对话');
+        return body.session.id;
+      });
+      return reply.code(202).send({ session_id });
+    } catch (err) { return failed(reply, err); }
+  });
+
+  app.post<{ Params: { id: string }; Body: { need_id?: string; keep?: unknown; use?: number | null; commands?: boolean } }>('/api/projects/:id/pipelines/apply', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    const { need_id, keep, use, commands } = req.body ?? {};
+    try {
+      const done = applyProposal(ctx, project, String(need_id ?? ''), {
+        keep: Array.isArray(keep) ? keep.filter((x): x is number => Number.isInteger(x)) : [], use: Number.isInteger(use) ? use! : null, commands: commands === true });
+      return { ...done, project: db.getProject(project.id) };
+    } catch (err) { return failed(reply, err); } finally { announce(project.id); }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/pipelines/:id/share', async (req, reply) => {
+    const old = store.getPipeline(req.params.id);
+    if (!old) return missing(reply, '流水线');
+    const made = shareTemplate(ctx, old);
+    announce(null);
+    return reply.code(201).send(made);
+  });
+
+  /** A project works with its own copy, so that a change to the template does not reach into what is running. */
+  app.post<{ Params: { id: string }; Body: { project_id?: string } }>('/api/pipelines/:id/use', async (req, reply) => {
+    const template = store.getPipeline(req.params.id); const project = db.getProject(String(req.body?.project_id ?? ''));
+    if (!template || !isTemplate(template)) return missing(reply, '模板');
+    if (!project) return missing(reply, '项目');
+    try { return { ...await useTemplate(ctx, project, template), project: db.getProject(project.id) }; } catch (err) { return failed(reply, err); } finally { announce(project.id); }
+  });
+
+  app.get<{ Params: { id: string } }>('/api/projects/:id/pipeline-extras', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    return { ...trialOf(engine, project.id), news: templateNews(ctx, project.id), asking: askingNow(ctx, project.id) };
+  });
+
+  app.post<{ Params: { id: string }; Body: { pipeline_id?: string } }>('/api/projects/:id/template-seen', async (req, reply) => {
+    if (!db.getProject(req.params.id)) return missing(reply, '项目');
+    seenTemplate(ctx, req.params.id, String(req.body?.pipeline_id ?? ''));
+    return { ok: true };
+  });
+
+  app.post<{ Params: { id: string }; Body: { commands?: unknown } }>('/api/projects/:id/trial', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    const list = (Array.isArray(req.body?.commands) ? req.body.commands : []) as Array<{ command?: unknown; label?: unknown }>;
+    const commands = list.flatMap((x) => (typeof x?.command === 'string' && x.command.trim() ? [{ command: x.command.trim().slice(0, 2000), label: typeof x.label === 'string' ? x.label.slice(0, 60) : x.command.slice(0, 60) }] : []));
+    try { return reply.code(202).send(startTrial(engine, project, commands)); } catch (err) { return failed(reply, err); }
+  });
+
+  /** The user does not want to wait for the quota this time. */
+  app.post<{ Params: { id: string } }>('/api/projects/:id/quota-go', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    engine.ignoreQuota(project);
+    return { ok: true };
   });
 
   // ---- Pull requests and trains ----

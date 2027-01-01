@@ -136,6 +136,8 @@ interface RelayContextValue {
   /** Counts up whenever a lane, train, pull request, run or requirement changed. */
   flowVersion: number;
   pipelinesVersion: number;
+  /** What the server sent back along with something else. */
+  putProject: (project: Project) => void;
   /** Runs seen on the stream or loaded by a view. */
   runs: Record<string, Run>;
   mergeRuns: (list: Run[]) => void;
@@ -1035,6 +1037,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     [showToast],
   );
 
+  const putProject = useCallback((project: Project) => setProjects(prev => prev.map(p => (p.id === project.id ? project : p))), []);
   const updateProject = useCallback(
     async (projectId: string, req: UpdateProjectRequest): Promise<Project | null> => {
       try {
@@ -1592,6 +1595,7 @@ export function RelayProvider({ children }: { children: ReactNode }) {
     reloadHome,
     flowVersion,
     pipelinesVersion,
+    putProject,
     runs,
     mergeRuns,
     loadSessionRuns,

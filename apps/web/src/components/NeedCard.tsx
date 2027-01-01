@@ -7,6 +7,7 @@ import { needScope, needTask, needTasks, needTrain } from '../utils/home';
 import { BatchCard, TidyCard, TidyResult } from './Batch';
 import { DepartureCard } from './DepartureCard';
 import { LaneActions } from './ItemActions';
+import { ProposalCard } from './PipelineAssist';
 import { PermissionCard } from './PermissionCard';
 import { Icon } from './Icon';
 
@@ -55,6 +56,7 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
   if (reason === 'pool_tidy') return <TidyCard need={need} onIgnore={later} />;
   if (reason === 'tidy_ready') return <TidyResult need={need} onIgnore={later} />;
 
+  if (reason === 'pipeline_ready') return <ProposalCard need={need} />;
   if (reason === 'terminal_menu') return <TerminalMenu need={need} inChat={inChat} />;
 
   if (need.kind === 'permission') return <PermissionCard

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, pipelineIdForTemplate, type PoolState, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
+import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, DEFAULT_QUOTA_FIVE_HOUR_PCT, DEFAULT_QUOTA_WEEK_PCT, pipelineIdForTemplate, type PoolState, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
 import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -18,6 +18,9 @@ function commandsOf(project: Project): Record<keyof CommandSuggestions, string> 
   return { setupCmd: c.setupCmd ?? '', lintCmd: c.lintCmd ?? '', typecheckCmd: c.typecheckCmd ?? '', testCmd: c.testCmd ?? '', releaseCmd: c.releaseCmd ?? '' };
 }
 
+/** Empty is the usual; 0 switches it off. */
+const percent = (text: string, usual: number) => (text.trim() && Number.isFinite(Number(text)) ? Math.min(100, Math.max(0, Math.round(Number(text)))) : usual);
+
 function Form({ project }: { project: Project }) {
   const { remoteHosts, updateProject, openSettings, pipelinesVersion } = useRelay();
   const reviewed = Boolean(project.config.commandsReviewed);
@@ -28,6 +31,8 @@ function Form({ project }: { project: Project }) {
   const [pipelineId, setPipelineId] = useState(project.pipeline_id ?? pipelineIdForTemplate(project.workflow_template));
   const [commands, setCommands] = useState(() => commandsOf(project));
   const [lanes, setLanes] = useState(String(project.config.maxLanes ?? 3));
+  const [five, setFive] = useState(String(project.config.quotaFiveHourPct ?? DEFAULT_QUOTA_FIVE_HOUR_PCT));
+  const [week, setWeek] = useState(String(project.config.quotaWeekPct ?? DEFAULT_QUOTA_WEEK_PCT));
   const [prefixes, setPrefixes] = useState((project.config.allowedBashPrefixes ?? []).join(', '));
   const [sync, setSync] = useState(project.config.issueSync ?? false);
   const [minutes, setMinutes] = useState(String(project.config.issueSyncMinutes ?? 10));
@@ -67,6 +72,7 @@ function Form({ project }: { project: Project }) {
         ...project.config,
         ...Object.fromEntries(COMMANDS.map(({ key }) => [key, commands[key].trim()])),
         maxLanes: Math.min(8, Math.max(1, Math.round(Number(lanes)) || 3)),
+        quotaFiveHourPct: percent(five, DEFAULT_QUOTA_FIVE_HOUR_PCT), quotaWeekPct: percent(week, DEFAULT_QUOTA_WEEK_PCT),
         allowedBashPrefixes: prefixes.split(/[\n,，]/).map(x => x.trim()).filter(Boolean),
         rules, p1Batch: Math.min(50, Math.max(1, Math.round(Number(p1)) || DEFAULT_P1_BATCH)), p2Batch: Math.min(100, Math.max(2, Math.round(Number(p2)) || DEFAULT_P2_BATCH)),
         maxChats: Math.min(10, Math.max(1, Math.round(Number(chats)) || DEFAULT_MAX_CHATS)), itemsPerChat: Math.min(30, Math.max(1, Math.round(Number(perChat)) || DEFAULT_ITEMS_PER_CHAT)),
@@ -103,6 +109,14 @@ function Form({ project }: { project: Project }) {
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane
         <input type="number" min={1} max={8} value={lanes} onChange={e => setLanes(e.target.value)} /></label>
+    </section>
+    <section>
+      <h3>额度快用完时</h3>
+      <dl className="facts">
+        <dt>5 小时额度</dt><dd className="row wrap">用到<input type="number" min={0} max={100} className="tiny-number" aria-label="5 小时额度用到百分之几" value={five} onChange={e => setFive(e.target.value)} />% 就先不开新的 AI 步骤，重置后自动继续</dd>
+        <dt>周额度</dt><dd className="row wrap">用到<input type="number" min={0} max={100} className="tiny-number" aria-label="周额度用到百分之几" value={week} onChange={e => setWeek(e.target.value)} />% 就停下来问你</dd>
+      </dl>
+      <p className="small">填 0 就不管。正在做的不会打断，检查和合并照常跑。Antigravity 和 API Key 读不到额度，不会等。</p>
     </section>
     <section>
       <h3>什么时候开始</h3>

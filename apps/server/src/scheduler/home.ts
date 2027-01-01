@@ -1,9 +1,10 @@
 // What the home page says about each requirement, worked out from the records.
 
-import { blockLabel, type Stage, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type Run, type Task, type Train } from '@relay/shared';
+import { blockLabel, type Stage, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type QuotaHold, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
 import { itemActions } from './manual.js';
 import { stagesOf } from './record.js';
+import { quotaHold } from './quota.js';
 import { whyWaiting } from './rules.js';
 
 const LANE_STEP: Record<string, string> = {
@@ -13,6 +14,17 @@ const TRAIN_STEP: Record<string, string> = { check: '正在检查班车', review
 const MAX_CLOSED = 200;
 
 interface Records { cards: NeedsYouItem[]; tasks: Map<string, Task>; trains: Map<string, Train>; prs: PullRequest[]; why: (item: Item) => string; ways: Map<string, Stage[]> }
+
+/** Ready to begin with an agent whose quota is used up to the limit that was set. */
+function holdOf(e: FlowEngine, item: Item, task: Task | undefined): QuotaHold | null {
+  if (item.status !== 'doing' || !task || task.block_index == null) return null;
+  const codex = e.usesCodex(task);
+  const begun = codex ? e.store.listRuns({ taskId: task.id }).some((x) => x.kind === 'agent' && (x.status === 'running' || x.status === 'waiting')) : !e.store.outbox(task.id);
+  const kind = e.blockOf(task)?.kind;
+  if (begun || (kind !== 'develop' && kind !== 'review')) return null;
+  const session = task.session_id ? e.db.getSession(task.session_id) : null;
+  return quotaHold(e, e.project(task.project_id), codex ? 'codex' : session?.agent_cli ?? 'claude');
+}
 
 function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | undefined, r: Records): string {
   if (item.status === 'done') return train?.released_at ? '已发布' : '已完成';
@@ -73,7 +85,8 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
     return item.status === 'doing' && x.session_id === (task?.session_id ?? item.session_id) && (x.kind === 'permission' || x.kind === 'question');
   });
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
-  return { item, group, step: step(e, item, task, train, r), unseen: item.updated_at > item.seen_at, needs_you,
+  const hold = holdOf(e, item, task);
+  return { item, group, step: hold?.text ?? step(e, item, task, train, r), ...(hold ? { hold } : {}), unseen: item.updated_at > item.seen_at, needs_you,
     builder: task?.block_index != null ? e.builderOf(task) : null, ...(closed ? {} : { stages: wayOf(e, task, train, r.ways) }) };
 }
 
