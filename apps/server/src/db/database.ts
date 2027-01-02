@@ -513,6 +513,7 @@ export class RelayDatabase {
     this.ensureColumnExists('runs', 'log_bytes', 'INTEGER NOT NULL DEFAULT 0');
     this.repriceOldUsage();
     this.fillContextWindows();
+    this.flow.adoptDefinitions(this.listProjects());
   }
 
   /** Chats from before the window was kept: take it from the model of their newest request. */

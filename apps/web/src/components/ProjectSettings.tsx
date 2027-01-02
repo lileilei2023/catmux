@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, DEFAULT_QUOTA_FIVE_HOUR_PCT, DEFAULT_QUOTA_WEEK_PCT, pipelineIdForTemplate, type PoolState, type LaneModelSettings, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
+import { pipelineInUse } from '../utils/pipeline-in-use';
 import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useHereName } from '../store/place';
@@ -52,6 +53,8 @@ function Form({ project }: { project: Project }) {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => { listPipelines(project.id).then(setPipelines, () => {}); }, [project.id, pipelinesVersion]);
+  // Changed elsewhere while this page is open: shown here as well, and not written back by a save.
+  useEffect(() => { setPipelineId(project.pipeline_id ?? pipelineIdForTemplate(project.workflow_template)); }, [project.pipeline_id, project.workflow_template]);
   useEffect(() => { getPool(project.id).then(setPool, () => {}); }, [project.id]);
   // The first time, commands found in the project are filled in and wait for a look.
   useEffect(() => {
@@ -109,7 +112,7 @@ function Form({ project }: { project: Project }) {
       <label className="field">流水线
         <select value={pipelineId} onChange={e => setPipelineId(e.target.value)}>
           {!pipelines.some(p => p.id === pipelineId) && <option value={pipelineId}>{pipelines.length ? '（已删除，请重选）' : '读取中…'}</option>}
-          {pipelines.map(p => <option key={p.id} value={p.id}>{p.name}{p.description ? `：${p.description}` : ''}</option>)}
+          {pipelines.map(p => <option key={p.id} value={p.id}>{p.name}{p.id === pipelineInUse(pipelines, project)?.id ? '（在用）' : ''}{p.description ? `：${p.description}` : ''}</option>)}
         </select></label>
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane

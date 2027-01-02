@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, validatePipeline, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
-import { createPipeline, deletePipeline, getPipelineExtras, getPipelinePreview, getPipelineUsage, getProjectDefinition, listPipelines, savePipeline, setProjectDefinition, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, isShipped, isTemplate, definitionProblems, TEMPLATE_IDS, outlineText, type MyBlock, type PlanStep, type Problem, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
+import { createPipeline, deleteMyBlock, deletePipeline, listMyBlocks, saveMyBlock, getPipelineExtras, getPipelineUsage, listPipelines, savePipeline, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
-import { YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
+import { PLAN_YAML_HELP, YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
+import { pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
-import { DefinitionEditor } from './pipeline/DefinitionEditor';
 import { CodexModelFields, LaneModelFields } from './LaneModel';
+import { PlanColumn } from './pipeline/PlanColumn';
+import { Problems, StepLine, useReorder } from './pipeline/StepRow';
 import { AssistBar, Asking, PipelineChanges, ProposalCard, TrialPanel, summary } from './PipelineAssist';
 import { copyToClipboard, formatWhen } from '../utils/format';
 import { Cautions, Stages } from './Stages';
@@ -17,7 +19,7 @@ const COLUMN_TEXT: Record<Column, { title: string; hint: string }> = {
   train: { title: '整趟班车', hint: '全部上车后走一遍' },
 };
 
-const draftOf = (p: Pipeline): PipelineDraft => ({ name: p.name, description: p.description, lane: p.lane, train: p.train });
+const draftOf = (p: Pipeline): PipelineDraft => ({ name: p.name, description: p.description, plan: p.plan, lane: p.lane, train: p.train });
 
 function BlockSettings({ block, column, change }: { block: PipelineBlock; column: Column; change: (patch: Partial<PipelineBlock>) => void }) {
   const command = (label: string, placeholder: string) => <label className="field">{label}
@@ -96,100 +98,72 @@ function ListField({ label, placeholder, value, onChange }: { label: string; pla
       onKeyDown={e => { if (e.key === 'Enter') commit(); }} /></label>;
 }
 
-export function BlockColumn({ column, blocks, onChange, ask, exclude = [] }: {
+function BlockColumn({ column, blocks, onChange, ask, problems, mine, forgetBlock, exclude = [] }: {
   /** Kinds that cannot be added here. */
   exclude?: PipelineBlock['kind'][];
   column: Column; blocks: PipelineBlock[]; onChange: (blocks: PipelineBlock[]) => void;
   /** A model changes one step only. */
   ask: (index: number) => ReactNode;
+  problems: Problem[];
+  /** The user's own steps that are commands. */
+  mine: MyBlock[];
+  forgetBlock: (block: MyBlock) => void;
 }) {
   const [open, setOpen] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
-  const [drag, setDrag] = useState<number | null>(null);
-  const [over, setOver] = useState<number | null>(null);
   const [said, setSaid] = useState('');
   const list = useRef<HTMLOListElement>(null);
-  const label = blockLabel;
 
-  function move(from: number, to: number, focus?: 'up' | 'down') {
+  function move(from: number, to: number) {
     const next = moveBlock(blocks, from, to);
     if (next === blocks) return;
     onChange(next);
     setOpen(null);
-    setSaid(`${label(blocks[from])}移到第 ${to + 1} 位`);
-    // Keep the pressed button under the finger, so it can be pressed again.
-    if (focus) window.requestAnimationFrame(() => {
-      const row = list.current?.children[to];
-      const button = row?.querySelector<HTMLButtonElement>(`[data-move="${focus}"]:not(:disabled)`) ?? row?.querySelector<HTMLButtonElement>('[data-move]:not(:disabled)');
-      button?.focus();
-    });
+    setSaid(`${blockLabel(blocks[from])}移到第 ${to + 1} 位`);
   }
-  const onDragOver = (e: DragEvent, i: number) => {
-    if (drag === null) return;
-    e.preventDefault();
-    const box = e.currentTarget.getBoundingClientRect();
-    setOver(e.clientY > box.top + box.height / 2 ? i + 1 : i);
-  };
-  const drop = (e: DragEvent) => {
-    e.preventDefault();
-    if (drag !== null && over !== null) move(drag, over > drag ? over - 1 : over);
-    setDrag(null);
-    setOver(null);
-  };
+  const reorder = useReorder(move);
   const addable = COLUMN_KINDS[column].filter(kind => canAdd(column, blocks, kind) && !exclude.includes(kind));
+  /** A new block, brought into view. */
+  function put(next: PipelineBlock[], show: boolean) {
+    onChange(next);
+    setAdding(false);
+    const at = next.findIndex(b => !blocks.includes(b));
+    setOpen(show ? at : null);
+    window.requestAnimationFrame(() => list.current?.children[at]?.scrollIntoView({ block: 'nearest' }));
+  }
 
   return <section className="pipe-col" aria-label={COLUMN_TEXT[column].title}>
     <h3>{COLUMN_TEXT[column].title}<span>{COLUMN_TEXT[column].hint}</span></h3>
-    <ol ref={list} onDrop={drop} onDragOver={e => { if (drag !== null) e.preventDefault(); }}>
+    <ol ref={list} {...reorder.list}>
       {blocks.map((block, i) => {
-        const info = { ...BLOCK_INFO[block.kind], label: label(block) };
+        const info = { ...BLOCK_INFO[block.kind], label: blockLabel(block) };
         const patch = (change: Partial<PipelineBlock>) => onChange(blocks.map((b, j) => (j === i ? { ...b, ...change } : b)));
-        return <li key={i} className={`pipe-block ${block.on ? '' : 'is-off'} ${drag === i ? 'is-dragged' : ''} ${over === i && drag !== null ? 'drop-before' : ''} ${over === i + 1 && i === blocks.length - 1 && drag !== null ? 'drop-after' : ''}`}
-          onDragOver={e => onDragOver(e, i)}>
-          <div className="row">
-            <span className="grip" draggable aria-hidden="true" title="拖动排序"
-              onDragStart={e => {
-                setDrag(i);
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', label(block));
-                const card = e.currentTarget.closest('li');
-                if (card) e.dataTransfer.setDragImage(card, 12, 16);
-              }}
-              onDragEnd={() => { setDrag(null); setOver(null); }}>⠿</span>
-            <button type="button" className="pipe-main" aria-expanded={open === i}
-              onClick={() => setOpen(open === i ? null : i)}>
-              <span className="pipe-name"><b>{info.label}</b>
-                {info.tokens !== 'no' && <span className="tag orange">{info.tokens === 'yes' ? '花 token' : '冲突时花 token'}</span>}</span>
-              <span className="pipe-sum">{summary(block)}</span>
-            </button>
-            <>
-              <button type="button" className="icon" data-move="up" aria-label={`上移${info.label}`} disabled={i === 0} onClick={() => move(i, i - 1, 'up')}><Icon name="ArrowUp" size={14} /></button>
-              <button type="button" className="icon" data-move="down" aria-label={`下移${info.label}`} disabled={i === blocks.length - 1} onClick={() => move(i, i + 1, 'down')}><Icon name="ArrowDown" size={14} /></button>
-              <input type="checkbox" role="switch" className="switch" checked={block.on} aria-label={`启用${info.label}`} onChange={e => patch({ on: e.target.checked })} />
-            </>
-          </div>
+        const wrong = problems.filter(x => x.index === i).map(x => x.text);
+        const li = reorder.item(i, blocks.length);
+        return <li key={i} {...li} className={`pipe-block ${block.on ? '' : 'is-off'} ${wrong.length ? 'is-wrong' : ''} ${li.className}`}>
+          <StepLine name={info.label} summary={summary(block)} tags={info.tokens !== 'no' && <span className="tag orange">{info.tokens === 'yes' ? '花 token' : '冲突时花 token'}</span>}
+            on={block.on} onToggle={on => patch({ on })} open={open === i} onOpen={() => setOpen(open === i ? null : i)} grip={reorder.grip(i, info.label)}
+            onUp={i > 0 ? () => move(i, i - 1) : undefined} onDown={i < blocks.length - 1 ? () => move(i, i + 1) : undefined} />
+          <Problems list={wrong} />
           {open === i && <div className="pipe-settings">
             {ask(i)}
             <BlockSettings block={block} column={column} change={patch} />
-            <button type="button" className="textbtn red" onClick={() => { onChange(blocks.filter((_, j) => j !== i)); setOpen(null); }}>删掉这块</button>
+            <button type="button" className="textbtn red" onClick={() => { onChange(blocks.filter((_, j) => j !== i)); setOpen(null); }}>删掉这步</button>
           </div>}
         </li>;
       })}
       {!blocks.length && <li className="small pipe-none">没有步骤</li>}
     </ol>
-    {addable.length > 0 && (adding
+    <Problems list={problems.filter(x => x.index === undefined).map(x => x.text)} />
+    {(addable.length > 0 || mine.length > 0) && (adding
       ? <div className="row wrap pipe-add">{addable.map(kind => <button key={kind} type="button" className="prompt-chip" title={BLOCK_INFO[kind].hint}
-          onClick={() => {
-            const next = addBlock(column, blocks, kind);
-            onChange(next);
-            setAdding(false);
-            // A step of one's own says nothing until it has a name and a command.
-            setOpen(kind === 'custom' ? next.findIndex(b => b.kind === 'custom' && !blocks.includes(b)) : null);
-            const at = next.findIndex(b => !blocks.includes(b));
-            window.requestAnimationFrame(() => list.current?.children[at]?.scrollIntoView({ block: 'nearest' }));
-          }}>{BLOCK_INFO[kind].label}</button>)}
+          // A step of one's own says nothing until it has a name and a command.
+          onClick={() => put(addBlock(column, blocks, kind), kind === 'custom')}>{BLOCK_INFO[kind].label}</button>)}
+          {mine.map(x => <span key={x.id} className="pipe-mine">
+            <button type="button" className="prompt-chip" title="我的积木" onClick={() => put([...blocks, { ...(x.block as PipelineBlock), name: x.name, on: true, id: Math.random().toString(36).slice(2, 10) }], false)}>{x.name}</button>
+            <button type="button" className="icon" aria-label={`从我的积木删掉 ${x.name}`} onClick={() => forgetBlock(x)}>×</button></span>)}
           <button type="button" className="textbtn" onClick={() => setAdding(false)}>取消</button></div>
-      : <button type="button" className="textbtn" onClick={() => setAdding(true)}><Icon name="Plus" size={13} />加一块</button>)}
+      : <button type="button" className="textbtn" onClick={() => setAdding(true)}><Icon name="Plus" size={13} />加一步</button>)}
     <span className="sr-only" aria-live="polite">{said}</span>
   </section>;
 }
@@ -226,7 +200,7 @@ let kept: Record<string, PipelineDraft> = {};
 const MODE_KEY = 'relay_pipeline_mode';
 
 /** The pipeline as text. What does not parse stays as typed and says where it is wrong. */
-export function YamlView({ shown, onChange, onProblems, help = YAML_HELP }: { shown: TextDraft; onChange: (draft: TextDraft) => void; onProblems: (list: string[]) => void; help?: string }) {
+function YamlView({ shown, onChange, onProblems, help }: { shown: TextDraft; onChange: (draft: TextDraft) => void; onProblems: (list: string[]) => void; help: string }) {
   const { showToast } = useRelay();
   const [text, setText] = useState(() => toYaml(shown));
   const sent = useRef(JSON.stringify(shown));
@@ -259,26 +233,8 @@ export function YamlView({ shown, onChange, onProblems, help = YAML_HELP }: { sh
 
 const GROUPS: Array<[string, (p: Pipeline) => boolean]> = [['本项目', p => p.project_id !== null], ['公共模板', isTemplate], ['自带', isShipped]];
 
-const VIEW_KEY = 'relay_pipeline_view';
-
-/** The pipelines; with the server's test switch on, also those in three parts. */
-export function PipelineEditor() {
-  const [preview, setPreview] = useState(false);
-  const [three, setThree] = useState(() => { try { return localStorage.getItem(VIEW_KEY) === 'three'; } catch { return false; } });
-  useEffect(() => { void getPipelinePreview().then(setPreview, () => {}); }, []);
-  const view = (next: boolean) => { setThree(next); try { localStorage.setItem(VIEW_KEY, next ? 'three' : 'old'); } catch { /* not kept */ } };
-  if (!preview) return <Pipelines preview={false} />;
-  return <>
-    <div className="segment pb-view" role="group" aria-label="看哪一种">
-      <button type="button" aria-pressed={!three} onClick={() => view(false)}>流水线</button>
-      <button type="button" aria-pressed={three} onClick={() => view(true)}>三段编排（测试）</button>
-    </div>
-    {three ? <DefinitionEditor /> : <Pipelines preview />}
-  </>;
-}
-
 /** Pick and rearrange the steps every requirement goes through. */
-function Pipelines({ preview }: { preview: boolean }) {
+export function PipelineEditor() {
   const { activeProject, updateProject, putProject, openPromptDialog, showToast, pipelinesVersion, needsYou, sessions } = useRelay();
   const projectId = activeProject?.id;
   const [list, setList] = useState<Pipeline[] | null>(null);
@@ -291,20 +247,23 @@ function Pipelines({ preview }: { preview: boolean }) {
   /** Counts up when the text has to be written anew, whatever was typed. */
   const [fresh, setFresh] = useState(0);
 
+  const [myBlocks, setMyBlocks] = useState<MyBlock[]>([]);
   const [extras, setExtras] = useState<PipelineExtras | null>(null);
   const [making, setMaking] = useState(false);
-  /** The project goes by a pipeline in three parts, so that none of these is in use. */
-  const [threePart, setThreePart] = useState<string | null>(null);
+  /** Choosing what a new one starts from. */
+  const [starting, setStarting] = useState(false);
 
   const load = useCallback(async () => {
     if (!projectId) return;
     try { setList(await listPipelines(projectId)); setError(null); } catch (err) { setError(errorText(err)); }
   }, [projectId]);
   const look = useCallback(async () => { if (projectId) try { setExtras(await getPipelineExtras(projectId)); } catch { /* the editor works without */ } }, [projectId]);
+  const loadBlocks = useCallback(async () => { if (projectId) try { setMyBlocks(await listMyBlocks(projectId)); } catch { /* the editor works without */ } }, [projectId]);
+  useEffect(() => { setMyBlocks([]); void loadBlocks(); }, [loadBlocks, pipelinesVersion]);
   const live = Boolean(extras?.trial?.running);
   // A chat that starts, answers or stops changes who is being asked.
   const moods = sessions.filter(s => s.project_id === projectId).map(s => s.status[0]).join('');
-  useEffect(() => { setExtras(null); setMaking(false); }, [projectId]);
+  useEffect(() => { setExtras(null); setMaking(false); setStarting(false); }, [projectId]);
   useEffect(() => { void look(); }, [look, pipelinesVersion, moods, needsYou.length]);
   useEffect(() => {
     if (!live) return;
@@ -313,19 +272,14 @@ function Pipelines({ preview }: { preview: boolean }) {
   }, [live, look]);
   useEffect(() => { setList(null); setSelectedId(null); setBroken([]); }, [projectId]);
   useEffect(() => { void load(); }, [load, pipelinesVersion]);
-  useEffect(() => {
-    setThreePart(null);
-    if (preview && projectId) void getProjectDefinition(projectId).then(setThreePart, () => {});
-  }, [preview, projectId, pipelinesVersion, activeProject?.pipeline_id]);
 
   if (!activeProject) return <div className="empty-state"><h3>先添加一个项目</h3></div>;
   if (!list) return error
     ? <div className="empty-state"><h3>读不到流水线</h3><p>{error}</p><button type="button" className="btn primary" onClick={() => void load()}>重试</button></div>
     : <p className="small row home-wait"><Icon name="LoaderCircle" size={15} className="spin" />正在读取…</p>;
 
-  const oldId = list.some(p => p.id === activeProject.pipeline_id) ? activeProject.pipeline_id! : pipelineIdForTemplate(activeProject.workflow_template);
-  const usedId = threePart ? '' : oldId;
-  const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === oldId) ?? list[0];
+  const usedId = pipelineInUse(list, activeProject)?.id;
+  const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === usedId) ?? list[0];
   if (!current) return <div className="empty-state"><h3>没有流水线</h3></div>;
   // The ones that ship with Relay stay as they are: what is changed there is saved as one's own.
   const shipped = isShipped(current);
@@ -335,8 +289,13 @@ function Pipelines({ preview }: { preview: boolean }) {
   const changed = (p: Pipeline) => { const d = drafts[keyOf(p)]; return d !== undefined && JSON.stringify(d) !== JSON.stringify(draftOf(p)); };
   const shown = drafts[keyOf(current)] ?? draftOf(current);
   const dirty = changed(current) || broken.length > 0;
-  const check = (d: PipelineDraft) => validatePipeline(d, template);
-  const problems = broken.length ? broken : check(shown);
+  const checkAll = (d: PipelineDraft) => definitionProblems({ ...d, plan: d.plan ?? [] }, template);
+  const check = (d: PipelineDraft) => [...new Set(checkAll(d).map(x => x.text))];
+  const located = broken.length ? [] : checkAll(shown);
+  const problems = broken.length ? broken : [...new Set(located.map(x => x.text))];
+  /** What is wrong in one part; without a part, with the pipeline as a whole. */
+  const wrongIn = (part: Problem['part']) => located.filter(x => x.part === part);
+  const hasPlan = (shown.plan ?? []).some(x => x.on);
   const tidy = problems.length && !broken.length ? tidyPipeline(shown) : null;
   const tidied = tidy && check(tidy).length < problems.length ? tidy : null;
   const { lintCmd, typecheckCmd, testCmd, releaseCmd } = activeProject.config;
@@ -399,7 +358,6 @@ function Pipelines({ preview }: { preview: boolean }) {
     if (template) {
       if (dirty && !await store()) return;
       const made = await useTemplateHere(current!.id, activeProject!.id);
-      if (threePart) { await setProjectDefinition(activeProject!.id, null); setThreePart(null); }
       putProject(made.project);
       await load();
       setSelectedId(made.pipeline.id);
@@ -414,14 +372,19 @@ function Pipelines({ preview }: { preview: boolean }) {
       await load();
       setSelectedId(id);
     }
-    // Going back to an old one: the choice of three parts is dropped first, whichever old one it is.
-    if (threePart) { await setProjectDefinition(activeProject!.id, null); setThreePart(null); }
     await updateProject(activeProject!.id, { pipeline_id: id });
   });
   const copy = () => run(async () => {
     const made = await createPipeline(activeProject!.id, { ...draftOf(current!), name: freeName(shipped ? `${current!.name}（我的）` : `${current!.name} 副本`) });
     await load();
     pick(made.id);
+  });
+  const create = (from: Pipeline) => run(async () => {
+    const made = await createPipeline(activeProject!.id, { ...draftOf(from), name: freeName(`${from.name}（我的）`) });
+    await load();
+    setStarting(false);
+    setBroken([]);
+    setSelectedId(made.id);
   });
   const share = () => openPromptDialog({
     mode: 'confirm', title: `把「${current!.name}」存为公共模板？`, confirmLabel: '存为模板',
@@ -434,9 +397,7 @@ function Pipelines({ preview }: { preview: boolean }) {
     onConfirm: () => run(async () => { await deletePipeline(current!.id); keep(current!, null); setBroken([]); setSelectedId(null); await load(); }),
   });
 
-  // Those about a pipeline in three parts are looked at where it is edited.
-  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId
-    && !(x.payload.proposal as PipelineProposal).definition);
+  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId);
   const card = (need: (typeof proposals)[number]) => <section key={need.id} className="card pipe-proposal"><b>{need.title}</b>
     <ProposalCard need={need} onDone={id => { keep(current, null); setBroken([]); setFresh(n => n + 1); void load().then(() => { if (id) setSelectedId(id); }); }} /></section>;
   const newOnes = proposals.filter(x => !(x.payload.proposal as PipelineProposal).base);
@@ -444,6 +405,18 @@ function Pipelines({ preview }: { preview: boolean }) {
   const make = extras?.asking.find(x => x.base === null);
   const changing = extras?.asking.find(x => x.base === current.id);
   const news = extras?.news[current.id];
+  const inUse = list.find(p => p.id === usedId);
+  const keepBlock = (name: string, block: PlanStep) => run(async () => {
+    const result = await saveMyBlock(name, block);
+    if (!result.saved) { showToast(`有几个积木都叫「${name}」，换个名字再存`); return; }
+    showToast(result.created ? `已放进「我的积木」：${name}` : `已更新「我的积木」里的「${name}」`);
+    await loadBlocks();
+  });
+  const forgetBlock = (block: MyBlock) => openPromptDialog({
+    mode: 'confirm', danger: true, title: `从我的积木删掉「${block.name}」？`, confirmLabel: '删除', description: '已经放进流水线的不受影响。',
+    onConfirm: () => run(async () => { await deleteMyBlock(block.id); await loadBlocks(); }),
+  });
+  const commandBlocks = myBlocks.filter(x => x.block.kind === 'custom');
   const ask = (column: Column) => (index: number) => !changing && <AssistBar project={activeProject} request={{ pipeline_id: current.id, draft: shown, step: { column, index } }}
     placeholder="只改这一步，例如：只在改了前端时跑" onSent={() => void look()} />;
 
@@ -460,10 +433,13 @@ function Pipelines({ preview }: { preview: boolean }) {
         return (own.length > 0 || title === '本项目') && <div key={title} className="pipe-group"><span className="small">{title}</span><div className="pipe-list" role="group" aria-label={`${title}的流水线`}>
           {own.map(p => <button key={p.id} type="button" aria-pressed={p.id === current.id} onClick={() => pick(p.id)}>
             <span className="cut">{p.name}</span>{p.id === usedId && <span className="tag green">在用</span>}{changed(p) && <span className="tag orange">未保存</span>}{extras?.news[p.id] && <span className="tag blue">模板有更新</span>}</button>)}
+          {title === '本项目' && <button type="button" className="is-make" aria-expanded={starting} onClick={() => setStarting(!starting)}><Icon name="Plus" size={13} />新建</button>}
           {title === '本项目' && !make && !making && own.length > 0 && <button type="button" className="is-make" onClick={() => setMaking(true)}><Icon name="WandSparkles" size={13} />AI 生成</button>}
         </div></div>;
       })}
     </div>
+    {starting && <ul className="plainlist pipe-templates" aria-label="从模板新建">{TEMPLATE_IDS.map(id => list.find(p => p.id === id)!).map(p => <li key={p.id}>
+      <button type="button" disabled={busy} onClick={() => void create(p)}><b>{p.name}</b><span className="small">{outlineText(p)}</span></button></li>)}</ul>}
     {error && <div className="notice err">没能刷新：{error}</div>}
     <div className="row wrap pipe-head">
       <input type="text" value={shown.name} aria-label="流水线名称" disabled={broken.length > 0} onChange={e => change({ name: e.target.value })} />
@@ -476,25 +452,33 @@ function Pipelines({ preview }: { preview: boolean }) {
         <button type="button" className="btn" disabled={busy || dirty} title={dirty ? '先保存或还原修改' : undefined} onClick={() => void copy()}>复制</button>
         {dirty && <button type="button" className="btn" disabled={busy} onClick={() => { keep(current, null); setBroken([]); setFresh(n => n + 1); }}>还原</button>}
         {!template && <button type="button" className="btn" disabled={busy || dirty} title={dirty ? '先保存或还原修改' : '让其他项目也能用'} onClick={share}>存为公共模板</button>}
-        {usedId !== current.id && <button type="button" className="btn" disabled={busy} onClick={() => void use()}>{dirty ? '保存并用在本项目' : '用在本项目'}</button>}
         <button type="button" className="btn primary" disabled={busy || !dirty} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button>
       </span>
     </div>
+    {usedId !== current.id && <div className="notice row wrap pipe-unused">
+      <span className="grow">这条还没有用在本项目，本项目现在用的是「{inUse?.name}」。{template && '用的时候会复制一份并填上本项目的命令。'}</span>
+      <button type="button" className="btn tiny primary" disabled={busy} onClick={() => void use()}>{dirty ? '保存并用在本项目' : '用在本项目'}</button></div>}
     {template && <p className="small">公共模板，所有项目都能用。用的时候会复制一份并填上那个项目的命令；在这里改，不影响已经在用的。</p>}
     {shipped && <p className="small">{current.description}。这是自带的，改了会另存成你自己的一份，原来的不变。</p>}
+    {shipped && <p className="small">{outlineText(current)}</p>}
     {proposals.filter(x => (x.payload.proposal as PipelineProposal).base === current.id).map(card)}
     {changing ? <Asking sessionId={changing.session_id} />
-      : <AssistBar key={`ask ${current.id}`} project={activeProject} request={{ pipeline_id: current.id, draft: shown }} disabled={broken.length ? '先改好代码里的问题' : null} placeholder="说一句要改什么，例如：改数据库时先问我" onSent={() => void look()} />}
+      : <AssistBar key={`ask ${current.id}`} project={activeProject} request={{ definition: { id: current.id, draft: { ...shown, plan: shown.plan ?? [] } } }} disabled={broken.length ? '先改好代码里的问题' : null} placeholder="说一句要改什么，例如：开工前让 Claude 和 Codex 同时调研" onSent={() => void look()} />}
     {news && <div className="notice"><b>模板「{news.template}」更新了</b><PipelineChanges before={shown} after={news.draft} />
       <span className="row"><button type="button" className="btn tiny" onClick={() => { keep(current, { ...news.draft, name: shown.name }); void templateSeen(activeProject.id, current.id).then(look); }}>拿过来看看</button>
         <button type="button" className="btn tiny" onClick={() => void templateSeen(activeProject.id, current.id).then(look)}>不用</button></span></div>}
-    <div aria-live="polite">{problems.length > 0 && <div className="notice err"><b>{broken.length ? '代码里还有问题' : tidied && !check(tidied).length ? '顺序要调整，保存时会自动理顺' : '还不能保存'}</b>{problems.map(p => <span key={p}>{p}</span>)}
+    <div aria-live="polite">{problems.length > 0 && <div className="notice err"><b>{broken.length ? '代码里还有问题' : tidied && !check(tidied).length ? '顺序要调整，保存时会自动理顺' : '还不能保存'}</b>
+      {(mode === 'yaml' || broken.length ? problems : [...new Set(wrongIn(undefined).map(x => x.text))]).map(p => <span key={p}>{p}</span>)}
+      {mode === 'blocks' && located.some(x => x.part) && <span>原因写在标红的步骤旁边。</span>}
       {tidied && <button type="button" className="btn tiny" onClick={() => keep(current, tidied)}>现在就理顺</button>}</div>}</div>
     {problems.length === 0 && <Cautions list={cautions} />}
-    {mode === 'yaml' ? <YamlView key={`${keyOf(current)} ${fresh}`} shown={shown} onChange={draft => keep(current, draft)} onProblems={setBroken} />
-      : <div className="pipe-cols" key={current.id}>
-        <BlockColumn column="lane" blocks={shown.lane} onChange={lane => change({ lane })} ask={ask('lane')} />
-        <BlockColumn column="train" blocks={shown.train} onChange={train => change({ train })} ask={ask('train')} />
+    {mode === 'yaml' ? <YamlView key={`${keyOf(current)} ${fresh}`} shown={shown} onChange={draft => keep(current, draft)} onProblems={setBroken} help={`${PLAN_YAML_HELP}\n\n# lane 和 train 的其他写法\n${YAML_HELP}`} />
+      : <div key={current.id}>
+        <PlanColumn plan={shown.plan ?? []} onChange={plan => change({ plan })} problems={wrongIn('plan')} myBlocks={myBlocks} keepBlock={keepBlock} forgetBlock={forgetBlock} />
+        <div className="pipe-cols">
+          {(['lane', 'train'] as const).map(part => <BlockColumn key={part} column={part} blocks={shown[part]} onChange={blocks => change({ [part]: blocks })} ask={ask(part)}
+            problems={wrongIn(part)} mine={commandBlocks} forgetBlock={forgetBlock} exclude={hasPlan ? ['discuss'] : []} />)}
+        </div>
       </div>}
     {!template && <TrialPanel project={activeProject} draft={shown} extras={extras} onStarted={() => void look()} />}
     {!template && <Usage key={`usage-${current.id}`} pipeline={current} />}

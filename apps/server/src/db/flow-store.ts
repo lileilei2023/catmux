@@ -48,8 +48,8 @@ function item(row: Row): Item {
 }
 
 function pipeline(row: Row): Pipeline {
-  const { lane_json, train_json, ...rest } = row;
-  return { ...rest, lane: JSON.parse(String(lane_json)), train: JSON.parse(String(train_json)) } as unknown as Pipeline;
+  const { lane_json, train_json, plan_json, ...rest } = row;
+  return { ...rest, plan: plan_json ? JSON.parse(String(plan_json)) : [], lane: JSON.parse(String(lane_json)), train: JSON.parse(String(train_json)) } as unknown as Pipeline;
 }
 
 export class FlowStore {
@@ -83,9 +83,10 @@ export class FlowStore {
   // ---- Pipelines ----
 
   listPipelines(projectId?: string): Pipeline[] {
+    const from = 'SELECT p.*, x.plan_json FROM pipelines p LEFT JOIN pipeline_plans x ON x.pipeline_id = p.id';
     const own = projectId
-      ? this.rows<Row>('SELECT * FROM pipelines WHERE project_id = ? OR project_id IS NULL ORDER BY created_at', [projectId])
-      : this.rows<Row>('SELECT * FROM pipelines ORDER BY created_at');
+      ? this.rows<Row>(`${from} WHERE p.project_id = ? OR p.project_id IS NULL ORDER BY p.created_at, p.rowid`, [projectId])
+      : this.rows<Row>(`${from} ORDER BY p.created_at, p.rowid`);
     return [...BUILTIN_PIPELINES, ...own.map(pipeline)];
   }
 
@@ -101,20 +102,66 @@ export class FlowStore {
 
   createPipeline(projectId: string | null, draft: PipelineDraft): Pipeline {
     const id = newId('pip'); const now = Date.now();
-    this.db.prepare('INSERT INTO pipelines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, projectId, draft.name.trim(),
-      draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), now, now);
+    this.atomic(() => {
+      this.db.prepare('INSERT INTO pipelines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, projectId, draft.name.trim(),
+        draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), now, now);
+      this.setPlan(id, draft.plan ?? []);
+    });
     return this.getPipeline(id)!;
   }
 
+  /** A draft without a plan leaves the one there is. */
   updatePipeline(id: string, draft: PipelineDraft): Pipeline | null {
-    this.db.prepare('UPDATE pipelines SET name = ?, description = ?, lane_json = ?, train_json = ?, updated_at = ? WHERE id = ?')
-      .run(draft.name.trim(), draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), Date.now(), id);
+    this.atomic(() => {
+      this.db.prepare('UPDATE pipelines SET name = ?, description = ?, lane_json = ?, train_json = ?, updated_at = ? WHERE id = ?')
+        .run(draft.name.trim(), draft.description ?? '', JSON.stringify(draft.lane), JSON.stringify(draft.train), Date.now(), id);
+      if (draft.plan) this.setPlan(id, draft.plan);
+    });
     return this.getPipeline(id);
+  }
+
+  private setPlan(id: string, plan: Pipeline['plan']): void {
+    this.db.prepare('DELETE FROM pipeline_plans WHERE pipeline_id = ?').run(id);
+    if (plan.length) this.db.prepare('INSERT INTO pipeline_plans VALUES (?, ?)').run(id, JSON.stringify(plan));
   }
 
   deletePipeline(id: string): void {
     this.db.prepare('UPDATE projects SET pipeline_id = NULL WHERE pipeline_id = ?').run(id);
+    this.setPlan(id, []);
     this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(id);
+  }
+
+  /**
+   * Pipelines in three parts were kept in tables of their own, and a project's choice of one apart from
+   * projects.pipeline_id. Each becomes an ordinary pipeline under the same id, once; the old rows stay.
+   */
+  adoptDefinitions(projects: Array<Pick<Project, 'id' | 'pipeline_id' | 'workflow_template'>>): void {
+    if (!this.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'definitions'").length) return;
+    this.atomic(() => {
+      const found = this.rows<Row>(`SELECT d.*, v.content_json FROM definitions d
+        JOIN definition_versions v ON v.definition_id = d.id AND v.version = d.version
+        WHERE d.id NOT IN (SELECT id FROM adopted_definitions) ORDER BY d.created_at, d.rowid`);
+      for (const d of found) {
+        const owner = d.project_id as string | null;
+        const names = new Set(this.listPipelines(owner ?? undefined).filter((x) => x.project_id === owner).map((x) => x.name));
+        let name = String(d.name);
+        for (let n = 2; names.has(name); n += 1) name = `${String(d.name)} ${n}`;
+        const content = JSON.parse(String(d.content_json)) as Pick<Pipeline, 'plan' | 'lane' | 'train'>;
+        this.db.prepare('INSERT INTO pipelines VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(String(d.id), owner, name, String(d.description ?? ''),
+          JSON.stringify(content.lane), JSON.stringify(content.train), Number(d.created_at), Number(d.updated_at));
+        this.setPlan(String(d.id), content.plan ?? []);
+        this.db.prepare('INSERT INTO adopted_definitions VALUES (?)').run(String(d.id));
+      }
+      for (const project of projects) {
+        const x = this.getState<{ id: string; pipeline_id: string | null; template: string } | null>(project.id, 'definition');
+        if (!x) continue;
+        // Only a choice that still held: another pipeline chosen since, also by an older build, wins.
+        const held = x.pipeline_id === (project.pipeline_id ?? null) && x.template === project.workflow_template;
+        const chosen = held ? this.getPipeline(x.id) : null;
+        if (chosen && (chosen.project_id === null || chosen.project_id === project.id)) this.setProjectPipeline(project.id, chosen.id);
+        this.setState(project.id, 'definition', null);
+      }
+    });
   }
 
   setProjectPipeline(projectId: string, pipelineId: string | null): void {
@@ -351,6 +398,7 @@ export class FlowStore {
 
   deleteProject(projectId: string): void {
     this.definitions.deleteProject(projectId);
+    this.db.prepare('DELETE FROM pipeline_plans WHERE pipeline_id IN (SELECT id FROM pipelines WHERE project_id = ?)').run(projectId);
     for (const table of ['items', 'item_log', 'pull_requests', 'runs', 'pipelines', 'project_state', 'departures', 'departure_runs']) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
     }

@@ -1,7 +1,7 @@
 // The home page, requirements, pipelines, pull requests and departures.
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { ALL_SETTINGS, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validateDefinition, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type SaveResult, type Task } from '@relay/shared';
+import { EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validateDefinition, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type SaveResult, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -12,7 +12,7 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { applyProposal, askingNow, assist, seenTemplate, shareTemplate, templateNews, useTemplate } from '../scheduler/pipeline-ai.js';
-import { beyondPipelines, definitionOf, draftOf, myBlockOf, openedNow, previewOpen } from '../scheduler/pipeline-draft.js';
+import { definitionOf, draftOf, myBlockOf, pipelineDraftOf } from '../scheduler/pipeline-draft.js';
 import { startTrial, trialOf } from '../scheduler/trial.js';
 import { poolState } from '../scheduler/rules.js';
 import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
@@ -274,12 +274,10 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     (store.getPipeline(req.params.id) ? pipelineUsage(engine, req.params.id) : missing(reply, '流水线')));
 
   app.post<{ Body: { project_id?: string | null } }>('/api/pipelines', async (req, reply) => {
-    const closed = beyondPipelines(req.body);
-    if (closed.length) return reply.code(400).send({ error: closed.join('；'), problems: closed });
-    const draft = draftOf(req.body); const projectId = req.body?.project_id ?? null;
+    const projectId = req.body?.project_id ?? null;
     if (projectId && !db.getProject(projectId)) return missing(reply, '项目');
-    const problems = draft ? validatePipeline(draft, projectId === null) : ['流水线的内容不完整'];
-    if (!draft || problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
+    const { draft, problems } = pipelineDraftOf(req.body, { template: projectId === null });
+    if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     const made = store.createPipeline(projectId, draft);
     announce(projectId);
     return reply.code(201).send(made);
@@ -289,11 +287,8 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const old = store.getPipeline(req.params.id);
     if (!old) return missing(reply, '流水线');
     if (isShipped(old)) return reply.code(409).send({ error: '自带的流水线不能改，请复制一份', problems: ['自带的流水线不能改，请复制一份'] });
-    const closed = beyondPipelines(req.body);
-    if (closed.length) return reply.code(400).send({ error: closed.join('；'), problems: closed });
-    const draft = draftOf(req.body);
-    const problems = draft ? validatePipeline(draft, isTemplate(old)) : ['流水线的内容不完整'];
-    if (!draft || problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
+    const { draft, problems } = pipelineDraftOf(req.body, { template: isTemplate(old), plan: old.plan });
+    if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     const saved = store.updatePipeline(old.id, draft);
     announce(old.project_id);
     return saved;
@@ -308,7 +303,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     return { ok: true, id: old.id };
   });
 
-  // ---- Definitions and the user's own blocks: saved by name, in tables of their own ----
+  // ---- The user's own blocks: saved by name ----
 
   /** Whose it is: a project's, or with none, every project's. */
   const owner = (body: unknown): { projectId: string | null; id?: string } | null => {
@@ -323,57 +318,18 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     return reply.code(result.status === 'created' ? 201 : 200).send(result.saved);
   };
 
-  app.get<{ Querystring: { projectId?: string } }>('/api/definitions', async (req) => ({ definitions: store.definitions.list(req.query.projectId) }));
-
-  app.post('/api/definitions', async (req, reply) => {
-    const to = owner(req.body);
-    if (!to) return missing(reply, '项目');
-    const { draft, problems } = definitionOf(req.body, { opened: openedNow(), template: to.projectId === null });
-    if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
-    return answer(reply, store.definitions.save(to.projectId, draft, to.id), '流水线');
-  });
-
   app.get<{ Querystring: { projectId?: string } }>('/api/my-blocks', async (req) => ({ blocks: store.definitions.listBlocks(req.query.projectId) }));
 
   app.post('/api/my-blocks', async (req, reply) => {
     const to = owner(req.body);
     if (!to) return missing(reply, '项目');
-    const { draft, problems } = myBlockOf(req.body, { opened: openedNow() });
+    const { draft, problems } = myBlockOf(req.body);
     if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     return answer(reply, store.definitions.saveBlock(to.projectId, draft.name, draft.block, to.id), '积木');
   });
 
   app.delete<{ Params: { id: string } }>('/api/my-blocks/:id', async (req, reply) => {
-    if (!previewOpen()) return reply.code(409).send({ error: '还没有开放' });
     return store.definitions.deleteBlock(req.params.id) ? { ok: true } : missing(reply, '积木');
-  });
-
-  /** Whether the test switch for pipelines in three parts is on; the page shows nothing of them otherwise. */
-  app.get('/api/pipeline-preview', async () => ({ open: previewOpen() }));
-
-  /** Which pipeline in three parts a project goes by; null: one of the old ones. */
-  app.get<{ Params: { id: string } }>('/api/projects/:id/definition', async (req, reply) => {
-    const project = db.getProject(req.params.id);
-    if (!project) return missing(reply, '项目');
-    return { definition_id: store.definitions.chosen(project)?.id ?? null };
-  });
-
-  /** null goes back to the old pipeline the project had, which was left as it was all along. */
-  app.put<{ Params: { id: string }; Body: { definition_id?: unknown } }>('/api/projects/:id/definition', async (req, reply) => {
-    const project = db.getProject(req.params.id);
-    if (!project) return missing(reply, '项目');
-    const wanted = req.body?.definition_id ?? null;
-    if (wanted !== null) {
-      if (!previewOpen()) return reply.code(409).send({ error: '拆需求前的步骤还没有开放' });
-      const found = typeof wanted === 'string' ? store.definitions.get(wanted) : null;
-      if (!found || (found.project_id && found.project_id !== project.id)) return missing(reply, '流水线');
-      // A template may leave things open; what a project runs may not.
-      const problems = validateDefinition(found);
-      if (problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
-    }
-    store.definitions.choose(project, wanted as string | null);
-    announce(project.id);
-    return { definition_id: wanted };
   });
 
   app.get<{ Params: { id: string } }>('/api/projects/:id/suggested-commands', async (req, reply) => {
@@ -393,8 +349,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const text = typeof b.text === 'string' ? b.text.slice(0, 4000) : '';
     let definition: PipelineAssistRequest['definition'];
     if (b.definition !== undefined) {
-      if (!previewOpen()) return reply.code(409).send({ error: '拆需求前的步骤还没有开放' });
-      const parsed = definitionOf(b.definition?.draft, { opened: ALL_SETTINGS, template: true });
+      const parsed = definitionOf(b.definition?.draft, { template: true });
       if (!parsed.draft) return reply.code(400).send({ error: parsed.problems.join('；'), problems: parsed.problems });
       definition = { draft: parsed.draft, ...(typeof b.definition.id === 'string' && b.definition.id ? { id: b.definition.id } : {}) };
     }

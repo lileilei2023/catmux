@@ -57,7 +57,7 @@ export class ConversationFlow {
 
   /** The project's pipeline has steps before requirements are split. */
   private research(project: Project): boolean {
-    return Boolean(this.ctx.db.flow.definitions.chosen(project)?.plan.some((x) => x.on));
+    return this.ctx.db.flow.pipelineFor(project).plan.some((x) => x.on);
   }
 
   public observe(sessionId: string, text: string): void {

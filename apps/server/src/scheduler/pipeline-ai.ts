@@ -3,12 +3,12 @@
 // what the user keeps is stored, and runs without asking anybody again.
 
 import {
-  ALL_SETTINGS, COMMAND_KEYS, FLOW_AGENTS, STARTS, asTemplate, buildDefinitionPrompt, buildPipelineChangePrompt, diffPlan, parseDefinitionAnswer, buildPipelinePrompt, diffBlocks, fillTemplate, hasPipelineAnswer, isShipped, isTemplate, parsePipelineAnswer, validatePipeline,
+  COMMAND_KEYS, FLOW_AGENTS, asTemplate, blockLabel, buildDefinitionPrompt, buildPipelineChangePrompt, diffPlan, parseDefinitionAnswer, buildPipelinePrompt, diffBlocks, fillTemplate, hasPipelineAnswer, isShipped, isTemplate, parsePipelineAnswer, validateDefinition, validatePipeline,
   type AgentCli, type CommandSuggestions, type CreateSessionRequest, type DefinitionDraft, type Pipeline, type PipelineAssistRequest, type PipelineBrief, type PipelineDraft, type PipelineProposal, type Project, type Session,
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { suggestCommands } from './commands.js';
-import { definitionOf, draftOf, previewOpen } from './pipeline-draft.js';
+import { definitionOf, draftOf } from './pipeline-draft.js';
 import { TaskAdmissionError } from './queue.js';
 import { trialOf } from './trial.js';
 
@@ -55,6 +55,15 @@ export async function assist(ctx: RouteContext, project: Project, req: PipelineA
   const base = req.pipeline_id ? store.getPipeline(req.pipeline_id) : null;
   if (req.pipeline_id && (!base || (base.project_id && base.project_id !== project.id))) throw new TaskAdmissionError('这条流水线不存在或属于别的项目', 'NO_PIPELINE', 404);
   if (base && !req.text.trim()) throw new TaskAdmissionError('说一句要改什么', 'NO_TEXT', 400);
+  // With steps before the split, all three parts are shown to the model and may change.
+  if (base?.plan.some((x) => x.on)) {
+    const draft = { ...base, ...req.draft, plan: req.draft?.plan ?? base.plan };
+    const step = req.step && draft[req.step.column]?.[req.step.index];
+    if (req.step && !step) throw new TaskAdmissionError('这一步不在了，刷新后再试', 'NO_STEP', 409);
+    // Asked about one step: said in words, since the model is shown all three parts.
+    const text = req.step ? `只改「${req.step.column === 'lane' ? '每条 lane' : '整趟班车'}」的第 ${req.step.index + 1} 步「${blockLabel(step!)}」：${req.text}` : req.text;
+    return assistDefinition(ctx, project, { ...req, text }, { id: base.id, draft }, open);
+  }
   const draft = base ? req.draft ?? plain(base) : null;
   if (draft && req.step && !draft[req.step.column]?.[req.step.index]) throw new TaskAdmissionError('这一步不在了，刷新后再试', 'NO_STEP', 409);
   const asked = askedOf(ctx, project.id);
@@ -95,17 +104,24 @@ export async function assist(ctx: RouteContext, project: Project, req: PipelineA
 /** The same asking for a pipeline in three parts: the same chats, the same card, nothing saved before it is agreed to. */
 async function assistDefinition(ctx: RouteContext, project: Project, req: PipelineAssistRequest, target: NonNullable<PipelineAssistRequest['definition']>,
   open: (payload: CreateSessionRequest) => Promise<string>): Promise<string> {
-  const saved = target.id ? ctx.db.flow.definitions.get(target.id) : null;
+  const saved = target.id ? ctx.db.flow.getPipeline(target.id) : null;
   if (target.id && (!saved || (saved.project_id && saved.project_id !== project.id))) throw new TaskAdmissionError('这条流水线不存在或属于别的项目', 'NO_PIPELINE', 404);
   if (!req.text.trim()) throw new TaskAdmissionError('说一句要改什么', 'NO_TEXT', 400);
-  const base = `definition:${saved?.id ?? ''}`;
+  const base = saved?.id ?? null;
   if (askingNow(ctx, project.id).some((x) => x.base === base)) throw new TaskAdmissionError('AI 正在处理上一条要求，等它给出结果', 'ASKED', 409);
   const asked = askedOf(ctx, project.id);
-  // The chat that changed it before still knows why.
-  const again = Object.entries(asked).filter(([, x]) => x.own && x.base === base).sort((a, b) => b[1].at - a[1].at)
-    .map(([x]) => ctx.db.getSession(x)).find((s) => s && !s.archived && !busy(s) && (!req.agent_cli || s.agent_cli === req.agent_cli)) ?? null;
+  // Asked in a chat, or the chat that changed it before, which still knows why.
+  let again = req.session_id ? ctx.db.getSession(req.session_id) : null;
+  if (req.session_id) {
+    if (!again || again.project_id !== project.id || again.archived) throw new TaskAdmissionError('这个对话不能用了', 'NO_CHAT', 409);
+    if (!FLOW_AGENTS.includes(again.agent_cli ?? 'claude')) throw new TaskAdmissionError('自定义命令的对话读不到回复，换一个对话', 'NO_CHAT', 409);
+    if (busy(again)) throw new TaskAdmissionError('对话正在忙，等它停下再改', 'BUSY', 409);
+  } else if (base) {
+    again = Object.entries(asked).filter(([, x]) => x.own && x.base === base).sort((a, b) => b[1].at - a[1].at)
+      .map(([x]) => ctx.db.getSession(x)).find((s) => s && !s.archived && !busy(s) && (!req.agent_cli || s.agent_cli === req.agent_cli)) ?? null;
+  }
   const prompt = buildDefinitionPrompt({ text: req.text, commands: commandsOf(project), failures: failuresOf(ctx, project.id) }, target.draft);
-  const note: Asked = { base, before: target.draft as PipelineDraft, at: Date.now(), own: true, definition: { id: saved?.id ?? null, version: saved?.version ?? null } };
+  const note: Asked = { base, before: target.draft as PipelineDraft, at: Date.now(), own: !req.session_id, definition: { id: saved?.id ?? null, version: saved?.updated_at ?? null } };
   if (again) {
     remember(ctx, project.id, again.id, note);
     await ctx.deliver(again, prompt);
@@ -127,7 +143,7 @@ function offer(ctx: RouteContext, project: Project, sessionId: string, proposal:
   ctx.engine.note(sessionId, '流水线放在「设置 → 流水线」等你确认，现在什么都没改。');
 }
 
-const checkDefinition = (raw: unknown, template = false) => definitionOf(raw, { opened: ALL_SETTINGS, template });
+const checkDefinition = (raw: unknown, template = false) => definitionOf(raw, { template });
 
 function readDefinition(ctx: RouteContext, project: Project, sessionId: string, asked: Asked, text: string): boolean {
   const answer = parseDefinitionAnswer(text, draftOf, checkDefinition);
@@ -148,22 +164,22 @@ function readDefinition(ctx: RouteContext, project: Project, sessionId: string, 
 }
 
 function applyDefinition(ctx: RouteContext, project: Project, proposal: PipelineProposal): string {
-  if (!previewOpen()) throw new TaskAdmissionError('拆需求前的步骤还没有开放', 'NOT_OPEN', 409);
-  const store = ctx.db.flow.definitions;
+  const store = ctx.db.flow;
   const { why, ...next } = proposal.pipelines[0];
   const id = proposal.definition!.id;
-  const old = id ? store.get(id) : null;
+  const old = id ? store.getPipeline(id) : null;
   if (id && !old) throw new TaskAdmissionError('这条流水线已经删除了', 'NO_PIPELINE', 409);
-  if (old && old.version !== proposal.definition!.version) throw new TaskAdmissionError('AI 处理期间这条流水线被改过，请重新让它改', 'CHANGED', 409);
-  const owner = old ? old.project_id : project.id;
-  // One that was never saved does not overwrite another that happens to have its name.
-  const names = store.list(project.id).filter((x) => x.project_id === project.id).map((x) => x.name);
-  const name = old ? next.name : freeName([...names, ...STARTS.map((x) => x.name)], next.name);
-  const { draft, problems } = checkDefinition({ ...next, name, description: why }, owner === null);
+  if (old && old.updated_at !== proposal.definition!.version) throw new TaskAdmissionError('AI 处理期间这条流水线被改过，请重新让它改', 'CHANGED', 409);
+  const shipped = Boolean(old && isShipped(old));
+  const owner = old && !shipped ? old.project_id : project.id;
+  const { draft, problems } = checkDefinition({ ...next, description: why }, owner === null);
   if (!draft) throw new TaskAdmissionError(problems.join('；'), 'BAD_PIPELINE', 409);
-  const result = store.save(owner, draft, old?.id);
-  if (result.status !== 'created' && result.status !== 'updated') throw new TaskAdmissionError('这条流水线已经删除了', 'NO_PIPELINE', 409);
-  return result.saved.id;
+  if (old && !shipped) return store.updatePipeline(old.id, draft)!.id;
+  // A new one does not take the name of another.
+  const names = store.listPipelines(project.id).map((x) => x.name);
+  const made = store.createPipeline(project.id, { ...draft, name: freeName(names, draft.name) }).id;
+  if (old && store.pipelineFor(project).id === old.id) ctx.db.updateProject(project.id, { pipeline_id: made });
+  return made;
 }
 
 /** Chats that are working on a pipeline right now. */
@@ -222,9 +238,9 @@ export function applyProposal(ctx: RouteContext, project: Project, needId: strin
     } else if (base) {
       const old = store.getPipeline(base); const next = pipelines[0];
       if (!old) throw new TaskAdmissionError('这条流水线已经删除了', 'NO_PIPELINE', 409);
-      const draft: PipelineDraft = { name: next.name, description: old.description, lane: next.lane, train: next.train };
+      const draft: PipelineDraft = { name: next.name, description: old.description, lane: next.lane, train: next.train, plan: old.plan };
       const own = !isShipped(old);
-      const problems = validatePipeline(draft, isTemplate(old));
+      const problems = validateDefinition({ ...draft, plan: old.plan }, isTemplate(old));
       if (problems.length) throw new TaskAdmissionError(problems.join('；'), 'BAD_PIPELINE', 409);
       const inUse = store.pipelineFor(project).id === old.id;
       id = own ? store.updatePipeline(old.id, draft)!.id : store.createPipeline(project.id, { ...draft, name: freeName(names(), before?.name === draft.name ? `${draft.name}（我的）` : draft.name) }).id;
@@ -253,7 +269,7 @@ export function applyProposal(ctx: RouteContext, project: Project, needId: strin
 export function shareTemplate(ctx: RouteContext, from: Pipeline): Pipeline {
   const store = ctx.db.flow;
   const names = store.listPipelines().filter((x) => x.project_id === null).map((x) => x.name);
-  const made = store.createPipeline(null, { ...asTemplate(plain(from)), name: freeName(names, from.name.replace(/（我的）$/, '')) });
+  const made = store.createPipeline(null, { ...asTemplate({ ...plain(from), plan: from.plan }), name: freeName(names, from.name.replace(/（我的）$/, '')) });
   // The one it was made from counts as a copy of it: what changes there later is news for this project too.
   if (from.project_id) remembered(ctx, from.project_id, from.id, made);
   return made;
@@ -269,7 +285,7 @@ export async function useTemplate(ctx: RouteContext, project: Project, template:
   const store = ctx.db.flow;
   const found: CommandSuggestions = await suggestCommands(ctx.engine.exec(project), project.cwd).catch(() => ({}));
   const own = store.listPipelines(project.id).filter((x) => x.project_id === project.id);
-  const { draft, open } = fillTemplate(plain(template), own.flatMap((x) => [...x.lane, ...x.train]), { ...found, ...commandsOf(project) });
+  const { draft, open } = fillTemplate({ ...plain(template), plan: template.plan }, own.flatMap((x) => [...x.lane, ...x.train]), { ...found, ...commandsOf(project) });
   const problems = validatePipeline(draft);
   if (problems.length) throw new Error(problems.join('；'));
   const pipeline = store.createPipeline(project.id, { ...draft, name: freeName(store.listPipelines(project.id).filter((x) => x.id !== template.id).map((x) => x.name), template.name) });

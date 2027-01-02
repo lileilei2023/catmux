@@ -879,6 +879,9 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           }
           case 'pipelines':
             setPipelinesVersion(v => v + 1);
+            // Which one a project uses is on the project: a change made elsewhere shows without a reload.
+            void apiClient.listProjects().then(setProjects, () => {});
+            invalidateHome();
             break;
           case 'needs_you': {
             const item = env.data;

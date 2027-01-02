@@ -82,7 +82,7 @@ export async function launchPoolGroup(ctx: RouteContext, ids: string[], choice: 
         project_id: project.id, context, title: titleOf(chosen), description: detail,
         acceptance: chosen.flatMap(x => x.accept), status: 'ready', runner_mode: 'native',
       });
-      if (pipeline) engine.store.pinPipeline('tasks', made.id, pipeline);
+      engine.store.pinPipeline('tasks', made.id, pipeline ?? engine.store.pipelineFor(project));
       for (const x of chosen) engine.store.updateItem(x.id, { task_id: made.id, status: 'doing' });
       return made;
     });

@@ -52,13 +52,16 @@ export interface Pipeline {
   project_id: string | null;
   name: string;
   description: string;
+  /** The steps before requirements are split; empty: a message is split at once. */
+  plan: PlanCell[];
   lane: PipelineBlock[];
   train: PipelineBlock[];
   created_at: number;
   updated_at: number;
 }
 
-export type PipelineDraft = Pick<Pipeline, 'name' | 'lane' | 'train'> & { description?: string };
+/** plan left out when saving over one: it stays as it is. */
+export type PipelineDraft = Pick<Pipeline, 'name' | 'lane' | 'train'> & { description?: string; plan?: PlanCell[] };
 
 /** What the editor and the timeline show for each block. */
 export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens: 'no' | 'yes' | 'conflict' }> = {
@@ -126,14 +129,25 @@ const b = (kind: BlockKind, extra: Partial<PipelineBlock> = {}): PipelineBlock =
   ...extra,
 });
 
+const SHIPPING = () => ({ lane: [b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')], train: [b('check'), b('confirm'), b('merge'), b('release')] });
+const look = (id: string, agent: 'claude' | 'codex', name: string, prompt: string): PlanStep => ({ id, kind: 'ask', on: true, name, agent, prompt });
+const CODE = () => look('code', 'claude', '代码现状', '调研现有代码是怎么做的，哪些地方会受影响');
+const READ_AND_SPLIT = (): PlanCell[] => [{ id: 'look', kind: 'wait', on: true, name: '看计划', prompt: '方案和要花的时间' }, { id: 'split', kind: 'split', on: true }];
+
 export const BUILTIN_PIPELINES: Pipeline[] = [
+  { id: 'builtin:train', name: '直接做', description: '不调研，一句话直接拆需求开工', ...SHIPPING() },
+  { id: 'builtin:research', name: '先调研再做', description: '开工前先看一遍代码，写出计划给你看', plan: [CODE(), ...READ_AND_SPLIT()], ...SHIPPING() },
   {
-    id: 'builtin:train', name: '班车', description: '每条 lane 一个 PR，攒成一趟车，确认后合进主干并发布',
-    lane: [b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
-    train: [b('check'), b('confirm'), b('merge'), b('release')],
+    id: 'builtin:research_both', name: '两家同时调研再做', description: 'Claude 和 Codex 同时调研，汇总成计划给你看',
+    plan: [{ id: 'both', kind: 'group' as const, on: true, steps: [CODE(), look('options', 'codex', '可选方案', '调研可选方案和别人的做法，写出各自的代价')], gather: { id: 'sum', name: '计划' } }, ...READ_AND_SPLIT()],
+    ...SHIPPING(),
   },
   {
-    id: 'builtin:discuss', name: '先讨论再做', description: '独立的 Claude 和 Codex 先讨论出一份计划，你点头后再拆需求，之后和班车一样',
+    id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
+    lane: [b('prepare'), b('develop'), b('check')], train: [],
+  },
+  {
+    id: 'builtin:discuss', name: '先讨论再做', description: '独立的 Claude 和 Codex 先讨论出一份计划，你点头后再拆需求，之后和「直接做」一样',
     lane: [b('discuss'), b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
     train: [b('check'), b('confirm'), b('merge'), b('release')],
   },
@@ -146,11 +160,10 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
     lane: [b('prepare'), b('develop'), b('check'), b('open_pr', { labels: ['train'] })],
     train: [b('confirm'), b('release')],
   },
-  {
-    id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
-    lane: [b('prepare'), b('develop'), b('check')], train: [],
-  },
-].map((p) => ({ ...p, project_id: null, created_at: 0, updated_at: 0 }));
+].map((p) => ({ plan: [] as PlanCell[], ...p, project_id: null, created_at: 0, updated_at: 0 }));
+
+/** The ones offered when a new pipeline is made. */
+export const TEMPLATE_IDS = ['builtin:train', 'builtin:research', 'builtin:research_both', 'builtin:changes_only'];
 
 export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;
@@ -159,67 +172,94 @@ export function pipelineIdForTemplate(template: WorkflowTemplate): string {
 const LANE_KINDS = new Set<BlockKind>(['prepare', 'develop', 'check', 'review', 'open_pr', 'merge', 'custom']);
 const TRAIN_KINDS = new Set<BlockKind>(['check', 'review', 'confirm', 'merge', 'release', 'custom']);
 
+/**
+ * A reason for not saving, and the step it is about: the part, its place in that part's list, and for a step
+ * inside a group its id. Without a place it is about the whole part, without a part about the pipeline.
+ */
+export interface Problem { text: string; part?: 'plan' | 'lane' | 'train'; index?: number; id?: string }
+
+const texts = (list: Problem[]): string[] => [...new Set(list.map((x) => x.text))];
+
 /** Reasons a pipeline cannot be saved, in plain words. Empty when it is fine. */
-export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>, /** A template may leave commands open. */ template = false): string[] {
-  const problems: string[] = [];
-  const lane = laneSteps(p.lane).map((x) => x.kind);
-  const talks = p.lane.filter((x) => x.on).flatMap((x, i) => (x.kind === 'discuss' ? [i] : []));
-  const train = p.train.filter((x) => x.on).map((x) => x.kind);
+export const validatePipeline = (p: Pick<Pipeline, 'name' | 'lane' | 'train'>, /** A template may leave commands open. */ template = false): string[] =>
+  texts(blockProblems(p, template));
+
+function blockProblems(p: Pick<Pipeline, 'name' | 'lane' | 'train'>, template: boolean): Problem[] {
+  const problems: Problem[] = [];
+  const on = (list: PipelineBlock[]) => list.map((x, index) => ({ x, index })).filter((e) => e.x.on);
+  const lane = on(p.lane).filter((e) => e.x.kind !== 'discuss');
+  const talks = on(p.lane);
+  const train = on(p.train);
   const say = (kind: BlockKind) => `「${BLOCK_INFO[kind].label}」`;
-  if (!p.name.trim()) problems.push('给流水线起个名字');
-  if (talks.length > 1) problems.push('「讨论计划」只能有一个');
-  if (talks.some((i) => i > 0)) problems.push('「讨论计划」要放在最前面');
-  for (const kind of lane) if (!LANE_KINDS.has(kind)) problems.push(`${say(kind)}只能放在整趟班车里`);
-  for (const kind of train) if (!TRAIN_KINDS.has(kind)) problems.push(`${say(kind)}只能放在每条 lane 里`);
-  if (lane.filter((k) => k === 'develop').length !== 1) problems.push('每条 lane 要有且只有一个「开发」');
-  if (lane[0] !== 'prepare') problems.push('每条 lane 要从「准备」开始');
+  const kinds = (list: typeof lane) => list.map((e) => e.x.kind);
+  const [L, T] = [kinds(lane), kinds(train)];
+  /** On the step of that kind, the last one unless said; on the part when it has none. */
+  const add = (part: 'lane' | 'train', text: string, kind?: BlockKind, at?: number) => {
+    const list = part === 'lane' ? talks : train;
+    const index = at ?? (kind ? list.filter((e) => e.x.kind === kind).at(-1)?.index : undefined);
+    problems.push({ text, part, ...(index === undefined ? {} : { index }) });
+  };
+  if (!p.name.trim()) problems.push({ text: '给流水线起个名字' });
+  const discuss = talks.flatMap((e, i) => (e.x.kind === 'discuss' ? [{ i, index: e.index }] : []));
+  if (discuss.length > 1) add('lane', '「讨论计划」只能有一个', 'discuss');
+  if (discuss.some((d) => d.i > 0)) add('lane', '「讨论计划」要放在最前面', 'discuss');
+  for (const e of lane) if (!LANE_KINDS.has(e.x.kind)) add('lane', `${say(e.x.kind)}只能放在整趟班车里`, undefined, e.index);
+  for (const e of train) if (!TRAIN_KINDS.has(e.x.kind)) add('train', `${say(e.x.kind)}只能放在每条 lane 里`, undefined, e.index);
+  if (L.filter((k) => k === 'develop').length !== 1) add('lane', '每条 lane 要有且只有一个「开发」', 'develop');
+  if (L[0] !== 'prepare') add('lane', '每条 lane 要从「准备」开始', 'prepare');
   for (const kind of ['prepare', 'open_pr', 'merge'] as const) {
-    if (lane.filter((k) => k === kind).length > 1) problems.push(`每条 lane 只能有一个${say(kind)}`);
+    if (L.filter((k) => k === kind).length > 1) add('lane', `每条 lane 只能有一个${say(kind)}`, kind);
   }
   for (const kind of ['confirm', 'merge', 'release'] as const) {
-    if (train.filter((k) => k === kind).length > 1) problems.push(`整趟班车只能有一个${say(kind)}`);
+    if (T.filter((k) => k === kind).length > 1) add('train', `整趟班车只能有一个${say(kind)}`, kind);
   }
-  const develop = lane.indexOf('develop');
+  const develop = L.indexOf('develop');
   for (const kind of ['check', 'review', 'open_pr', 'merge'] as const) {
-    const at = lane.indexOf(kind);
-    if (at >= 0 && at < develop) problems.push(`${say(kind)}要放在「开发」后面`);
+    const at = L.indexOf(kind);
+    if (at >= 0 && at < develop) add('lane', `${say(kind)}要放在「开发」后面`, undefined, lane[at].index);
   }
-  const laneMerge = lane.indexOf('merge');
-  if (laneMerge >= 0 && !lane.slice(0, laneMerge).includes('check')) problems.push('「合并」前面要有「检查」');
-  if (laneMerge >= 0 && laneMerge !== lane.length - 1) problems.push('「合并」要放在每条 lane 的最后');
-  if (train.includes('merge') && laneMerge < 0) problems.push('整趟班车要「合并」，每条 lane 就得先「合并」上车');
-  if (laneMerge >= 0 && !train.includes('merge')) problems.push('每条 lane 合并上车后，整趟班车也要有「合并」才能进主干');
-  const release = train.indexOf('release');
-  if (release >= 0 && release !== train.length - 1) problems.push(train.slice(release).includes('custom') ? '「发布」要放在最后，发布之后要跑的写进发布命令里' : '「发布」要放在最后');
-  const confirm = train.indexOf('confirm');
-  if (confirm >= 0 && train.some((k, i) => i < confirm && (k === 'merge' || k === 'release'))) {
-    problems.push('「确认」要放在「合并」和「发布」前面');
+  const laneMerge = L.indexOf('merge');
+  if (laneMerge >= 0 && !L.slice(0, laneMerge).includes('check')) add('lane', '「合并」前面要有「检查」', 'merge');
+  if (laneMerge >= 0 && laneMerge !== L.length - 1) add('lane', '「合并」要放在每条 lane 的最后', 'merge');
+  if (T.includes('merge') && laneMerge < 0) add('train', '整趟班车要「合并」，每条 lane 就得先「合并」上车', 'merge');
+  if (laneMerge >= 0 && !T.includes('merge')) add('train', '每条 lane 合并上车后，整趟班车也要有「合并」才能进主干');
+  const release = T.indexOf('release');
+  if (release >= 0 && release !== T.length - 1) add('train', T.slice(release).includes('custom') ? '「发布」要放在最后，发布之后要跑的写进发布命令里' : '「发布」要放在最后', 'release');
+  const confirm = T.indexOf('confirm');
+  if (confirm >= 0 && T.some((k, i) => i < confirm && (k === 'merge' || k === 'release'))) {
+    add('train', '「确认」要放在「合并」和「发布」前面', 'confirm');
   }
-  problems.push(...customProblems(p.lane.filter((x) => x.on), p.train.filter((x) => x.on), template));
+  problems.push(...customProblems(talks, train, template));
   // Without a merge of its own, the project's script lands the pull requests.
-  if (release >= 0 && !train.includes('merge') && !lane.includes('open_pr')) {
-    problems.push('由项目脚本合并时，每条 lane 要先「开 PR」');
+  if (release >= 0 && !T.includes('merge') && !L.includes('open_pr')) {
+    add('lane', '由项目脚本合并时，每条 lane 要先「开 PR」');
   }
-  return [...new Set(problems)];
+  return problems;
 }
 
-function customProblems(lane: PipelineBlock[], train: PipelineBlock[], template: boolean): string[] {
-  const problems: string[] = [];
-  for (const x of [...lane, ...train]) if (x.onFail === 'continue' && !mayContinue(x.kind)) problems.push(`「${blockLabel(x)}」没通过时不能照样往下走`);
-  const custom = [...lane, ...train].filter((x) => x.kind === 'custom');
-  if (custom.some((x) => !x.name?.trim())) problems.push('给自定义步骤起个名字');
-  if (!template) for (const x of custom) if (!x.command?.trim()) problems.push(`「${blockLabel(x)}」还没有写命令`);
-  const names = custom.map((x) => x.name?.trim()).filter(Boolean);
-  for (const name of new Set(names.filter((x, i) => names.indexOf(x) !== i))) problems.push(`有两个步骤都叫「${name}」，换个名字才分得清`);
-  const develop = lane.findIndex((x) => x.kind === 'develop');
-  for (const [i, x] of lane.entries()) {
-    if (x.kind === 'custom' && i < develop) problems.push(`「${blockLabel(x)}」要放在「开发」后面：这时还没有改动，安装之类的准备写进「准备」`);
+type Placed = { x: PipelineBlock; index: number };
+function customProblems(lane: Placed[], train: Placed[], template: boolean): Problem[] {
+  const problems: Problem[] = [];
+  const all = [...lane.map((e) => ({ ...e, part: 'lane' as const })), ...train.map((e) => ({ ...e, part: 'train' as const }))];
+  const add = (e: (typeof all)[number], text: string) => problems.push({ text, part: e.part, index: e.index });
+  for (const e of all) if (e.x.onFail === 'continue' && !mayContinue(e.x.kind)) add(e, `「${blockLabel(e.x)}」没通过时不能照样往下走`);
+  const custom = all.filter((e) => e.x.kind === 'custom');
+  for (const e of custom) if (!e.x.name?.trim()) add(e, '给自定义步骤起个名字');
+  if (!template) for (const e of custom) if (!e.x.command?.trim()) add(e, `「${blockLabel(e.x)}」还没有写命令`);
+  const names = custom.map((e) => e.x.name?.trim()).filter(Boolean);
+  for (const name of new Set(names.filter((x, i) => names.indexOf(x) !== i))) {
+    add(custom.filter((e) => e.x.name?.trim() === name).at(-1)!, `有两个步骤都叫「${name}」，换个名字才分得清`);
   }
-  const merge = train.findIndex((x) => x.kind === 'merge');
-  for (const [i, x] of train.entries()) {
+  const develop = lane.findIndex((e) => e.x.kind === 'develop');
+  for (const e of all.filter((x) => x.part === 'lane')) {
+    if (e.x.kind === 'custom' && lane.findIndex((x) => x.index === e.index) < develop) add(e, `「${blockLabel(e.x)}」要放在「开发」后面：这时还没有改动，安装之类的准备写进「准备」`);
+  }
+  const merge = train.findIndex((e) => e.x.kind === 'merge');
+  for (const [i, { x }] of train.entries()) {
     if (x.kind !== 'custom' || x.onFail !== 'fix_once') continue;
-    if (merge < 0) problems.push(`「${blockLabel(x)}」不能设成发回去修：整趟班车不由 Saidone 合并，修好的改动上不了车`);
-    else if (i > merge) problems.push(`「${blockLabel(x)}」不能设成发回去修：它在「合并」后面，改动已经进了主干，只能停下来`);
+    const e = all.find((y) => y.x === x && y.part === 'train')!;
+    if (merge < 0) add(e, `「${blockLabel(x)}」不能设成发回去修：整趟班车不由 Saidone 合并，修好的改动上不了车`);
+    else if (i > merge) add(e, `「${blockLabel(x)}」不能设成发回去修：它在「合并」后面，改动已经进了主干，只能停下来`);
   }
   return problems;
 }
@@ -265,9 +305,30 @@ export function pipelineCautions(
   return out;
 }
 
+/** The steps of a pipeline in the order they are walked, by the names the page shows them under. */
+export function outline(p: { plan?: PlanCell[]; lane: PipelineBlock[]; train: PipelineBlock[] }, /** false: the chat cannot lead a discussion. */ talks = true): Array<{ label: string; train?: boolean }> {
+  const plan = (p.plan ?? []).filter((x) => x.on).flatMap((x) => (x.kind === 'group'
+    ? [{ label: x.steps.filter((s) => s.on).map(cellLabel).join('＋') }, { label: x.gather.name?.trim() || '汇总' }]
+    : [{ label: cellLabel(x) }]));
+  return [...plan, ...p.lane.filter((x) => x.on && (talks || x.kind !== 'discuss')).map((x) => ({ label: blockLabel(x) })),
+    ...p.train.filter((x) => x.on).map((x) => ({ label: blockLabel(x), train: true }))];
+}
+
+/** One line: the order of the steps, which are done side by side, and where it stops to ask. */
+export function outlineText(p: { plan?: PlanCell[]; lane: PipelineBlock[]; train: PipelineBlock[] }): string {
+  const beside = new Set((p.plan ?? []).flatMap((x) => (x.on && x.kind === 'group' ? [x.steps.filter((s) => s.on).map(cellLabel).join('＋')] : [])));
+  const order = outline(p).map((x) => (beside.has(x.label) ? `${x.label}（同时做）` : x.label)).join(' → ');
+  const stops = [
+    ...(p.plan ?? []).filter((x) => x.on && x.kind === 'wait').map(cellLabel),
+    ...p.lane.filter((x) => x.on && x.kind === 'discuss' && x.ask !== false).map(() => '看计划'),
+    ...p.train.filter((x) => x.on && x.kind === 'confirm').map(() => '上线前确认'),
+  ];
+  return `${order}。${stops.length ? `会停下来问你：${stops.join('、')}` : '不会停下来问你'}`;
+}
+
 // ============================================================================
-// Definitions: a pipeline in three parts, before the split, every lane, the
-// whole train. Only the first part can do things side by side, one level deep.
+// The three parts of a pipeline: before the split, every lane, the whole
+// train. Only the first part can do things side by side, one level deep.
 // The rules here are the only copy; the editor and the server both use them.
 // ============================================================================
 
@@ -334,13 +395,8 @@ export function cellLabel(x: { kind?: unknown; name?: unknown }): string {
   return String(x.kind);
 }
 
-/**
- * What users may save today: a block that is not listed, or a setting that is not
- * listed for it, is refused, never dropped. The plan's blocks, groups and their
- * gathering are not open yet.
- */
-export type Opened = Readonly<Record<string, readonly string[] | undefined>>;
-export const OPENED: Opened = {
+/** The settings each block, group and gathering may have. */
+export const BLOCK_SETTINGS: Readonly<Record<string, readonly string[] | undefined>> = {
   discuss: ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'rounds', 'ask', 'prompt', 'onFail', 'fixes'],
   prepare: ['command', 'onFail', 'fixes'],
   develop: ['agent', 'model', 'effort', 'prompt', 'onFail', 'fixes'],
@@ -354,9 +410,8 @@ export const OPENED: Opened = {
 };
 
 const WORKER = ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'prompt'];
-/** Everything there is, open or not. */
-export const ALL_SETTINGS: Opened = {
-  ...OPENED,
+export const ALL_SETTINGS: Readonly<Record<string, readonly string[] | undefined>> = {
+  ...BLOCK_SETTINGS,
   ask: ['name', ...WORKER], wait: ['name', 'prompt'], split: ['name', 'prompt'],
   group: [], gather: ['name', ...WORKER],
 };
@@ -366,26 +421,26 @@ type Loose = Record<string, unknown>;
 const isObject = (x: unknown): x is Loose => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
 const filled = (x: unknown) => x !== undefined && x !== null && x !== '';
 
-/** Blocks and settings that are not open. Takes anything, as it arrived, so that nothing gets lost unnoticed. */
-export function closedProblems(content: { plan?: unknown; lane?: unknown; train?: unknown }, opened: Opened = OPENED): string[] {
+/** Blocks and settings there are none of. Takes anything, as it arrived, so that nothing gets lost unnoticed. */
+export function closedProblems(content: { plan?: unknown; lane?: unknown; train?: unknown }, opened = ALL_SETTINGS): string[] {
   const problems: string[] = [];
   const one = (x: unknown, kind?: string, depth = 0): void => {
     if (!isObject(x)) return;
     const k = kind ?? String(x.kind);
     const label = cellLabel({ kind: k, name: x.name });
     const settings = Object.hasOwn(opened, k) ? opened[k] : undefined;
-    if (!settings) problems.push(`「${label}」还没有开放`);
+    if (!settings) problems.push(`「${label}」不认识，存不了`);
     else for (const key of Object.keys(x)) {
-      if (!SHAPE.has(key) && filled(x[key]) && !settings.includes(key)) problems.push(`「${label}」的设置「${key}」还没有开放`);
+      if (!SHAPE.has(key) && filled(x[key]) && !settings.includes(key)) problems.push(`「${label}」的设置「${key}」不认识`);
     }
     // Groups do not nest; one level further is enough to say what is in there.
     if (depth > 1) return;
     if (x.steps !== undefined) {
-      if (k !== 'group') problems.push(`「${label}」的设置「steps」还没有开放`);
+      if (k !== 'group') problems.push(`「${label}」的设置「steps」不认识`);
       else if (Array.isArray(x.steps)) x.steps.forEach((s) => one(s, undefined, depth + 1));
     }
     if (x.gather !== undefined) {
-      if (k !== 'group') problems.push(`「${label}」的设置「gather」还没有开放`);
+      if (k !== 'group') problems.push(`「${label}」的设置「gather」不认识`);
       else one(x.gather, 'gather', depth + 1);
     }
   };
@@ -393,60 +448,71 @@ export function closedProblems(content: { plan?: unknown; lane?: unknown; train?
   return [...new Set(problems)];
 }
 
-/** Reasons a definition cannot be saved, in plain words. Takes blocks in any place, to say why they are wrong there. */
-export function validateDefinition(d: DefinitionDraft, /** A template may leave commands and requests open. */ template = false): string[] {
-  const problems: string[] = [];
+/** Reasons a pipeline with all three parts cannot be saved. Takes blocks in any place, to say why they are wrong there. */
+export const validateDefinition = (d: DefinitionDraft, /** A template may leave commands and requests open. */ template = false): string[] =>
+  texts(definitionProblems(d, template));
+
+/** The same, each with the step it is about. */
+export function definitionProblems(d: DefinitionDraft, template = false): Problem[] {
+  const problems: Problem[] = [];
   type Cell = { id?: string; kind: string; on: boolean; name?: string; prompt?: string; steps?: Cell[]; gather?: { id?: string } };
   const plan = d.plan as unknown as Cell[];
   const ids: string[] = [];
   const seen = (x: { id?: string }) => { if (x.id) ids.push(x.id); };
-  const asks: Cell[] = [];
+  const asks: Array<{ x: Cell; index: number; id?: string }> = [];
 
-  for (const cell of plan) {
+  for (const [index, cell] of plan.entries()) {
+    const add = (text: string, id?: string) => problems.push({ text, part: 'plan', index, ...(id ? { id } : {}) });
     seen(cell);
     if (cell.kind === 'group') {
       const steps = cell.steps ?? [];
       for (const s of steps) {
         seen(s);
-        if (s.kind === 'group') problems.push('「同时做」的组里不能再套组');
-        else if (!(PARALLEL_KINDS as readonly string[]).includes(s.kind)) problems.push(`「${cellLabel(s)}」不能放进「同时做」的组里`);
+        if (s.kind === 'group') add('「同时做」的组里不能再套组', s.id);
+        else if (!(PARALLEL_KINDS as readonly string[]).includes(s.kind)) add(`「${cellLabel(s)}」不能放进「同时做」的组里`, s.id);
       }
       if (cell.gather) seen(cell.gather);
       if (!cell.on) continue;
       const on = steps.filter((s) => s.on);
-      if (on.length < 2) problems.push('「同时做」的组里至少要放两件事');
-      if (on.length > PLAN_LIMITS.parallel) problems.push(`「同时做」的组里最多放 ${PLAN_LIMITS.parallel} 件事`);
-      if (!cell.gather) problems.push('「同时做」的组要有「汇总」');
+      if (on.length < 2) add('「同时做」的组里至少要放两件事');
+      if (on.length > PLAN_LIMITS.parallel) add(`「同时做」的组里最多放 ${PLAN_LIMITS.parallel} 件事`);
+      if (!cell.gather) add('「同时做」的组要有「汇总」');
       const names = on.map((s) => s.name?.trim()).filter(Boolean);
-      if (new Set(names).size < names.length) problems.push('「同时做」的组里名字不能重复，不然分不清是谁的结果');
-      asks.push(...on.filter((s) => s.kind === 'ask'));
+      if (new Set(names).size < names.length) add('「同时做」的组里名字不能重复，不然分不清是谁的结果');
+      asks.push(...on.filter((s) => s.kind === 'ask').map((x) => ({ x, index, id: x.id })));
     } else if (!isPlanKind(cell.kind)) {
-      problems.push(`「${cellLabel(cell)}」不能放在拆需求前`);
-    } else if (cell.on && cell.kind === 'ask') asks.push(cell);
+      add(`「${cellLabel(cell)}」不能放在拆需求前`);
+    } else if (cell.on && cell.kind === 'ask') asks.push({ x: cell, index });
   }
-  if (!template) for (const x of asks) if (!x.prompt?.trim()) problems.push(`「${cellLabel(x)}」还没有写要它做什么`);
+  if (!template) for (const { x, index, id } of asks) {
+    if (!x.prompt?.trim()) problems.push({ text: `「${cellLabel(x)}」还没有写要它做什么`, part: 'plan', index, ...(id ? { id } : {}) });
+  }
 
-  const on = plan.filter((x) => x.on);
+  const on = plan.map((x, index) => ({ x, index })).filter((e) => e.x.on);
   if (on.length) {
-    const splits = on.flatMap((x, i) => (x.kind === 'split' ? [i] : []));
-    if (!splits.length) problems.push('拆需求前的最后一步要是「拆成需求」');
-    if (splits.length > 1) problems.push('「拆成需求」只能有一个');
-    if (splits.length === 1 && splits[0] !== on.length - 1) problems.push('「拆成需求」要放在拆需求前的最后');
-    if (d.lane.some((x) => x.on && x.kind === 'discuss')) problems.push('用了拆需求前的步骤，就不能再放「讨论计划」');
+    const splits = on.flatMap((e, i) => (e.x.kind === 'split' ? [{ i, index: e.index }] : []));
+    const add = (text: string, index?: number) => problems.push({ text, part: 'plan', ...(index === undefined ? {} : { index }) });
+    if (!splits.length) add('拆需求前的最后一步要是「拆成需求」');
+    if (splits.length > 1) add('「拆成需求」只能有一个', splits.at(-1)!.index);
+    if (splits.length === 1 && splits[0].i !== on.length - 1) add('「拆成需求」要放在拆需求前的最后', splits[0].index);
+    const talk = d.lane.findIndex((x) => x.on && x.kind === 'discuss');
+    if (talk >= 0) problems.push({ text: '用了拆需求前的步骤，就不能再放「讨论计划」', part: 'lane', index: talk });
   }
 
-  const rest = (list: PipelineBlock[]) => list.filter((x) => {
+  const rest = (part: 'lane' | 'train', list: PipelineBlock[]) => list.map((x): PipelineBlock => {
     seen(x);
-    if (isBlockKind(x.kind)) return true;
+    return x;
+  }).map((x, index) => {
+    if (isBlockKind(x.kind)) return x;
     const kind = (x as { kind: string }).kind;
-    if (kind === 'group') problems.push('「同时做」现在只能放在拆需求前');
-    else if (isPlanKind(kind)) problems.push(`「${cellLabel(x)}」只能放在拆需求前`);
-    else problems.push(`不认识的积木「${kind}」`);
-    return false;
+    const text = kind === 'group' ? '「同时做」现在只能放在拆需求前' : isPlanKind(kind) ? `「${cellLabel(x)}」只能放在拆需求前` : `不认识的积木「${kind}」`;
+    problems.push({ text, part, index });
+    // Kept in place, switched off, so that the places of the others stay what they are.
+    return { kind: 'custom' as const, on: false };
   });
-  const lane = rest(d.lane);
-  const train = rest(d.train);
-  if (new Set(ids).size < ids.length) problems.push('有两块用了同一个编号');
-  problems.push(...validatePipeline({ name: d.name, lane, train }, template));
-  return [...new Set(problems)];
+  const lane = rest('lane', d.lane);
+  const train = rest('train', d.train);
+  if (new Set(ids).size < ids.length) problems.push({ text: '有两块用了同一个编号' });
+  problems.push(...blockProblems({ name: d.name, lane, train }, template));
+  return problems;
 }

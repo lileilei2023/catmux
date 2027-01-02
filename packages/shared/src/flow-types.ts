@@ -190,6 +190,10 @@ export interface NewerPipeline {
   unasked: string[];
   /** It is finished by the old version and goes nowhere by itself. */
   waits: boolean;
+  /** Not a newer version of its own pipeline: the project uses another one by now. */
+  other?: boolean;
+  /** Why it cannot go over; `next` is then empty. */
+  blocked?: string;
 }
 
 export interface QuotaHold {
@@ -437,17 +441,6 @@ export interface CommandSuggestions {
   releaseCmd?: string;
 }
 
-/** A saved definition, as its newest version has it. null project_id: a template for every project. */
-export interface Definition extends DefinitionContent {
-  id: string;
-  project_id: string | null;
-  name: string;
-  description: string;
-  version: number;
-  created_at: number;
-  updated_at: number;
-}
-
 /** A block the user set up once and can place again. */
 export interface MyBlock {
   id: string;
@@ -458,7 +451,7 @@ export interface MyBlock {
   updated_at: number;
 }
 
-/** One go at a definition. Its content does not change when the definition does. */
+/** One go at the steps before the split. Its content does not change when the pipeline does. */
 export interface Batch {
   id: string;
   project_id: string;
