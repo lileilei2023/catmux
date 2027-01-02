@@ -5,12 +5,12 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import {
   PLAN_INFO, findCell, newPlanStep, putCell, researchGroup, takeCell, whyNot, withIds, cellLabel,
-  type DefinitionDraft, type PlanCell, type PlanGroup, type PlanSpot, type PlanStep,
+  type DefinitionDraft, type MyBlock, type PlanCell, type PlanGroup, type PlanSpot, type PlanStep,
 } from '@relay/shared';
 import { useRelay } from '../../store/RelayContext';
 import { Icon } from '../Icon';
 import type { IconName } from '../icons';
-import { GroupSettings, Popover, StepSettings, stepTitle } from './BlockPop';
+import { GroupSettings, NewBlockForm, Popover, StepSettings, stepTitle, type NewKind } from './BlockPop';
 
 const ICON = { ask: 'WandSparkles', wait: 'CircleAlert', split: 'Workflow', group: 'Workflow' } as const satisfies Record<string, IconName>;
 const TONE = { ask: 'ai', wait: 'you', split: 'ai', group: 'mix' } as const;
@@ -24,11 +24,15 @@ const sum = (x: PlanStep) => (x.kind === 'ask' ? (x.prompt ? `${WHO[x.agent ?? '
 
 /** A block under the pointer, while it is dragged. */
 interface Drag { node: PlanCell; x: number; y: number; why: string | null; mark: PlanSpot | null }
-type Open = { id: string } | { gap: PlanSpot } | null;
+type Open = { id: string } | { gap: PlanSpot } | { making: true } | null;
 
-export function PlanBoard({ draft, change, lanes }: {
+export function PlanBoard({ draft, change, myBlocks, keepBlock, forgetBlock, lanes }: {
   draft: DefinitionDraft;
   change: (next: DefinitionDraft) => void;
+  myBlocks: MyBlock[];
+  /** Saved by name; false when it was not (yet), for example because one has to be picked. */
+  keepBlock: (name: string, block: PlanStep) => Promise<boolean>;
+  forgetBlock: (block: MyBlock) => void;
   /** Every lane and the whole train, below the plan. Nothing of the plan can be put there. */
   lanes: ReactNode;
 }) {
@@ -57,7 +61,7 @@ export function PlanBoard({ draft, change, lanes }: {
   });
 
   const close = () => {
-    const back = open && ('id' in open ? `[data-id="${open.id}"]` : `[data-gap="${open.gap.ref} ${open.gap.pos}"]`);
+    const back = open && ('id' in open ? `[data-id="${open.id}"]` : 'gap' in open ? `[data-gap="${open.gap.ref} ${open.gap.pos}"]` : '[data-make]');
     setOpen(null);
     if (back) root.current?.querySelector<HTMLElement>(back)?.focus({ preventScroll: true });
   };
@@ -79,6 +83,10 @@ export function PlanBoard({ draft, change, lanes }: {
   /** A new block from the box, each time with a number of its own. */
   function fresh(key: string): PlanCell {
     if (key === 'combo') return researchGroup();
+    if (key.startsWith('mine:')) {
+      const saved = myBlocks.find(x => x.id === key.slice(5))!;
+      return withIds({ plan: [{ ...saved.block, name: saved.name, on: true, id: '' } as PlanStep], lane: [], train: [] }).plan[0];
+    }
     const step = newPlanStep(key as PlanStep['kind']);
     return key === 'ask' ? { ...step, agent: 'claude' } : step;
   }
@@ -119,6 +127,17 @@ export function PlanBoard({ draft, change, lanes }: {
   const patch = (id: string, how: (x: PlanCell | PlanStep) => PlanCell | PlanStep) => change(withPlan(plan.map(c => (c.id === id ? how(c) as PlanCell
     : c.kind === 'group' ? { ...c, steps: c.steps.map(s => (s.id === id ? how(s) as PlanStep : s)) } : c))));
   const clean = <T extends object>(x: T): T => Object.fromEntries(Object.entries(x).filter(([, v]) => v !== undefined)) as T;
+
+  async function create(kind: NewKind, name: string, body: string) {
+    if (!name) { showToast('先起个名字'); return; }
+    if (!body) { showToast(`还没写「${kind === 'ask' ? '做什么' : '要我看什么'}」`); return; }
+    const node = { ...fresh(kind), name, prompt: body } as PlanStep;
+    const at = room(node);
+    if (!at.spot) { showToast(at.why ?? '放不下'); return; }
+    const { id: _, on: __, ...block } = node;
+    if (!await keepBlock(name, { ...block, on: true, id: '' })) return;
+    add(node, at.spot);
+  }
 
   // ---- Dragging ----
 
@@ -249,6 +268,7 @@ export function PlanBoard({ draft, change, lanes }: {
     </button>;
 
   const pieces: Array<{ key: string; name: string; tone: string; icon: IconName }> = [
+    ...myBlocks.filter(x => x.block.kind === 'ask' || x.block.kind === 'wait').map(x => ({ key: `mine:${x.id}`, name: x.name, tone: TONE[x.block.kind as NewKind], icon: ICON[x.block.kind as NewKind] })),
     { key: 'ask', name: PLAN_INFO.ask.label, tone: TONE.ask, icon: ICON.ask },
     { key: 'wait', name: PLAN_INFO.wait.label, tone: TONE.wait, icon: ICON.wait },
     ...(has('split') ? [] : [{ key: 'split', name: PLAN_INFO.split.label, tone: TONE.split, icon: ICON.split }]),
@@ -256,6 +276,7 @@ export function PlanBoard({ draft, change, lanes }: {
   ];
   const part = (title: string, hint: string, keys: string[]) => <section><h4>{title}<span>{hint}</span></h4><ul>
     {pieces.filter(x => keys.includes(x.key)).map(x => <li key={x.key}>{piece(x.key, x.name, x.tone, x.icon)}</li>)}</ul></section>;
+  const mine = pieces.filter(x => x.key.startsWith('mine:'));
 
   /** What a step can do from its settings, by keyboard as well. */
   function actions(at: NonNullable<ReturnType<typeof findCell>>) {
@@ -268,13 +289,20 @@ export function PlanBoard({ draft, change, lanes }: {
       {!inGroup && node.kind !== 'group' && act('和前一块同时做', () => (at.i ? move({ ref: plan[at.i - 1].id, pos: 'par' }, '和前一块同时做') : showToast('前面没有别的块')))}
       {(inGroup || node.kind === 'group' || node.kind === 'ask') && act('再加一件同时做', () => setOpen({ gap: { ref: row.id, pos: 'par' } }))}
       {inGroup && act('单独做', () => move({ ref: row.id, pos: 'after' }, '改成单独做'))}
+      {(node.kind === 'ask' || node.kind === 'wait') && act('存成我的积木', () => {
+        const name = node.name?.trim();
+        if (!name) { showToast('先给它起个名字'); return; }
+        const { id: _, on: __, ...block } = node;
+        void keepBlock(name, { ...block, on: true, id: '' });
+      })}
       <button type="button" className="textbtn red" onClick={() => remove(node.id)}>删掉</button>
     </div>;
   }
 
   let popover: ReactNode = null;
-  if (open && 'gap' in open) {
-
+  if (open && 'making' in open) {
+    popover = <Popover label="新建积木" owner="make" anchor={() => root.current!.querySelector('[data-make]')}><NewBlockForm create={(...x) => void create(...x)} /></Popover>;
+  } else if (open && 'gap' in open) {
     const spot = open.gap;
     popover = <Popover label="加一块" owner={`gap ${spot.ref} ${spot.pos}`} anchor={() => root.current!.querySelector(`[data-gap="${spot.ref} ${spot.pos}"]`) ?? root.current!.querySelector(`[data-row="${spot.ref}"]`)}>
       <p className="small">{spot.pos === 'par' ? '同时再做一件' : '在这里加一块'}</p>
@@ -297,10 +325,13 @@ export function PlanBoard({ draft, change, lanes }: {
   return <div ref={root} className={`pb${popover ? ' has-pop' : ''}${drag ? ' is-dragging' : ''}`} onPointerDown={e => {
     const t = e.target as HTMLElement;
     // What the model picker opens is drawn outside of here, and does not close anything.
-    if (open && root.current!.contains(t) && !t.closest('.pb-pop, [data-id], [data-gap]')) setOpen(null);
+    if (open && root.current!.contains(t) && !t.closest('.pb-pop, [data-id], [data-gap], [data-make]')) setOpen(null);
     grab(e);
   }} onKeyDown={e => { if (e.key === 'Escape' && open) { e.stopPropagation(); close(); } }} onContextMenu={e => { if ((e.target as HTMLElement).closest('[data-new], [data-mov]')) e.preventDefault(); }}>
     <aside className="pb-kit" aria-label="积木箱">
+      <button type="button" className="btn pb-make" data-make aria-haspopup="dialog" onClick={() => setOpen({ making: true })}><Icon name="Plus" size={13} />新建积木</button>
+      {mine.length > 0 && <section><h4>我的积木</h4><ul>{mine.map(x => <li key={x.key}>{piece(x.key, x.name, x.tone, x.icon)}
+        <button type="button" className="icon pb-forget" aria-label={`从积木箱删掉 ${x.name}`} onClick={() => forgetBlock(myBlocks.find(b => `mine:${b.id}` === x.key)!)}><Icon name="X" size={12} /></button></li>)}</ul></section>}
       {part('AI 来做', '花 token', ['ask', 'split'])}
       {part('等你', '会停下来', ['wait'])}
       {part('搭好的组合', '', ['combo'])}

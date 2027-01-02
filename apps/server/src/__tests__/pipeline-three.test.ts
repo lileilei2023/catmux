@@ -18,6 +18,7 @@ it('shows nothing and saves nothing of it while the switch is off', async () => 
   const refused = await save();
   expect(refused.statusCode).toBe(400);
   expect(refused.json().error).toContain('还没有开放');
+  expect((await w.post('/api/my-blocks', { name: '查', project_id: null, block: { kind: 'ask', prompt: '查' } })).json().error).toContain('还没有开放');
   expect((await choose('x')).statusCode).toBe(409);
   expect(await definitions()).toEqual([]);
 });
@@ -50,5 +51,12 @@ it('places blocks by the rules a save goes by', () => {
   expect(takeCell(draft.plan, group.steps[0].id)).toMatchObject({ plan: [{ id: group.steps[1].id }, {}, {}], renamed: [group.id, group.steps[1].id] });
   // Moved out of its group and put before it.
   expect(putCell(draft.plan, group.steps[0], { ref: group.id, pos: 'before' }).map((x) => x.kind)).toEqual(['ask', 'ask', 'wait', 'split']);
+});
+
+it('keeps a block of the user until it is taken from the box', async () => {
+  on();
+  const made = (await w.post('/api/my-blocks', { name: '查', project_id: null, block: { kind: 'ask', prompt: '查' } })).json();
+  expect((await w.handle.app.inject({ method: 'DELETE', url: `/api/my-blocks/${made.id}` })).statusCode).toBe(200);
+  expect((await w.get('/api/my-blocks')).blocks).toEqual([]);
 });
 

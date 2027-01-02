@@ -3428,6 +3428,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .pb-piece { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 6px; border: 0; border-radius: var(--r-m); background: none; font-size: 13px; text-align: left; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .pb-piece:hover { background: var(--hover); }
 .pb-piece[aria-disabled="true"] { opacity: .45; cursor: default; }
+.pb-forget { flex: none; }
 .pb-ic { display: grid; flex: none; place-items: center; width: 22px; height: 22px; border-radius: var(--r-s); background: var(--hover); color: var(--ink-2); }
 .is-ai .pb-ic { background: var(--accent-soft); color: var(--accent-deep); }
 .is-you .pb-ic { background: var(--ink); color: var(--bg); }
@@ -3470,6 +3471,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .pb-pop { position: fixed; left: var(--pop-x, 0); top: var(--pop-y, 0); z-index: 40; display: grid; align-content: start; gap: 9px; width: 300px; max-height: calc(100vh - 24px); overflow: auto; padding: 14px; border: 1px solid var(--line-2); border-radius: var(--r-l); background: var(--bg); box-shadow: 0 14px 36px #0000002e; }
 .pb-pop:focus { outline: none; }
 .pb-pop h4, .pb-pop p { margin: 0; }
+.pb-form { display: grid; gap: 9px; }
 .pb-why { padding: 0 6px 4px 36px; color: var(--orange); }
 .pb-acts { display: flex; flex-wrap: wrap; gap: 4px; }
 .pb-done { justify-self: end; }
@@ -3486,5 +3488,6 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
   .pb-kit { position: static; display: flex; align-items: flex-end; gap: 14px; overflow-x: auto; padding-bottom: 6px; }
   .pb-kit section { flex: none; }
   .pb-kit ul { display: flex; }
+  .pb-make { flex: none; }
   .pb-pop { left: 8px; right: 8px; top: auto; bottom: 8px; width: auto; max-width: 560px; max-height: 45vh; margin: 0 auto; }
 }

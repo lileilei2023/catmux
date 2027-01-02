@@ -338,9 +338,14 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post('/api/my-blocks', async (req, reply) => {
     const to = owner(req.body);
     if (!to) return missing(reply, '项目');
-    const { draft, problems } = myBlockOf(req.body);
+    const { draft, problems } = myBlockOf(req.body, { opened: openedNow() });
     if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     return answer(reply, store.definitions.saveBlock(to.projectId, draft.name, draft.block, to.id), '积木');
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/my-blocks/:id', async (req, reply) => {
+    if (!previewOpen()) return reply.code(409).send({ error: '还没有开放' });
+    return store.definitions.deleteBlock(req.params.id) ? { ok: true } : missing(reply, '积木');
   });
 
   /** Whether the test switch for pipelines in three parts is on; the page shows nothing of them otherwise. */

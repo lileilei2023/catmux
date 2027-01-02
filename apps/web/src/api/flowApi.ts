@@ -4,6 +4,8 @@ import type {
   CommandSuggestions,
   Definition,
   DefinitionDraft,
+  MyBlock,
+  PlanStep,
   Departure,
   HistoryResponse,
   HomeEntry,
@@ -162,6 +164,9 @@ export const queueForSchedule = (project_id: string, title: string) =>
 export const getPipelinePreview = () => requestJson<{ open: boolean }>('/api/pipeline-preview').then(r => r.open);
 export const listDefinitions = (projectId: string) =>
   requestJson<{ definitions: Definition[] }>(`/api/definitions?projectId=${id(projectId)}`).then(r => r.definitions);
+export const listMyBlocks = (projectId: string) =>
+  requestJson<{ blocks: MyBlock[] }>(`/api/my-blocks?projectId=${id(projectId)}`).then(r => r.blocks);
+export const deleteMyBlock = (blockId: string) => requestJson<unknown>(`/api/my-blocks/${id(blockId)}`, { method: 'DELETE' });
 export const getProjectDefinition = (projectId: string) =>
   requestJson<{ definition_id: string | null }>(`/api/projects/${id(projectId)}/definition`).then(r => r.definition_id);
 export const setProjectDefinition = (projectId: string, definition_id: string | null) =>
@@ -179,3 +184,5 @@ async function saveByName<T>(url: string, body: object): Promise<SavedByName<T>>
 /** `project_id` null: for every project. `id` says which one is meant. */
 export const saveDefinition = (project_id: string | null, draft: DefinitionDraft, definitionId?: string) =>
   saveByName<Definition>('/api/definitions', { ...draft, project_id, ...(definitionId ? { id: definitionId } : {}) });
+export const saveMyBlock = (name: string, block: PlanStep, blockId?: string, project_id: string | null = null) =>
+  saveByName<MyBlock>('/api/my-blocks', { name, block, project_id, ...(blockId ? { id: blockId } : {}) });

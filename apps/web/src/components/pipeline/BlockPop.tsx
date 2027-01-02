@@ -64,6 +64,27 @@ export function GroupSettings({ group, change }: { group: PlanGroup; change: (pa
   </>;
 }
 
+export type NewKind = 'ask' | 'wait';
+const NEW: Record<NewKind, { body: string; hint: string; name: string }> = {
+  ask: { body: '做什么', hint: '例如：把改动翻译成更新说明', name: '例如：写更新说明' },
+  wait: { body: '要我看什么', hint: '例如：界面截图', name: '例如：看界面' },
+};
+
+export function NewBlockForm({ create }: { create: (kind: NewKind, name: string, body: string) => void }) {
+  const [kind, setKind] = useState<NewKind>('ask');
+  const [name, setName] = useState('');
+  const [body, setBody] = useState('');
+  return <form className="pb-form" onSubmit={e => { e.preventDefault(); create(kind, name.trim(), body.trim()); }}>
+    <h4>新建积木</h4>
+    <div className="segment" role="group" aria-label="哪一种">{(['ask', 'wait'] as const).map(k =>
+      <button key={k} type="button" aria-pressed={k === kind} onClick={() => setKind(k)}>{PLAN_INFO[k].label}</button>)}</div>
+    <label className="field">名称<input type="text" value={name} maxLength={40} placeholder={NEW[kind].name} onChange={e => setName(e.target.value)} /></label>
+    <label className="field">{NEW[kind].body}<textarea rows={3} value={body} maxLength={PIPELINE_LIMITS.prompt} placeholder={NEW[kind].hint} onChange={e => setBody(e.target.value)} /></label>
+    <button type="submit" className="btn primary">建好，放进流水线</button>
+    <p className="small">也会留在「我的积木」，换个项目也能用。同名的会更新。</p>
+  </form>;
+}
+
 export const stepTitle = (x: PlanStep | PlanGroup) => (x.kind === 'group' ? `同时做，合成「${x.gather.name?.trim() || '汇总'}」` : cellLabel(x));
 
 /**

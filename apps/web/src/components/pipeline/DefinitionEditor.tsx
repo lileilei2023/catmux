@@ -3,12 +3,12 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
-  STARTS, blockLabel, cellLabel, fillTemplate, followMerge, newPlanStep, pipelineCautions, researchGroup, startDefinition, turnOnBlock, validateDefinition,
+  STARTS, asTemplate, blockLabel, cellLabel, fillTemplate, followMerge, newPlanStep, pipelineCautions, researchGroup, startDefinition, turnOnBlock, validateDefinition,
   RESEARCH_ASKS, COMMAND_KEYS,
-  type Definition, type DefinitionDraft, type PipelineBlock, type PlanCell,
+  type Definition, type DefinitionDraft, type MyBlock, type PipelineBlock, type PlanCell, type PlanStep,
 } from '@relay/shared';
 import {
-  getProjectDefinition, listDefinitions, saveDefinition, setProjectDefinition,
+  deleteMyBlock, getProjectDefinition, listDefinitions, listMyBlocks, saveDefinition, saveMyBlock, setProjectDefinition,
 } from '../../api/flowApi';
 import { errorText } from '../../api/request';
 import { useRelay } from '../../store/RelayContext';
@@ -38,12 +38,13 @@ const opened = (d: Definition, past: DefinitionDraft[] = []): Work => {
 const steps = (plan: PlanCell[]) => plan.flatMap(c => (c.kind === 'group' ? c.steps : [c]));
 
 /** Several go by that name: which one is to be changed is for the user to say. */
-interface Choice { what: '流水线'; name: string; choices: Array<{ id: string; name: string; updated_at: number; text: string }>; pick: (id: string) => void; cancel: () => void }
+interface Choice { what: '流水线' | '积木'; name: string; choices: Array<{ id: string; name: string; updated_at: number; text: string }>; pick: (id: string) => void; cancel: () => void }
 
 export function DefinitionEditor() {
-  const { activeProject, showToast, pipelinesVersion } = useRelay();
+  const { activeProject, showToast, pipelinesVersion, openPromptDialog } = useRelay();
   const projectId = activeProject?.id;
   const [list, setList] = useState<Definition[] | null>(null);
+  const [blocks, setBlocks] = useState<MyBlock[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [work, setWork] = useState<Work | null>(null);
@@ -53,8 +54,8 @@ export function DefinitionEditor() {
   const load = useCallback(async () => {
     if (!projectId) return null;
     try {
-      const [definitions, id] = await Promise.all([listDefinitions(projectId), getProjectDefinition(projectId)]);
-      setList(definitions); setChosen(id); setError(null);
+      const [definitions, mine, id] = await Promise.all([listDefinitions(projectId), listMyBlocks(projectId), getProjectDefinition(projectId)]);
+      setList(definitions); setBlocks(mine); setChosen(id); setError(null);
       return { definitions, id };
     } catch (err) { setError(errorText(err)); return null; }
   }, [projectId]);
@@ -128,6 +129,15 @@ export function DefinitionEditor() {
     return saved;
   }
 
+  const share = () => run(async () => {
+    const body = ready(true);
+    if (!body) return;
+    // Commands belong to one project; the steps and their order are what another one can use.
+    const open = { ...body, ...asTemplate(body), plan: body.plan };
+    const saved = await save(null, open, template && origin!.name === body.name ? origin!.id : undefined);
+    if (saved && template) show(opened(saved, work.past));
+  });
+
   const use = () => run(async () => {
     let wanted: Definition | null = null;
     if (template) {
@@ -153,6 +163,28 @@ export function DefinitionEditor() {
     await setProjectDefinition(activeProject.id, null);
     setChosen(null);
     showToast('本项目换回了原来的旧流水线');
+  });
+
+  async function keepBlock(name: string, block: PlanStep, id?: string): Promise<boolean> {
+    try {
+      // Blocks are for every project. One of that name in this project's own list is the one meant.
+      const result = await saveMyBlock(name, block, id, id ? blocks.find(x => x.id === id)?.project_id ?? null : null);
+      if (result.saved) {
+        showToast(result.created ? `已放进「我的积木」：${name}` : `已更新「我的积木」里的「${name}」，没有多出一份`);
+        await load();
+        return true;
+      }
+      return await new Promise<boolean>(done => setChoice({
+        what: '积木', name,
+        choices: result.choices.map(x => ({ id: x.id, name: x.name, updated_at: x.updated_at, text: x.block.prompt ?? '' })),
+        pick: picked => { setChoice(null); void keepBlock(name, block, picked).then(done); },
+        cancel: () => { setChoice(null); done(false); },
+      }));
+    } catch (err) { showToast(errorText(err)); return false; }
+  }
+  const forget = (block: MyBlock) => openPromptDialog({
+    mode: 'confirm', danger: true, title: `从积木箱删掉「${block.name}」？`, confirmLabel: '删除', description: '已经放进流水线的不受影响。',
+    onConfirm: () => run(async () => { await deleteMyBlock(block.id); await load(); }),
   });
 
   // ---- The sentence most people stop at ----
@@ -195,6 +227,7 @@ export function DefinitionEditor() {
           const now = list.find(x => x.id === from);
           show({ ...(now ? opened(now) : started(from === 'blank' ? 'blank' : 'research')), past: [...work.past, draft] });
         }}>重来</button>
+        <button type="button" className="btn" disabled={busy} onClick={() => void share()}>存为我的模板</button>
         {!inUse && <button type="button" className="btn" disabled={busy} onClick={() => void use()}>{dirty && !template ? '保存并用在本项目' : '用在本项目'}</button>}
         {chosen && <button type="button" className="btn" disabled={busy} onClick={() => void back()}>换回旧流水线</button>}
         {!template && <button type="button" className="btn primary" disabled={busy || !dirty} onClick={() => void run(store)}>{busy ? '保存中…' : '保存'}</button>}
@@ -211,7 +244,8 @@ export function DefinitionEditor() {
       {problems.length > 0 && <div className="notice err"><b>还不能保存</b>{problems.map(p => <span key={p}>{p}</span>)}</div>}
     </div>
     {problems.length === 0 && <Cautions list={cautions} />}
-    <PlanBoard key={from} draft={draft} change={change} lanes={<div className="pipe-cols">{column('lane')}{column('train')}</div>} />
+    <PlanBoard key={from} draft={draft} change={change} myBlocks={blocks} keepBlock={keepBlock} forgetBlock={forget}
+      lanes={<div className="pipe-cols">{column('lane')}{column('train')}</div>} />
     {choice && <div className="overlay pb-over" onMouseDown={e => { if (e.target === e.currentTarget) choice.cancel(); }}>
       <div className="modal pb-choose" role="dialog" aria-modal="true" aria-label="更新哪一条" onKeyDown={e => { if (e.key === 'Escape') choice.cancel(); }}>
         <h3>已经有 {choice.choices.length} 个叫「{choice.name}」的{choice.what}</h3>
