@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -39,6 +39,18 @@ it.each([false, true])('detects deliverables without tool names (git=%s)', async
   expect(changedDeliverables(before, after).sort()).toEqual([
     ...(git ? ['already committed.pdf'] : []), 'old.csv', '验收 清单.HTML',
   ]);
+});
+
+it('leaves the index alone, so that a commit made at the same moment does not fail', async () => {
+  const cwd = fixture();
+  const git = (...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.test', ...args]);
+  writeFileSync(join(cwd, 'a.csv'), 'a');
+  git('init', '-q'); git('add', '.'); git('commit', '-qm', 'base');
+  // Same content, other time: git would note that in the index, and hold index.lock meanwhile.
+  utimesSync(join(cwd, 'a.csv'), 1_000_000, 1_000_000);
+  const before = readFileSync(join(cwd, '.git/index'));
+  expect((await snapshot(shellExec(null), cwd))!.files.size).toBe(0);
+  expect(readFileSync(join(cwd, '.git/index')).equals(before)).toBe(true);
 });
 
 it('updates the same artifact id rather than duplicating the file across turns', () => {
