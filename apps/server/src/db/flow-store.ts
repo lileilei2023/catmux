@@ -7,6 +7,7 @@ import {
   BUILTIN_PIPELINES,
   DEFAULT_PRIORITY,
   pipelineIdForTemplate,
+  REPLACED_PIPELINES,
   type DepartureRun,
   type DepartureTime,
   type Item,
@@ -91,7 +92,8 @@ export class FlowStore {
   }
 
   getPipeline(id: string): Pipeline | null {
-    return this.listPipelines().find((p) => p.id === id) ?? null;
+    const wanted = REPLACED_PIPELINES[id] ?? id;
+    return this.listPipelines().find((p) => p.id === wanted) ?? null;
   }
 
   /** The pipeline a project uses; a deleted choice falls back to its template. */
@@ -165,7 +167,12 @@ export class FlowStore {
   }
 
   setProjectPipeline(projectId: string, pipelineId: string | null): void {
-    this.db.prepare('UPDATE projects SET pipeline_id = ? WHERE id = ?').run(pipelineId, projectId);
+    this.db.prepare('UPDATE projects SET pipeline_id = ? WHERE id = ?').run((pipelineId && REPLACED_PIPELINES[pipelineId]) ?? pipelineId, projectId);
+  }
+
+  /** Projects that chose a shipped pipeline that is gone go on with the one in its place, not with their default. */
+  replaceShipped(): void {
+    for (const [old, now] of Object.entries(REPLACED_PIPELINES)) this.db.prepare('UPDATE projects SET pipeline_id = ? WHERE pipeline_id = ?').run(now!, old);
   }
 
   /** Lanes and trains that started with this pipeline, newest first. */

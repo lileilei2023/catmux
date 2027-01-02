@@ -9,7 +9,7 @@ beforeEach(async () => { w = await world(); });
 afterEach(async () => { vi.unstubAllEnvs(); await w.close(); });
 const url = (rest: string) => `/api/projects/${w.projectId}/${rest}`;
 const { lane, train } = BUILTIN_PIPELINES[0];
-const draft = (plan: PlanCell[] = structuredClone(BUILTIN_PIPELINES.find((p) => p.id === 'builtin:research_both')!.plan), name = '调研') => ({ name, plan, lane, train });
+const draft = (plan: PlanCell[] = structuredClone(BUILTIN_PIPELINES.find((p) => p.id === 'builtin:research_split')!.plan), name = '调研') => ({ name, plan, lane, train });
 const own = async (): Promise<Pipeline[]> => ((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines as Pipeline[]).filter((x) => !x.id.startsWith('builtin:'));
 const save = (extra: object = {}) => w.post('/api/pipelines', { project_id: w.projectId, ...draft(), ...extra });
 const put = (id: string, extra: object) => w.handle.app.inject({ method: 'PUT', url: `/api/pipelines/${id}`, payload: { ...draft(), ...extra } });

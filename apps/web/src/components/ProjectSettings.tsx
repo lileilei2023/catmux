@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { DEFAULT_ITEMS_PER_CHAT, DEFAULT_MAX_CHATS, DEFAULT_P1_BATCH, DEFAULT_P2_BATCH, DEFAULT_QUOTA_FIVE_HOUR_PCT, DEFAULT_QUOTA_WEEK_PCT, pipelineIdForTemplate, type PoolState, type LaneModelSettings, type RuleMode, type CommandSuggestions, type Pipeline, type Project } from '@relay/shared';
-import { pipelineInUse } from '../utils/pipeline-in-use';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 import { getPool, getSuggestedCommands, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useHereName } from '../store/place';
@@ -49,6 +49,8 @@ function Form({ project }: { project: Project }) {
   const [perChat, setPerChat] = useState(String(project.config.itemsPerChat ?? DEFAULT_ITEMS_PER_CHAT));
   const [pool, setPool] = useState<PoolState | null>(null);
   const [pipelines, setPipelines] = useState<Pipeline[]>([]);
+  const usedId = pipelineInUse(pipelines, project)?.id;
+  const choices = offeredPipelines(pipelines, usedId);
   const [looked, setLooked] = useState<'looking' | 'found' | 'none' | { error: string }>('looking');
   const [saving, setSaving] = useState(false);
 
@@ -111,8 +113,8 @@ function Form({ project }: { project: Project }) {
       <h3>怎么走</h3>
       <label className="field">流水线
         <select value={pipelineId} onChange={e => setPipelineId(e.target.value)}>
-          {!pipelines.some(p => p.id === pipelineId) && <option value={pipelineId}>{pipelines.length ? '（已删除，请重选）' : '读取中…'}</option>}
-          {pipelines.map(p => <option key={p.id} value={p.id}>{p.name}{p.id === pipelineInUse(pipelines, project)?.id ? '（在用）' : ''}{p.description ? `：${p.description}` : ''}</option>)}
+          {!choices.some(p => p.id === pipelineId) && <option value={pipelineId}>{pipelines.length ? '（已删除，请重选）' : '读取中…'}</option>}
+          {choices.map(p => <option key={p.id} value={p.id}>{p.name}{p.id === usedId ? '（在用）' : ''}{p.description ? `：${p.description}` : ''}</option>)}
         </select></label>
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane
