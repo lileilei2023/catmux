@@ -2,7 +2,7 @@
 // Relay Frozen Event & SSE Envelope Contracts (Wave 0 Baseline — v2.0)
 // ============================================================================
 
-import type { FlowMode } from './flow.js';
+import type { DiscussBrief, FlowMode } from './flow.js';
 import type { ChatTab } from './tabs.js';
 import type { Item, PullRequest, Run } from './flow-types.js';
 import type {
@@ -24,6 +24,8 @@ export interface UserEventPayload {
   text: string;
   /** The fixed Relay note that went out with this message. */
   flow?: FlowMode;
+  /** With it went how the plan is to be talked over first. */
+  discuss?: DiscussBrief;
   /** Written by Relay itself (lane brief, gate repair), not typed by the user. */
   relay?: boolean;
   /** A message the user wrote to one subagent, which the chat passes on. */

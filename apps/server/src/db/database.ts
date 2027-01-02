@@ -63,6 +63,7 @@ import {
   type UsageDelta,
   type UsageEventPayload,
   type WorkflowTemplate,
+  type DiscussBrief,
 } from '@relay/shared';
 
 export const DEFAULT_RELAY_DB_PATH = path.join(homedir(), '.saidone', 'saidone.sqlite');
@@ -1232,7 +1233,7 @@ export class RelayDatabase {
     const tasks = (this.db.prepare(`SELECT * FROM tasks WHERE session_id = ?
       AND status IN ('ready','running','verifying','repairing','interrupted','frozen') ORDER BY created_at, lane_key`).all(sessionId) as RawRow[]).map(mapTask)
       .filter((x) => {
-        const blocks = x.status === 'verifying' ? this.flow.pinnedPipeline('tasks', x.id)?.lane.filter((b) => b.on) : undefined;
+        const blocks = x.status === 'verifying' ? this.flow.pinnedPipeline('tasks', x.id)?.lane.filter((b) => b.on && b.kind !== 'discuss') : undefined;
         return !blocks || !['open_pr', 'merge', undefined].includes(blocks[x.block_index ?? 0]?.kind);
       });
     const ids = new Set(tasks.map((x) => x.id));
@@ -1459,6 +1460,13 @@ export class RelayDatabase {
   public hasFlowNote(sessionId: string, standing = true): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM events WHERE session_id = ? AND kind = 'user'
       AND json_extract(payload_json, '$.flow') IN (${standing ? "'auto'" : "'auto', 'train'"}) LIMIT 1`).get(sessionId));
+  }
+
+  /** How the plan was to be talked over, as the chat was last told together with the rules for splitting. */
+  public lastDiscuss(sessionId: string): DiscussBrief | undefined {
+    const row = this.db.prepare(`SELECT json_extract(payload_json, '$.discuss') AS discuss FROM events WHERE session_id = ? AND kind = 'user'
+      AND json_extract(payload_json, '$.flow') IN ('auto', 'train') ORDER BY id DESC LIMIT 1`).get(sessionId) as { discuss: string | null } | undefined;
+    return row?.discuss ? JSON.parse(row.discuss) as DiscussBrief : undefined;
   }
 
   /** A chat that boards requirements repeatedly points at its latest task. */

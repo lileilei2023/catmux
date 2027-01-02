@@ -288,7 +288,7 @@ describe('pipeline editing', () => {
   });
   it('allows one of each except checks, reviews and steps of one\'s own', () => {
     const { lane } = BUILTIN_PIPELINES[0];
-    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['check', 'review', 'custom']);
+    expect(COLUMN_KINDS.lane.filter(k => canAdd('lane', lane, k))).toEqual(['discuss', 'check', 'review', 'custom']);
     expect(canAdd('lane', [], 'release')).toBe(false);
   });
   it('moves without changing the list it was given', () => {

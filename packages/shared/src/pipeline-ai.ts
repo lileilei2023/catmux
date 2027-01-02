@@ -48,9 +48,10 @@ export const COMMAND_LABEL: Record<CommandKey, string> = { setupCmd: '安装', l
 
 const FORMAT = [
   '流水线由两列步骤组成：lane 是每组需求各走一遍，train 是全部汇合后走一遍。步骤写成 JSON，只能用下面这些字段，不要自创：',
-  '- lane 可用的 kind：prepare（建工作树并安装）、develop（开发，必须有且只有一个）、check（跑项目的检查命令）、review（AI 审查）、custom（跑一条命令）、open_pr、merge（上车，必须在 lane 最后，且 train 里也要有 merge）。',
+  '- lane 可用的 kind：discuss（可选，只能有一个且在最前面：拆需求之前让 Claude 和 Codex 讨论出计划，花两边的额度，用户要求先讨论或先做计划时才加）、prepare（建工作树并安装）、develop（开发，必须有且只有一个）、check（跑项目的检查命令）、review（AI 审查）、custom（跑一条命令）、open_pr、merge（上车，必须在 lane 最后，且 train 里也要有 merge）。',
   '- train 可用的 kind：check、review、custom、confirm（停下来等人点一次）、merge（合进主干）、release（跑发布命令，必须最后）。confirm 要在 merge 和 release 前面。',
   '- develop 和 review：agent 写 same（当前对话）、claude 或 codex；prompt 写额外要求。用户要求指定写代码的模型时，develop 才写 model（same、haiku、sonnet、opus、fable，要指定版本就写完整名字，例如 claude-opus-5-5）和 effort（low、medium、high、xhigh、max）。train 里的 review 只能用 codex。',
+  '- discuss：model 和 effort 是 Claude 一方的，写法同 develop，默认 opus 和 high；codexModel、codexEffort 是 Codex 一方的，用户点名才写；rounds 最多几轮（1-5，默认 3）；ask 写 false 表示讨论完不问用户直接做；prompt 写讨论时要重点考虑什么。',
   '- custom：name（给人看的短名字，同一条流水线里不重复）、command、paths（只在改到这些文件时跑，glob 数组，! 开头表示排除）、retry（自动重跑 0-5 次）、timeoutMin。review 也可以有 paths。',
   '- onFail：stop（停下叫人）、fix_once（发回对话修，fixes 写次数 1-5，花 token）、continue（不拦，只有 custom 和 review 能用）。',
   '- 有 merge 就必须在它前面有 check。不写 on 就是启用。',
@@ -172,7 +173,7 @@ export interface BlockChange {
   before?: PipelineBlock;
 }
 
-const FIELDS = ['on', 'name', 'command', 'agent', 'model', 'effort', 'onFail', 'fixes', 'retry', 'timeoutMin', 'paths', 'prompt', 'labels'] as const;
+const FIELDS = ['on', 'name', 'command', 'agent', 'model', 'effort', 'codexModel', 'codexEffort', 'rounds', 'ask', 'onFail', 'fixes', 'retry', 'timeoutMin', 'paths', 'prompt', 'labels'] as const;
 const value = (b: PipelineBlock, k: (typeof FIELDS)[number]) => {
   const v = k === 'onFail' ? b.onFail ?? newBlock(b.kind).onFail ?? 'stop' : k === 'fixes' ? (b.onFail !== 'stop' && b.onFail !== 'continue' ? b.fixes ?? 1 : undefined) : k === 'agent' && (b.kind === 'develop' || b.kind === 'review') ? b.agent ?? 'same' : b[k];
   return JSON.stringify(v ?? null);

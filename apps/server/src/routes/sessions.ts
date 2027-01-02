@@ -728,12 +728,13 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}) },
+        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
       ctx.observeMediaPaths(session, userEvent.payload);
     }
 
+    await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
     const callbacks = ctx.createRunnerCallbacks(session);
     let claudeSessionId: string;
     try {
@@ -1423,12 +1424,13 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text, ...(out.flow ? { flow: out.flow } : {}) },
+        payload: { text, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
 
       await ctx.beginTurnFiles(session);
       ctx.observeMediaPaths(session, userEvent.payload);
+      await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
       await runner.sendMessage(session.id, out.text);
       ctx.commandWatch.sent(session.id, text);
       return reply.code(200).send({ ok: true, event: userEvent });

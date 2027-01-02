@@ -2,8 +2,8 @@
 // replies (Claude, Codex or Antigravity) and hands them on. No model calls.
 
 import {
-  canPlan, commandLine, isCommand, parseFlowBlocks, parseReview, withFlowNote,
-  type FlowBlock, type FlowMode, type PlannedItem, type Session,
+  canPlan, commandLine, discussBrief, discussStep, isCommand, parseFlowBlocks, parseReview, withFlowNote,
+  type DiscussBrief, type FlowBlock, type FlowMode, type PlannedItem, type Session,
 } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { enabled } from './engine.js';
@@ -28,18 +28,21 @@ export class ConversationFlow {
   }
 
   /** Text to hand to the CLI, and the marker stored with the user's message. */
-  public outgoing(session: Session, text: string, mode?: FlowMode): { text: string; flow?: FlowMode } {
+  public outgoing(session: Session, text: string, mode?: FlowMode): { text: string; flow?: FlowMode; discuss?: DiscussBrief } {
     if ((session.agent_cli ?? 'claude') === 'claude' && isCommand(text)) return { text: commandLine(text) };
     if (!mode || text.trimStart().startsWith('/') || this.blocker(session)) return { text };
+    const project = this.ctx.db.getProject(session.project_id)!;
+    const splits = mode === 'auto' || mode === 'train';
+    const discuss = splits ? discussBrief(discussStep(this.ctx.db.flow.pipelineFor(project)), session) : undefined;
+    const told = splits ? this.ctx.db.lastDiscuss(session.id) : undefined;
     if (mode !== 'train') {
-      const project = this.ctx.db.getProject(session.project_id)!;
       // Pipelines that end in a pull request; "change only" chats are left alone.
-      const ships = enabled(this.ctx.db.flow.pipelineFor(project).lane).some((x) => x.kind === 'open_pr' || x.kind === 'merge');
+      const ships = Boolean(discuss) || enabled(this.ctx.db.flow.pipelineFor(project).lane).some((x) => x.kind === 'open_pr' || x.kind === 'merge');
       // Once per chat is enough for "auto": the note stays in the conversation's context.
       // For the same reason "direct" and "plain" have to be said each time.
-      if (mode === 'auto' ? !ships || this.ctx.db.hasFlowNote(session.id) : !ships && !this.ctx.db.hasFlowNote(session.id, false)) return { text };
+      if (mode === 'auto' ? (!ships && !told) || (this.ctx.db.hasFlowNote(session.id) && JSON.stringify(told) === JSON.stringify(discuss)) : !ships && !this.ctx.db.hasFlowNote(session.id, false)) return { text };
     }
-    return { text: withFlowNote(text, mode, session.agent_cli), flow: mode };
+    return { text: withFlowNote(text, mode, session.agent_cli, discuss ?? (told ? null : undefined)), flow: mode, ...(discuss ? { discuss } : {}) };
   }
 
   public observe(sessionId: string, text: string): void {

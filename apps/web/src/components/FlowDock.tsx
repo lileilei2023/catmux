@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BLOCK_INFO, FLOW_AGENTS, blockLabel, pipelineIdForTemplate, type HomeEntry, type Pipeline, type Session, type Stage } from '@relay/shared';
+import { BLOCK_INFO, FLOW_AGENTS, blockLabel, discussStep, pipelineIdForTemplate, type HomeEntry, type Pipeline, type Session, type Stage } from '@relay/shared';
 import { ignoreQuota, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -77,7 +77,9 @@ export function FlowDock({ session }: { session: Session }) {
   const rows = laneRows(open);
   if (!project || (!pipeline && !open.length)) return null;
   const shown = !inspectorHidden && inspectorTab === 'progress';
-  const steps = pipeline ? [...pipeline.lane.filter(b => b.on).map(b => ({ b, train: false })), ...pipeline.train.filter(b => b.on).map(b => ({ b, train: true }))] : [];
+  // Only a Claude chat can lead the two sides.
+  const talks = (session.agent_cli ?? 'claude') === 'claude';
+  const steps = pipeline ? [...pipeline.lane.filter(b => b.on && (talks || b.kind !== 'discuss')).map(b => ({ b, train: false })), ...pipeline.train.filter(b => b.on).map(b => ({ b, train: true }))] : [];
   const canAsk = pipeline && FLOW_AGENTS.includes(session.agent_cli ?? 'claude') && !session.archived;
   const fold = () => { setFolded(!folded); try { localStorage.setItem(FOLD_KEY, folded ? '0' : '1'); } catch { /* not kept */ } };
   return <section className="flowbar" aria-label="流水线">
@@ -87,6 +89,7 @@ export function FlowDock({ session }: { session: Session }) {
       {!rows.length && !folded && <span className="flow-plan" title={steps.map(({ b }) => `${blockLabel(b)}：${BLOCK_INFO[b.kind].hint}`).join('\n')}>
         {steps.map(({ b, train }, i) => <span key={i} className={train && !steps[i - 1]?.train ? 'starts-train' : ''}>{blockLabel(b)}</span>)}</span>}
       {!rows.length && folded && <span className="small">{steps.length} 步</span>}
+      {!talks && discussStep(pipeline) && <span className="small" title="讨论要由 Claude 对话来主持">这个对话不讨论计划</span>}
       <span className="push" />
       {pipeline && !session.archived && <LaneModelButton session={session} project={project} block={pipeline.lane.find(b => b.kind === 'develop' && b.on)} />}
       {canAsk && <button type="button" className="textbtn" aria-expanded={asking} title="在这个对话里改流水线，AI 知道刚才做了什么" onClick={() => setAsking(!asking)}>改流程</button>}

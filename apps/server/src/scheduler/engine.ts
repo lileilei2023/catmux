@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   BLOCK_INFO,
   blockLabel,
+  laneSteps,
   MAX_STRIKE_RETRIES,
   buildLaneContinuePrompt,
   buildLanesPrompt,
@@ -111,7 +112,7 @@ function offlineReason(stderr: string): string {
 }
 
 export const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 1200);
-export const enabled = (blocks: PipelineBlock[]): PipelineBlock[] => blocks.filter((x) => x.on);
+export const enabled = laneSteps;
 
 export function configuredChecks(project: Project, command?: string): boolean {
   const { lintCmd, typecheckCmd, testCmd } = project.config;
@@ -511,6 +512,11 @@ export class FlowEngine {
       ?? this.store.pinnedPipeline('trains', train.id)
       ?? this.store.pipelineFor(this.project(train.project_id));
     return train.express || asksAgain(this, train) ? withConfirm(own) : own;
+  }
+
+  /** Exact model versions need a file on the executor first; the message says what to do without. */
+  async prepareModels(session: Session, exact: string[]): Promise<void> {
+    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact).catch(() => {});
   }
 
   trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }
@@ -1362,7 +1368,7 @@ done`, { timeoutMs: 5_000 });
       const still = () => lanes.filter((x) => { const now = this.db.getTask(x.id); return now?.session_id === sessionId && LIVE.has(now.status); });
       try {
         const exact = lanes.flatMap((x) => this.helperOf(x)?.exact ?? []);
-        if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact).catch(() => {}); // The message says what to do without.
+        await this.prepareModels(session, exact);
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {
         this.justSent.delete(sessionId);

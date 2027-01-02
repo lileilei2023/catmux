@@ -7,7 +7,7 @@ import type { LaneEffort, LaneModelChoice } from './lane-model.js';
 import type { WorkflowTemplate } from './types.js';
 
 export type BlockKind =
-  | 'prepare' | 'develop' | 'check' | 'review' | 'open_pr' | 'merge' | 'confirm' | 'release' | 'custom';
+  | 'discuss' | 'prepare' | 'develop' | 'check' | 'review' | 'open_pr' | 'merge' | 'confirm' | 'release' | 'custom';
 
 export interface PipelineBlock {
   kind: BlockKind;
@@ -20,9 +20,16 @@ export interface PipelineBlock {
   command?: string;
   /** develop / review: who does it. "same" is the chat's own agent. */
   agent?: 'same' | 'claude' | 'codex';
-  /** develop, in Claude chats: the model and effort of the subagent that builds a lane. Left out: as the project has it. */
+  /** develop, in Claude chats: the model and effort of the subagent that builds a lane. Left out: as the project has it. discuss: those of Claude's side. */
   model?: LaneModelChoice;
   effort?: LaneEffort;
+  /** discuss: Codex's side; left out, as its own settings have it. */
+  codexModel?: string;
+  codexEffort?: LaneEffort;
+  /** discuss: how often each side speaks at most; DEFAULT_ROUNDS when left out. */
+  rounds?: number;
+  /** discuss: false goes on with the plan without asking. */
+  ask?: false;
   /** continue: written down as failed, but nothing waits for it. Custom steps and reviews only. */
   onFail?: 'fix_once' | 'stop' | 'continue';
   /** With fix_once: how often it is sent back before a person is asked; 1 when left out. */
@@ -33,7 +40,7 @@ export interface PipelineBlock {
   timeoutMin?: number;
   /** custom / review: only when the change touches a file that matches. "!" in front leaves files out. */
   paths?: string[];
-  /** develop / review: what to mind, in the user's words; goes along with the request. */
+  /** discuss / develop / review: what to mind, in the user's words; goes along with the request. */
   prompt?: string;
   /** open_pr: labels to put on the pull request at GitHub. */
   labels?: string[];
@@ -55,6 +62,7 @@ export type PipelineDraft = Pick<Pipeline, 'name' | 'lane' | 'train'> & { descri
 
 /** What the editor and the timeline show for each block. */
 export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens: 'no' | 'yes' | 'conflict' }> = {
+  discuss: { label: '讨论计划', hint: '拆需求之前，Claude 和 Codex 各出方案、互相挑错，写成一份计划', tokens: 'yes' },
   prepare: { label: '准备', hint: '从最新的班车分支建工作树，跑安装命令', tokens: 'no' },
   develop: { label: '开发', hint: '完成需求，每项一个提交', tokens: 'yes' },
   check: { label: '检查', hint: '跑项目的检查命令，看退出码', tokens: 'no' },
@@ -69,8 +77,14 @@ export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens
 /** What a block is called: a custom one by the name its owner gave it. */
 export const blockLabel = (b: Pick<PipelineBlock, 'kind' | 'name'>): string => (b.kind === 'custom' && b.name?.trim()) || BLOCK_INFO[b.kind].label;
 
-export const PIPELINE_LIMITS = { fixes: 5, retry: 5, timeoutMin: 24 * 60, paths: 20, prompt: 2000 } as const;
+export const PIPELINE_LIMITS = { rounds: 5, fixes: 5, retry: 5, timeoutMin: 24 * 60, paths: 20, prompt: 2000 } as const;
 export const DEFAULT_TIMEOUT_MIN = 120;
+export const DEFAULT_ROUNDS = 3;
+export const isCodexModel = (x: unknown): x is string => typeof x === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/i.test(x);
+/** The steps a lane itself walks through: talking the plan over happens once, before there are lanes. */
+export const laneSteps = (blocks: PipelineBlock[]): PipelineBlock[] => blocks.filter((x) => x.on && x.kind !== 'discuss');
+/** The step that has the plan talked over, when the pipeline has one. */
+export const discussStep = (p: Pick<Pipeline, 'lane'> | null | undefined): PipelineBlock | undefined => p?.lane.find((x) => x.on && x.kind === 'discuss');
 export const mayContinue = (kind: BlockKind): boolean => kind === 'custom' || kind === 'review';
 
 function globPattern(glob: string): RegExp {
@@ -108,6 +122,7 @@ const b = (kind: BlockKind, extra: Partial<PipelineBlock> = {}): PipelineBlock =
   kind, on: true,
   ...(kind === 'check' || kind === 'review' || kind === 'merge' ? { onFail: 'fix_once' as const } : {}),
   ...(kind === 'develop' ? { agent: 'same' as const } : {}),
+  ...(kind === 'discuss' ? { model: 'opus' as const, effort: 'high' as const } : {}),
   ...extra,
 });
 
@@ -115,6 +130,11 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
   {
     id: 'builtin:train', name: '班车', description: '每条 lane 一个 PR，攒成一趟车，确认后合进主干并发布',
     lane: [b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
+    train: [b('check'), b('confirm'), b('merge'), b('release')],
+  },
+  {
+    id: 'builtin:discuss', name: '先讨论再做', description: '独立的 Claude 和 Codex 先讨论出一份计划，你点头后再拆需求，之后和班车一样',
+    lane: [b('discuss'), b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
     train: [b('check'), b('confirm'), b('merge'), b('release')],
   },
   {
@@ -142,10 +162,13 @@ const TRAIN_KINDS = new Set<BlockKind>(['check', 'review', 'confirm', 'merge', '
 /** Reasons a pipeline cannot be saved, in plain words. Empty when it is fine. */
 export function validatePipeline(p: Pick<Pipeline, 'name' | 'lane' | 'train'>, /** A template may leave commands open. */ template = false): string[] {
   const problems: string[] = [];
-  const lane = p.lane.filter((x) => x.on).map((x) => x.kind);
+  const lane = laneSteps(p.lane).map((x) => x.kind);
+  const talks = p.lane.filter((x) => x.on).flatMap((x, i) => (x.kind === 'discuss' ? [i] : []));
   const train = p.train.filter((x) => x.on).map((x) => x.kind);
   const say = (kind: BlockKind) => `「${BLOCK_INFO[kind].label}」`;
   if (!p.name.trim()) problems.push('给流水线起个名字');
+  if (talks.length > 1) problems.push('「讨论计划」只能有一个');
+  if (talks.some((i) => i > 0)) problems.push('「讨论计划」要放在最前面');
   for (const kind of lane) if (!LANE_KINDS.has(kind)) problems.push(`${say(kind)}只能放在整趟班车里`);
   for (const kind of train) if (!TRAIN_KINDS.has(kind)) problems.push(`${say(kind)}只能放在每条 lane 里`);
   if (lane.filter((k) => k === 'develop').length !== 1) problems.push('每条 lane 要有且只有一个「开发」');
@@ -216,6 +239,8 @@ export function pipelineCautions(
   const train = p.train.filter((x) => x.on);
   const out: Caution[] = [];
   const has = (list: PipelineBlock[], kind: BlockKind) => list.some((x) => x.kind === kind);
+  const talk = discussStep(p);
+  if (talk) out.push({ level: 'info', text: `每批需求先讨论一次计划，最多 ${talk.rounds ?? DEFAULT_ROUNDS} 轮，Claude 和 Codex 的额度都会用。只在 Claude 对话里进行，从需求池直接开始的不讨论` });
   const release = train.find((x) => x.kind === 'release');
   const command = release && (release.command?.trim() || project.releaseCmd?.trim());
 

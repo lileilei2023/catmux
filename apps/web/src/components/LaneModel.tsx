@@ -1,4 +1,4 @@
-import { DEFAULT_LANE_HELPER, isLaneModel, laneChoice, laneHelper, type LaneEffort, type LaneModelChoice, type LaneModelSettings, type PipelineBlock, type Project, type Session } from '@relay/shared';
+import { DEFAULT_LANE_HELPER, isLaneEffort, isLaneModel, laneChoice, laneHelper, type LaneEffort, type LaneModelChoice, type LaneModelSettings, type PipelineBlock, type Project, type Session } from '@relay/shared';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
 import { getEffortLabel, getModelDisplayLabel, ModelEffortPicker } from './ModelEffortPicker';
@@ -26,8 +26,16 @@ function LanePicker({ model, effort, onChange, unset, hostId, text, title, compa
     }} />;
 }
 
-export function LaneModelFields(props: LaneModelSettings & { onChange: (patch: LaneModelSettings) => void; unset?: string; hostId?: string | null }) {
-  return <div className="field">写代码用哪个模型<LanePicker {...props} /></div>;
+export function LaneModelFields(props: LaneModelSettings & { onChange: (patch: LaneModelSettings) => void; unset?: string; hostId?: string | null; label?: string }) {
+  return <div className="field">{props.label ?? '写代码用哪个模型'}<LanePicker {...props} /></div>;
+}
+
+/** Codex's side of a discussion; left open it is whatever Codex itself is set to. */
+export function CodexModelFields({ model, effort, onChange, hostId }: { model?: string; effort?: LaneEffort; onChange: (patch: { codexModel?: string; codexEffort?: LaneEffort }) => void; hostId?: string | null }) {
+  return <div className="field">Codex 一方用哪个模型<ModelEffortPicker plain fullWidth align="down" agents={['codex']} hostId={hostId ?? null}
+    extras={[{ id: '', label: '用 Codex 自己的设置', effortNote: '推理强度也用 Codex 自己的。选一个具体模型就能单独调' }]}
+    value={{ agentCli: 'codex', model: model ?? '', effort: effort ?? 'high', fastMode: false }}
+    onChange={next => onChange(next.model ? { codexModel: next.model, codexEffort: isLaneEffort(next.effort) ? next.effort : undefined } : { codexModel: undefined, codexEffort: undefined })} /></div>;
 }
 
 /** What builds the lanes of this chat, and the place to change it without leaving the chat. */

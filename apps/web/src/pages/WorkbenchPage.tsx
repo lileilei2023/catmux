@@ -271,7 +271,7 @@ export function WorkbenchPage() {
   const [draftPipeline, setDraftPipeline] = useState<{ key: string; id: string } | null>(null);
   const launchPipeline = pipelines.find(p => p.id === (draftPipeline && draftPipeline.key === poolDraft?.key ? draftPipeline.id : pipelineId));
   /** Only work that ends in a pull request is split by itself. */
-  const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge')));
+  const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge' || (b.kind === 'discuss' && agentNow === 'claude'))));
   const autoFlow = inChat && ships;
   const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
   const modeOptions = messageModes(autoFlow);

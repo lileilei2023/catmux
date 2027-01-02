@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import { BLOCK_INFO, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, validatePipeline, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
+import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, validatePipeline, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
 import { createPipeline, deletePipeline, getPipelineExtras, getPipelineUsage, listPipelines, savePipeline, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
 import { YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
 import { Icon } from './Icon';
-import { LaneModelFields } from './LaneModel';
+import { CodexModelFields, LaneModelFields } from './LaneModel';
 import { AssistBar, Asking, PipelineChanges, ProposalCard, TrialPanel, summary } from './PipelineAssist';
 import { copyToClipboard, formatWhen } from '../utils/format';
 import { Cautions, Stages } from './Stages';
@@ -45,6 +45,19 @@ function BlockSettings({ block, column, change }: { block: PipelineBlock; column
   const prompt = (label: string, placeholder: string) => <label className="field">{label}
     <textarea rows={2} value={block.prompt ?? ''} maxLength={PIPELINE_LIMITS.prompt} placeholder={placeholder} onChange={e => change({ prompt: e.target.value || undefined })} /></label>;
   switch (block.kind) {
+    case 'discuss': return <>
+      <LaneModelFields label="Claude 一方用哪个模型" model={block.model ?? 'opus'} effort={block.effort ?? 'high'} onChange={p => change({ model: p.model, effort: p.effort })} />
+      <CodexModelFields model={block.codexModel} effort={block.codexEffort} onChange={change} />
+      <label className="field">最多讨论几轮
+        <select value={block.rounds ?? DEFAULT_ROUNDS} onChange={e => change({ rounds: Number(e.target.value) })}>
+          {Array.from({ length: PIPELINE_LIMITS.rounds }, (_, n) => <option key={n} value={n + 1}>{n + 1} 轮{n === 0 ? '（各出一份，不互相挑错）' : ''}</option>)}
+        </select></label>
+      <label className="field">计划写好后
+        <select value={block.ask === false ? 'go' : 'ask'} onChange={e => change({ ask: e.target.value === 'go' ? false : undefined })}>
+          <option value="ask">先给我看，我同意再做</option><option value="go">直接拆需求开始做，没谈拢才问我</option>
+        </select></label>
+      {prompt('讨论时重点考虑什么', '可以不填，例如：先保证老数据能用，改动越小越好')}
+      <p className="small">整批需求只讨论一次，很小的改动会跳过。计划和每一轮的意见都在右侧「产物」里，两边的过程在「子任务」里。只在 Claude 对话里进行。</p></>;
     case 'prepare': return command('安装命令', '不填就用项目设置里的');
     case 'develop': return <>{agent('谁来做')}{block.agent !== 'codex' && <LaneModelFields model={block.model} effort={block.effort} onChange={change} unset="用项目设置里的" />}{prompt('额外要求', '可以不填。每条 lane 都会带上，例如：改界面时顺手截图')}</>;
     case 'check': return <>{command('额外的检查命令', '项目设置里的检查总会跑，这里可以再加一条')}{retry}{onFail}</>;

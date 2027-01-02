@@ -9,7 +9,8 @@
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
-import { LANE_MODELS, laneAgentName, type LaneHelper } from './lane-model.js';
+import { LANE_MODELS, laneAgentName, laneHelper, type LaneEffort, type LaneHelper } from './lane-model.js';
+import { DEFAULT_ROUNDS, isCodexModel, type PipelineBlock } from './pipeline.js';
 import type { Run } from './flow-types.js';
 import type { AgentCli, FlowItem, Session } from './types.js';
 
@@ -40,9 +41,53 @@ const NOTES = notes(planRules(HAND_OVER));
 const CODEX_NOTES = notes(planRules(HAND_OVER_CODEX));
 export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Saidone 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
 
-/** Constant per agent, so that it does not disturb the prompt cache. */
-export function flowNote(mode: FlowMode, agent: AgentCli = 'claude'): string {
-  return (agent === 'codex' ? CODEX_NOTES : NOTES)[mode] + (agent === 'claude' || agent === 'codex' ? '\n' + RELAY_OUT_NOTE : '');
+/** How a plan is talked over, as one chat is told. */
+export interface DiscussBrief {
+  /** Claude's side; null is the chat's own model. */
+  helper: LaneHelper | null;
+  codexModel?: string;
+  codexEffort?: LaneEffort;
+  rounds: number;
+  ask: boolean;
+  prompt?: string;
+}
+
+/** Only Claude chats can lead it: their subagents and `codex exec` are both followed and shown. */
+export function discussBrief(block: PipelineBlock | undefined, chat: { agent_cli?: AgentCli | null; model?: string | null }): DiscussBrief | undefined {
+  if (!block || (chat.agent_cli ?? 'claude') !== 'claude') return undefined;
+  return {
+    helper: laneHelper({ model: block.model ?? 'opus', effort: block.effort ?? 'high' }, {}, chat),
+    ...(isCodexModel(block.codexModel) ? { codexModel: block.codexModel } : {}), ...(block.codexEffort ? { codexEffort: block.codexEffort } : {}),
+    rounds: block.rounds ?? DEFAULT_ROUNDS, ask: block.ask !== false, ...(block.prompt ? { prompt: block.prompt } : {}),
+  };
+}
+
+/** The chat leads and passes files on; neither side sees the chat, nor the other one before its own first answer. */
+export function discussNote(d: DiscussBrief): string {
+  const codex = `${d.codexModel ? ` -m ${d.codexModel}` : ''}${d.codexEffort ? ` -c model_reasoning_effort=${d.codexEffort}` : ''} --skip-git-repo-check`;
+  return [
+    '这条流水线要先讨论计划：拆需求、输出 relay-plan 之前，让一个独立的 Claude 和一个独立的 Codex 讨论出共识，写成计划文档。',
+    '只有这两种情况跳过讨论，并说一句为什么：改动很小、没有可选的做法；或者这批需求已经讨论过，用户现在是同意或小改。',
+    '你只主持和转达，不先给自己的方案，也不替任何一方说话。步骤：',
+    '1. 读必要的代码，关键信息不足先提问。建目录 <讨论目录>＝$RELAY_OUT/讨论/<短名>（下面都写成绝对路径），把 任务.md 写进去：用户原话、目标、限制、相关文件，不写你倾向的做法。',
+    `2. 第一轮，两边同时做，互相看不到对方，都要自己读代码，只出方案、不改项目文件：
+   - Claude：新开一个后台子代理，描述写「讨论计划：Claude」，${d.helper ? helperArgs(d.helper) : '不要写 model 和 effort 参数'}。让它读 任务.md，把方案写进 <讨论目录>/claude-1.md，只回复一句话。
+   - Codex：在后台运行 codex exec --json -s read-only${codex} -C <项目目录> -o <讨论目录>/codex-1.md - < <讨论目录>/任务.md，输出存到临时文件，从里面的 thread.started 取 thread_id。`,
+    `3. 之后每一轮，把对方上一轮文件的路径交给原来那两位，让他们读过以后逐条写同意或不同意，理由要有代码或事实依据，不要为了凑一致而让步，再给出改好的方案，最后单独一行写「还有分歧：无」或列出分歧。结果写进 claude-2.md、codex-2.md，以此类推。
+   - Claude：用 SendMessage 发给同一个子代理。
+   - Codex：把要说的话写进 <讨论目录>/给codex-2.md，在项目目录里后台运行 codex exec -o <讨论目录>/codex-2.md resume --json${codex} -c 'sandbox_mode="read-only"' <thread_id> - < <讨论目录>/给codex-2.md。`,
+    d.rounds > 1 ? `4. 两边都写「还有分歧：无」，而且方案确实一致，就结束；最多 ${d.rounds} 轮，第一轮也算。` : '4. 只进行第一轮，不做第 3 步，由你对照两份方案，找出一致和不一致的地方。',
+    '5. 写计划文档 $RELAY_OUT/计划-<短名>.md：目标、定下来的方案、分步任务和每步的验收标准、风险、放弃了哪些做法和原因、没谈拢的地方（双方理由和你的建议）。两边都明确同意的才能叫共识。',
+    `6. ${d.ask ? '用两三句话告诉用户结论和没谈拢的地方，给出文档路径，再用提问工具问：按计划开始做、先改计划，还是只要计划。用户同意做才拆需求。' : '用两三句话告诉用户结论，给出文档路径，接着拆需求。还有没谈拢的地方，就先用提问工具让用户定。'}拆的时候，每项 accept 的第一条写「按计划文档 <绝对路径> 里对应的部分做」。`,
+    'Codex 用不了（没装、没登录或额度用完）就照实告诉用户，问是只用 Claude 出计划还是先停下；不要自己扮演 Codex。',
+    ...(d.prompt ? [`讨论时重点考虑（写进 任务.md）：${d.prompt}`] : []),
+  ].join('\n');
+}
+const NO_DISCUSSION = '之前说的「先讨论计划」不再需要，直接拆需求。';
+
+/** Constant per agent, so that it does not disturb the prompt cache. `discuss`: null calls off what was said earlier. */
+export function flowNote(mode: FlowMode, agent: AgentCli = 'claude', discuss?: DiscussBrief | null): string {
+  return (agent === 'codex' ? CODEX_NOTES : NOTES)[mode] + (discuss ? '\n' + discussNote(discuss) : discuss === null ? '\n' + NO_DISCUSSION : '') + (agent === 'claude' || agent === 'codex' ? '\n' + RELAY_OUT_NOTE : '');
 }
 
 export function withOutputNote(text: string): string {
@@ -55,8 +100,8 @@ export function withOutputNote(text: string): string {
 export const FLOW_AGENTS: readonly AgentCli[] = ['claude', 'codex', 'agy'];
 export const canPlan = (agent: AgentCli | null | undefined): boolean => FLOW_AGENTS.includes(agent ?? 'claude');
 
-export function withFlowNote(text: string, mode: FlowMode, agent?: AgentCli): string {
-  return `${text}\n\n<relay-flow>\n${flowNote(mode, agent)}\n</relay-flow>`;
+export function withFlowNote(text: string, mode: FlowMode, agent?: AgentCli, discuss?: DiscussBrief | null): string {
+  return `${text}\n\n<relay-flow>\n${flowNote(mode, agent, discuss)}\n</relay-flow>`;
 }
 
 export function stripFlowNote(text: string): string {

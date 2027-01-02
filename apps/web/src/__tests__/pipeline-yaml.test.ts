@@ -79,3 +79,11 @@ it('writes and reads who builds', () => {
   expect(fromYaml('lane:\n  - develop\n  - check\n    model: x', draft).problems).not.toEqual([]);
   expect(fromYaml('lane:\n  - develop: same\n    effort: 很高', draft).problems.join()).toContain('effort');
 });
+
+it('writes and reads how a plan is talked over', () => {
+  const p = structuredClone(draft(BUILTIN_PIPELINES.find(x => x.id === 'builtin:discuss')!));
+  p.lane[0] = { ...p.lane[0], codexModel: 'gpt-6.3-astra', codexEffort: 'high', rounds: 2, ask: false, prompt: '老数据能用' };
+  expect(toYaml(p)).toContain('codex_model: gpt-6.3-astra');
+  expect(fromYaml(toYaml(p), p)).toEqual({ draft: p, problems: [] });
+  expect(fromYaml(toYaml(p).replace('rounds: 2', 'rounds: 9'), p).problems[0]).toContain('rounds 写 1 到 5');
+});

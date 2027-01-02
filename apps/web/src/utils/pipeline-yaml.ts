@@ -2,7 +2,7 @@
 // blocks when somebody looks, and read back into blocks when it is saved.
 
 import { isScalar, LineCounter, parseDocument, stringify, type Document } from 'yaml';
-import { LANE_EFFORTS, LANE_MODELS, PIPELINE_LIMITS, blockLabel, isLaneEffort, isLaneModel, mayContinue, type BlockKind, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import { isCodexModel, LANE_EFFORTS, LANE_MODELS, PIPELINE_LIMITS, blockLabel, isLaneEffort, isLaneModel, mayContinue, type BlockKind, type PipelineBlock, type PipelineDraft } from '@relay/shared';
 import { COLUMN_KINDS, newBlock, type Column } from './pipeline';
 
 const WORD = (kind: BlockKind) => (kind === 'custom' ? 'run' : kind);
@@ -18,6 +18,10 @@ function write(b: PipelineBlock): string | Record<string, Value> {
     ...(b.kind === 'custom' && b.name ? { name: b.name } : {}),
     ...(b.model ? { model: b.model } : {}),
     ...(b.effort ? { effort: b.effort } : {}),
+    ...(b.codexModel ? { codex_model: b.codexModel } : {}),
+    ...(b.codexEffort ? { codex_effort: b.codexEffort } : {}),
+    ...(b.rounds ? { rounds: b.rounds } : {}),
+    ...(b.ask === false ? { ask: false } : {}),
     ...(b.prompt ? { prompt: b.prompt } : {}),
     ...(b.paths?.length ? { when: b.paths.length === 1 ? b.paths[0] : b.paths } : {}),
     ...(b.retry ? { retry: b.retry } : {}),
@@ -38,9 +42,13 @@ export function toYaml(p: PipelineDraft): string {
 
 const EXTRA: Record<string, (kind: BlockKind) => boolean> = {
   name: k => k === 'custom',
-  model: k => k === 'develop',
-  effort: k => k === 'develop',
-  prompt: k => k === 'develop' || k === 'review',
+  model: k => k === 'develop' || k === 'discuss',
+  effort: k => k === 'develop' || k === 'discuss',
+  codex_model: k => k === 'discuss',
+  codex_effort: k => k === 'discuss',
+  rounds: k => k === 'discuss',
+  ask: k => k === 'discuss',
+  prompt: k => k === 'discuss' || k === 'develop' || k === 'review',
   when: k => k === 'custom' || k === 'review',
   retry: k => k === 'custom' || k === 'check',
   timeout: k => k === 'custom',
@@ -84,7 +92,7 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
         if (kind === 'develop' || kind === 'review') {
           if (AGENTS.includes(String(main))) block.agent = main as PipelineBlock['agent']; else say(`${kind} 后面写 ${AGENTS.join('、')} 之一`);
         } else if (kind === 'open_pr') block.labels = list1(main);
-        else if (kind === 'confirm' || kind === 'merge') say(`${kind} 后面不用写内容`);
+        else if (kind === 'confirm' || kind === 'merge' || kind === 'discuss') say(`${kind} 后面不用写内容`);
         else if (typeof main === 'object') say(`${named[0]} 后面写一条命令`);
         else block.command = String(main).trim();
       }
@@ -95,6 +103,10 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
         else if (key === 'prompt') block.prompt = String(value).trim().slice(0, PIPELINE_LIMITS.prompt);
         else if (key === 'model') { if (isLaneModel(value)) block.model = value; else say(`model 写 same、${LANE_MODELS.join('、')} 之一，或完整的模型名，例如 claude-opus-5-5`); }
         else if (key === 'effort') { if (isLaneEffort(value)) block.effort = value; else say(`effort 写 ${LANE_EFFORTS.join('、')} 之一`); }
+        else if (key === 'codex_model') { if (isCodexModel(value)) block.codexModel = value; else say('codex_model 写 Codex 的模型名，例如 gpt-6.3-astra'); }
+        else if (key === 'codex_effort') { if (isLaneEffort(value)) block.codexEffort = value; else say(`codex_effort 写 ${LANE_EFFORTS.join('、')} 之一`); }
+        else if (key === 'rounds') { if (Number.isInteger(value) && Number(value) >= 1 && Number(value) <= PIPELINE_LIMITS.rounds) block.rounds = Number(value); else say(`rounds 写 1 到 ${PIPELINE_LIMITS.rounds}`); }
+        else if (key === 'ask') { if (typeof value === 'boolean') block.ask = value ? undefined : false; else say('ask 只能写 true 或 false'); }
         else if (key === 'when') block.paths = list1(value).slice(0, PIPELINE_LIMITS.paths);
         else if (key === 'off') { if (typeof value === 'boolean') block.on = !value; else say('off 只能写 true 或 false'); }
         else if (key === 'retry') {
@@ -129,6 +141,11 @@ function lineOf(doc: Document, lines: LineCounter, path: Array<string | number>)
 }
 
 export const YAML_HELP = `lane:                 # 每组需求各走一遍
+  - discuss:          # 可以不要：拆需求前让 Claude 和 Codex 讨论出计划
+    model: opus       # Claude 一方；Codex 一方写 codex_model、codex_effort
+    effort: high
+    rounds: 3         # 最多几轮
+    ask: true         # false 就是讨论完不问，直接做
   - prepare: npm ci   # 冒号后面可以不写，就用项目设置里的
   - develop: same     # same 当前对话 / claude / codex
     model: sonnet     # 写代码用哪个模型；不写就用项目设置里的

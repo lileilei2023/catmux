@@ -361,7 +361,7 @@ it('serves pipelines, requirements and pull requests over the API', async () => 
   expect(bad.statusCode).toBe(400);
   expect(bad.json().problems).toContain('每条 lane 要从「准备」开始');
   const id = await use('changes_only', () => {});
-  expect((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines).toHaveLength(5);
+  expect((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines).toHaveLength(6);
   const put = (url: string, payload: object) => w.handle.app.inject({ method: 'PUT', url, payload });
   expect((await put('/api/pipelines/builtin:train', { name: 'x', lane: [], train: [] })).statusCode).toBe(409);
   expect((await put(`/api/pipelines/${id}`, { name: '新名字', lane: builtin('train').lane, train: builtin('train').train })).json().name).toBe('新名字');

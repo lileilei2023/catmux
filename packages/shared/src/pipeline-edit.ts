@@ -4,7 +4,7 @@ export type Column = 'lane' | 'train';
 
 /** What may stand in each column, in the order it normally runs. */
 export const COLUMN_KINDS: Record<Column, BlockKind[]> = {
-  lane: ['prepare', 'develop', 'check', 'review', 'custom', 'open_pr', 'merge'],
+  lane: ['discuss', 'prepare', 'develop', 'check', 'review', 'custom', 'open_pr', 'merge'],
   train: ['check', 'review', 'custom', 'confirm', 'merge', 'release'],
 };
 const REPEATS = new Set<BlockKind>(['check', 'review', 'custom']);
@@ -15,6 +15,7 @@ export const canAdd = (column: Column, blocks: PipelineBlock[], kind: BlockKind)
 export function newBlock(kind: BlockKind): PipelineBlock {
   return {
     kind, on: true,
+    ...(kind === 'discuss' ? { model: 'opus' as const, effort: 'high' as const } : {}),
     ...(kind === 'develop' ? { agent: 'same' as const } : {}),
     ...(kind === 'review' ? { agent: 'codex' as const } : {}),
     ...(kind === 'custom' ? { id: Math.random().toString(36).slice(2, 10), name: '', onFail: 'stop' as const } : {}),
@@ -79,7 +80,7 @@ export function tidyPipeline<T extends Lists>(p: T): T {
   if (isOn(lane, 'merge') !== isOn(train, 'merge')) { lane = turnOn('lane', lane, 'merge'); train = turnOn('train', train, 'merge'); }
   if (isOn(lane, 'merge') && !isOn(lane, 'check')) lane = turnOn('lane', lane, 'check');
   if (isOn(train, 'release') && !isOn(train, 'merge') && !isOn(lane, 'open_pr')) lane = turnOn('lane', lane, 'open_pr');
-  const first: Partial<Record<BlockKind, number>> = { prepare: 0, develop: 1, merge: 3 };
+  const first: Partial<Record<BlockKind, number>> = { discuss: -1, prepare: 0, develop: 1, merge: 3 };
   lane = sort(lane, b => first[b.kind] ?? 2);
   // Steps may stand on either side of the train's merge; only the word to leave has to come before it.
   train = sort(train, b => (b.kind === 'release' ? 1 : 0));
