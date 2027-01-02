@@ -501,5 +501,44 @@ export interface Receipt {
   created_at: number;
 }
 
+export interface BatchAttemptView {
+  id: string;
+  attempt: number;
+  agent: AgentCli | null;
+  status: RunStatus;
+  started_at: number;
+  ended_at: number | null;
+  /** The whole of what it handed in; each stays readable after the gathering. */
+  result: string | null;
+  /** Where that is on the executor. */
+  file: string | null;
+  error: string | null;
+}
+
+export interface BatchStepView {
+  id: string;
+  kind: 'ask' | 'wait' | 'split' | 'gather';
+  /** The group it is done side by side in, or whose results it brings together. */
+  group: string | null;
+  label: string;
+  /** todo: nothing of it has been tried yet. skipped: you went on without it. */
+  state: RunStatus | 'todo';
+  attempts: BatchAttemptView[];
+  /** What the gathering found the results to differ on. */
+  differences: string | null;
+}
+
+export interface BatchView {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  status: Batch['status'];
+  request: string;
+  brief: string | null;
+  steps: BatchStepView[];
+  created_at: number;
+  updated_at: number;
+}
+
 /** Saving by a name: kept once per owner. `choose`: several have the name already, and the user says which. */
 export type SaveResult<T> = { status: 'created' | 'updated'; saved: T } | { status: 'choose'; choices: T[] } | { status: 'gone' };

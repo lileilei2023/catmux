@@ -53,6 +53,7 @@ import { hostExec, type HostExec } from '../runners/detached.js';
 import { shellQuoteRemotePath } from '../runners/remote/ssh-control.js';
 import { codexProblem, pollCodex, startCodex } from '../runners/codex-exec.js';
 import { laneUsage } from '../usage/items.js';
+import { Batches } from './batch.js';
 import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
 import { codexBuilds } from './blocks/codex.js';
 import type { CodexRunner, Outcome } from './blocks/types.js';
@@ -138,6 +139,8 @@ export class FlowEngine {
   public readonly pollJobsMs: number;
   public readonly codex: CodexRunner;
   public stopped = false;
+  /** The steps before there are lanes, for pipelines that have any. */
+  public readonly batches: Batches;
 
   /** Finished lanes that are on their way in somebody else's pull request; found again after a restart. */
   readonly carried = new Map<string, CarriedBy>();
@@ -176,6 +179,7 @@ export class FlowEngine {
     this.hostExecFor = options.hostExec ?? ((host) => hostExec(host, ctx.remoteSshOpts));
     this.codex = options.codex ?? { start: startCodex, poll: pollCodex, problem: codexProblem };
     this.pollJobsMs = options.pollJobsMs ?? 3_000;
+    this.batches = new Batches(this);
   }
 
   get db() { return this.ctx.db; }
@@ -200,6 +204,7 @@ export class FlowEngine {
       if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
     }
     for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
+    this.batches.start();
     const branches = new Map<string, string>();
     this.recovering = this.recover(branches).catch(() => {});
     this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
