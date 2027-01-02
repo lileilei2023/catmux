@@ -5,6 +5,7 @@
 // it up would let Codex write hooks that later run outside the sandbox. So Codex
 // only edits files and Relay commits them: see commitWork.
 
+import type { LaneEffort } from '@relay/shared';
 import { detachedLogPath, readDetached, startDetached, type HostExec } from './detached.js';
 import { shellQuote } from './remote/ssh-control.js';
 
@@ -15,8 +16,9 @@ export interface CodexJob {
   sandbox: 'read-only' | 'workspace-write';
   /** Thread id of an earlier job; Codex goes on with everything it knew. */
   resumeThread?: string;
-  /** Left to the user's own Codex settings when absent. */
-  effort?: 'low' | 'medium' | 'high';
+  /** Both left to the user's own Codex settings when absent. */
+  model?: string;
+  effort?: LaneEffort;
   relayOut?: string;
 }
 
@@ -39,7 +41,8 @@ const isRecord = (v: unknown): v is Json => Boolean(v) && typeof v === 'object' 
 export function codexCommand(o: CodexJob): string {
   if (o.resumeThread && !/^[\w-]+$/.test(o.resumeThread)) throw new Error('Invalid Codex thread id');
   // `resume` takes no --sandbox, only the setting behind it, and uses the folder it is started in.
-  const effort = o.effort ? ` -c model_reasoning_effort=${o.effort}` : '';
+  // `-m` and the setting behind the effort are taken by `resume` as well.
+  const effort = `${o.model ? ` -m ${shellQuote(o.model)}` : ''}${o.effort ? ` -c model_reasoning_effort=${o.effort}` : ''}`;
   const output = o.relayOut && o.sandbox === 'workspace-write' ? ` --add-dir ${shellQuote(o.relayOut)}` : '';
   const run = o.resumeThread
     ? `codex exec${output} resume --json${effort} --skip-git-repo-check -c ${shellQuote(`sandbox_mode="${o.sandbox}"`)} ${o.resumeThread} -`

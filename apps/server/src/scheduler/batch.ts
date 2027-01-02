@@ -4,9 +4,9 @@
 // in the database: attempts, what they handed in, and receipts.
 
 import {
-  cellLabel, splitText, parseFlowBlock,
+  cellLabel, isCodexModel, laneHelper, splitText, parseFlowBlock,
   type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
-  type Item, type NeedsYouItem, type PlannedItem, type Project, type Session, type Task,
+  type Item, type LaneEffort, type NeedsYouItem, type PlannedItem, type Project, type Session, type Task,
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
 import type { HostExec } from '../runners/detached.js';
@@ -533,9 +533,10 @@ export class Batches {
     if (!this.store.listReceipts(attempt.id).some((x) => x.handoff === 'delivered')) {
       const problem = await this.e.codex.problem?.(exec);
       if (problem) return this.fail(batch, attempt, problem);
+      const own = await this.codexSettings(project, work.step);
+      if (typeof own === 'string') return this.fail(batch, attempt, own);
       // The same id is never started twice, so this may be done again after a restart.
-      await this.e.codex.start(exec, { id, cwd: project.cwd, prompt: await work.text(), sandbox: 'read-only',
-        ...(work.step.codexEffort === 'low' || work.step.codexEffort === 'medium' || work.step.codexEffort === 'high' ? { effort: work.step.codexEffort } : {}) });
+      await this.e.codex.start(exec, { id, cwd: project.cwd, prompt: await work.text(), sandbox: 'read-only', ...own });
       this.store.addReceipt(attempt.id, 'delivered', null, id);
       this.store.beginAttempt(attempt.id);
     }
@@ -545,16 +546,41 @@ export class Batches {
     this.fail(batch, attempt, `Codex 没有跑完：${(state.error ?? (state.state === 'unknown' ? '任务不见了' : `退出码 ${state.exitCode}`)).slice(0, 600)}`);
   }
 
+  /**
+   * The model and effort the step names for Codex, as this device can take them; a string says why it cannot.
+   * What the step leaves open stays with Codex's own settings.
+   */
+  private async codexSettings(project: Project, step: Work['step']): Promise<{ model?: string; effort?: LaneEffort } | string> {
+    const model = isCodexModel(step.codexModel) ? step.codexModel : undefined;
+    const effort = step.codexEffort;
+    if (!model && !effort) return {};
+    const host = project.remote_host_id ? this.e.db.getRemoteHost(project.remote_host_id) : null;
+    const fitted = await this.e.ctx.tools.fitCodex(host, model ?? null, effort ?? 'default').catch(() => null);
+    if (model && fitted?.missing) return `这台设备上的 Codex 没有模型 ${model}，在流水线里换一个`;
+    // As for a Codex chat: not every model takes max, so unless this one is known to, stay below it.
+    const level = fitted?.effortKnown ? fitted.effort : effort === 'max' ? 'xhigh' : effort;
+    return { ...(model ? { model: fitted?.model ?? model } : {}), ...(effort && level && level !== 'default' ? { effort: level } : {}) };
+  }
+
   // ---- Claude: a read-only subagent of the person's own chat ----
 
-  private typeOf(step: Work['step']): AgentType {
-    return { readOnly: true, ...(step.model && step.model !== 'same' ? { model: step.model } : {}) };
+  /**
+   * The read-only type and effort for a Claude step. A model named in the step is that one. Left open, "same" is the
+   * chat's own; otherwise it is what the project has for building lanes, as the editor says.
+   */
+  private typeOf(step: Work['step'], project: Project, chat: Session | null): { type: AgentType; effort?: LaneEffort } {
+    if (step.model && step.model !== 'same') return { type: { readOnly: true, model: step.model }, effort: step.effort };
+    if (step.model === 'same' || step.agent === 'same') return { type: { readOnly: true }, effort: step.effort };
+    const helper = laneHelper({ effort: step.effort }, project.config, { agent_cli: 'claude', model: chat?.model });
+    // null: the chat's own model is the one to use.
+    return helper ? { type: { readOnly: true, model: helper.exact ?? helper.model }, effort: helper.effort }
+      : { type: { readOnly: true }, effort: step.effort ?? project.config.laneEffort };
   }
 
   /** The read-only types a plan's Claude steps will ask for, to have them there ahead. */
-  typesFor(plan: PlanCell[], _project: Project, _session: Session): AgentType[] {
+  typesFor(plan: PlanCell[], project: Project, session: Session): AgentType[] {
     return plan.filter((c) => c.on).flatMap((c) => (c.kind === 'group' ? [...c.steps.filter((s) => s.on), c.gather] : c.kind === 'ask' ? [c] : []))
-      .filter((s) => workerOf(s) === 'claude').map((s) => this.typeOf(s));
+      .filter((s) => workerOf(s) === 'claude').map((s) => this.typeOf(s, project, session).type);
   }
 
   /** One message for everything that is to start, so that it starts together. */
@@ -565,23 +591,26 @@ export class Batches {
     if (this.e.chatBlocker(chat)) { this.e.later(this.e.pollJobsMs, () => this.kick(batch.id)); return; }
     const project = this.e.project(batch.project_id);
     const exec = this.exec(batch);
+    const wanted = list.map((x) => this.typeOf(x.work.step, project, chat));
     try {
       const rewrite = list.some((x) => this.store.listReceipts(x.attempt.id).some((r) => r.handoff === 'auto_retry'));
-      await prepareAgentTypes(exec, list.map((x) => this.typeOf(x.work.step)), { host: project.remote_host_id ?? '', noticeMs: this.e.typeNoticeMs, rewrite });
+      await prepareAgentTypes(exec, wanted.map((x) => x.type), { host: project.remote_host_id ?? '', noticeMs: this.e.typeNoticeMs, rewrite });
     } catch (err) {
       if (err instanceof HostOfflineError) throw err;
       for (const x of list) this.fail(batch, x.attempt, errorText(err));
       return;
     }
-    const launches: Launch[] = await Promise.all(list.map(async ({ work, attempt }) => ({
-      attemptId: attempt.id, label: work.label, type: agentTypeName(this.typeOf(work.step)), effort: work.step.effort,
+    const launches: Launch[] = await Promise.all(list.map(async ({ work, attempt }, i) => ({
+      attemptId: attempt.id, label: work.label, type: agentTypeName(wanted[i].type), effort: wanted[i].effort,
       file: await writeMaterial(exec, batch.id, `${work.id}-${attempt.attempt}-task.md`, await work.text()),
     })));
     await this.e.handOver(chat.id, async (session) => {
       if (batchOver(this.store.getBatch(batch.id)!)) return;
       // Written before it goes: after a restart the record says whether it arrived, and it is never sent twice.
       this.e.store.atomic(() => {
-        for (const { attempt } of list) {
+        for (const [i, { attempt }] of list.entries()) {
+          // The result is checked against what was asked, whatever the project's settings say by then.
+          this.store.addOutput(attempt.id, 'type', launches[i].type);
           this.store.addReceipt(attempt.id, 'sending', session.id, sendMark(list[0].attempt.id));
           this.store.beginAttempt(attempt.id);
         }
@@ -602,7 +631,7 @@ export class Batches {
     const receipts = this.store.listReceipts(attempt.id);
     const sent = receipts.find((x) => x.handoff === 'sending')!;
     const delivered = receipts.find((x) => x.handoff === 'delivered');
-    const found = await subagentOf(exec, chat.claude_session_id, runMark(attempt.id), agentTypeName(this.typeOf(work.step)));
+    const found = await subagentOf(exec, chat.claude_session_id, runMark(attempt.id), this.output(attempt, 'type')!);
     if (!delivered) {
       if (found.state !== 'none' || await arrived(exec, chat.claude_session_id, sent.detail!)) {
         this.store.addReceipt(attempt.id, 'delivered', chat.id);
