@@ -114,7 +114,7 @@ function Form({ project }: { project: Project }) {
       <button type="button" className="textbtn" onClick={() => openSettings('pipelines')}>查看和修改流水线</button>
       <label className="field">最多同时几条 lane
         <input type="number" min={1} max={8} value={lanes} onChange={e => setLanes(e.target.value)} /></label>
-      <LaneModelFields model={lane.model} effort={lane.effort} onChange={patch => setLane(prev => ({ ...prev, ...patch }))} />
+      <LaneModelFields hostId={project.remote_host_id} model={lane.model} effort={lane.effort} onChange={patch => setLane(prev => ({ ...prev, ...patch }))} />
       <p className="small">只管 Claude 对话：需求交给这个模型的子代理写，主对话的模型和缓存不变。没修好会自动换主对话的模型再修一次。流水线的「开发」里单独设了的话，以那里为准。</p>
     </section>
     <section>

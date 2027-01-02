@@ -76,4 +76,9 @@ export function buildTrainTimeline(d: Pick<TrainDetail, 'train' | 'phase' | 'lan
 export const isSubtask = (run: Run) => run.kind !== 'block';
 export const isLive = (run: Run) => run.status === 'running' ||
   (run.status === 'waiting' && !(run.agent === 'codex' && run.kind === 'subagent'));
+/** What a run reads from the cache, 0..1; null before its first request. */
+export function runCacheRate(run: Run): number | null {
+  const prompt = run.input_tokens + run.cache_read_tokens + run.cache_write_tokens;
+  return prompt > 0 ? run.cache_read_tokens / prompt : null;
+}
 export const runTokens = (run: Run) => run.input_tokens + run.cache_read_tokens + run.cache_write_tokens + run.output_tokens;

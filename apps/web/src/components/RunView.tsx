@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BLOCK_INFO, type AgentCli, type Run, type RunLogEntry, type RunStatus, type TranscriptImage } from '@relay/shared';
-import { getRunLog } from '../api/flowApi';
+import { BLOCK_INFO, canTalkTo, type AgentCli, type EffortLevel, type Run, type RunLogEntry, type RunStatus, type TranscriptImage } from '@relay/shared';
+import { getRunLog, messageRun } from '../api/flowApi';
 import { ApiError, errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration, formatTokens, formatWhen } from '../utils/format';
 import { foldLog, modelName, repeatsLastReply } from '../utils/runLog';
-import { isLive, runTokens } from '../utils/timeline';
-import { AGENT_META, getModelDisplayLabel } from './ModelEffortPicker';
+import { isLive, runCacheRate, runTokens } from '../utils/timeline';
+import { AGENT_META, getEffortLabel, getModelDisplayLabel } from './ModelEffortPicker';
 import { Icon } from './Icon';
 import type { IconName } from './icons';
 import { MarkdownBlock } from './MarkdownBlock';
@@ -35,13 +35,29 @@ export const runTitle = (run: Run) =>
 export const agentText = (agent: AgentCli, model: string | null) =>
   AGENT_META[agent].shortLabel + (model ? ` ${modelName(getModelDisplayLabel(agent, model))}` : '');
 
+/** "缓存命中 95% · 上下文 210k/1.00M": how much it carries, and how much of that is cheap. */
+export function runLoad(run: Run): string[] {
+  const rate = runCacheRate(run);
+  if (rate === null) return [];
+  const average = run.requests > 0 ? (run.input_tokens + run.cache_read_tokens + run.cache_write_tokens) / run.requests : 0;
+  return [`缓存命中 ${Math.round(rate * 100)}%`, run.context_tokens
+    ? `上下文 ${formatTokens(run.context_tokens)}${run.context_window ? `/${formatTokens(run.context_window).replace('.00M', 'M')}` : ''}`
+    : average > 0 ? `平均上下文 ${formatTokens(average)}` : ''].filter(Boolean);
+}
+
+/** "Opus 5.6 · 中". */
+export const runModel = (run: Run): string | null => (run.agent && run.model
+  ? [modelName(getModelDisplayLabel(run.agent, run.model)), run.effort && run.effort !== 'default' && getEffortLabel(run.effort as EffortLevel)].filter(Boolean).join(' · ') : null);
+
 export function RunMeta({ run }: { run: Run }) {
   const tokens = runTokens(run);
   return <span className="small">
     {[
       run.agent && agentText(run.agent, run.model),
+      run.effort && run.effort !== 'default' && `强度${getEffortLabel(run.effort as EffortLevel)}`,
       run.ended_at && formatDuration(run.ended_at - run.started_at),
       tokens > 0 && `${formatTokens(tokens)} token`,
+      ...runLoad(run),
       run.cost_usd !== null && tokens > 0 && `约 $${run.cost_usd.toFixed(2)}`,
     ].filter(Boolean).join(' · ')}
   </span>;
@@ -167,6 +183,37 @@ export function RunLog({ runId, live, from = 0, until = null, inline = false }: 
   </div>;
 }
 
+/** A line to the subagent itself. Its answer shows up in its own log above. */
+export function RunTalk({ run }: { run: Run }) {
+  const { sessions, showToast } = useRelay();
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState<{ text: string; bytes: number } | null>(null);
+  const bytes = run.log_bytes ?? 0;
+  useEffect(() => { if (sent && bytes > sent.bytes) setSent(null); }, [bytes, sent]);
+  if (run.kind !== 'subagent') return null;
+  const no = canTalkTo(run, sessions.find(s => s.id === run.session_id));
+  async function submit() {
+    const said = text.trim();
+    if (!said || busy || no) return;
+    setBusy(true);
+    try { await messageRun(run.id, said); setText(''); setSent({ text: said, bytes }); }
+    catch (err) { showToast(`没发出去：${errorText(err)}`); }
+    finally { setBusy(false); }
+  }
+  return <form className="runtalk" onSubmit={e => { e.preventDefault(); void submit(); }}>
+    {sent && <p className="small row"><Icon name="LoaderCircle" size={13} className="spin" /><span className="cut">主对话正在转达：{sent.text}</span></p>}
+    <div className="runtalk-box">
+      <textarea rows={1} value={text} disabled={Boolean(no)} aria-label={`跟子任务「${runTitle(run)}」说话`}
+        placeholder={no ?? (isLive(run) ? '跟这个子任务说，它会在下一步看到' : '接着跟这个子任务说，它记得之前的内容')}
+        onChange={e => setText(e.target.value)}
+        onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }} />
+      <button type="submit" className="icon" aria-label="发给子任务" title="由主对话转达给它" disabled={!text.trim() || busy || Boolean(no)}>
+        <Icon name={busy ? 'LoaderCircle' : 'ArrowUp'} size={15} className={busy ? 'spin' : ''} /></button>
+    </div>
+  </form>;
+}
+
 export function RunHeader({ run, onBack, back }: { run: Run | undefined; onBack: () => void; back: string }) {
   const { openChatAt, sessions } = useRelay();
   const status = run && statusForRun(run);
@@ -189,5 +236,6 @@ export function RunPage({ runId, onBack, back }: { runId: string; onBack: () => 
   return <section className="page"><div className="pageinner narrow">
     <RunHeader run={run} onBack={onBack} back={back} />
     <RunLog key={runId} runId={runId} live={!run || isLive(run)} />
+    {run && <RunTalk key={`talk-${runId}`} run={run} />}
   </div></section>;
 }

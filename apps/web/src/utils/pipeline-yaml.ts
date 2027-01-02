@@ -93,7 +93,7 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
         if (!EXTRA[key](kind)) { say(`「${blockLabel({ kind })}」不能设 ${key}`); continue; }
         if (key === 'name') block.name = String(value).trim().slice(0, 40);
         else if (key === 'prompt') block.prompt = String(value).trim().slice(0, PIPELINE_LIMITS.prompt);
-        else if (key === 'model') { if (isLaneModel(value)) block.model = value; else say(`model 写 same、${LANE_MODELS.join('、')} 之一`); }
+        else if (key === 'model') { if (isLaneModel(value)) block.model = value; else say(`model 写 same、${LANE_MODELS.join('、')} 之一，或完整的模型名，例如 claude-opus-5-5`); }
         else if (key === 'effort') { if (isLaneEffort(value)) block.effort = value; else say(`effort 写 ${LANE_EFFORTS.join('、')} 之一`); }
         else if (key === 'when') block.paths = list1(value).slice(0, PIPELINE_LIMITS.paths);
         else if (key === 'off') { if (typeof value === 'boolean') block.on = !value; else say('off 只能写 true 或 false'); }

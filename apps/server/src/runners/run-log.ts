@@ -81,6 +81,7 @@ export function arrivedText(raw: string): string {
   return raw
     .replace(/^The (?:user|coordinator) sent a (?:new )?message while you were working:\n/, '')
     .replace(/\n+This is how Claude Code surfaces messages[\s\S]*$/, '')
+    .replace(/\n+Address this before completing your current task\.\s*$/, '')
     .replace(/<pasted_content id="[^"]*">\n?([\s\S]*?)\n?<\/pasted_content id="[^"]*">/g, '$1')
     .trim();
 }
@@ -117,11 +118,14 @@ export function claudeEntries(record: Json): RunLogEntry[] {
     }
     if (block.type === 'tool_use') {
       const input = isRecord(block.input) ? block.input : {};
+      // Its answer to the chat, which newer versions hand in with a tool.
+      if (block.name === 'SubagentHandback' && str(input.message).trim()) return [{ kind: 'text', text: cut(str(input.message), TEXT_LIMIT), at }];
       const file = str(input.file_path) || str(input.path);
       return [{ kind: 'tool', name: str(block.name), text: inputLine(input), at, ...(mediaKind(file) ? { files: [file] } : {}) }];
     }
     if (block.type === 'tool_result') {
       const images = transcriptImageBlocks(block.content);
+      if (/^\{"success":true,"message":"Report delivered to your caller/.test(blockText(block.content))) return [];
       return [{ kind: 'result', text: cut(blockText(block.content), RESULT_LIMIT), at, ...(images.length ? { images } : {}) }];
     }
     return [];

@@ -7,7 +7,7 @@ import { applyPipelines, assistPipeline, startTrial, type PipelineExtras } from 
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { Icon } from './Icon';
-import { LANE_EFFORT_LABEL, LANE_MODEL_LABEL } from './LaneModel';
+import { laneEffortLabel, laneModelLabel } from './LaneModel';
 import { AGENT_META } from './ModelEffortPicker';
 
 /** What a block is set to, for its closed state. Commands are for the settings and the code view. */
@@ -15,7 +15,7 @@ export function summary(b: PipelineBlock): string {
   const agent = b.agent && { same: '当前对话', claude: 'Claude', codex: 'Codex' }[b.agent];
   return [
     b.kind === 'develop' || b.kind === 'review' ? agent : null,
-    b.model ? (b.model === 'same' ? '和对话用同一个模型' : `用 ${LANE_MODEL_LABEL[b.model]}`) : null, b.effort ? `强度${LANE_EFFORT_LABEL[b.effort]}` : null,
+    b.model ? (b.model === 'same' ? '和对话用同一个模型' : `用 ${laneModelLabel(b.model)}`) : null, b.effort ? `强度${laneEffortLabel(b.effort)}` : null,
     b.kind === 'custom' ? (b.command ? null : '还没有命令') : b.command ? '用单独设的命令' : null,
     b.labels?.length ? `标签 ${b.labels.join('、')}` : null,
     b.paths?.length ? `改到 ${b.paths.join('、')} 才跑` : null,

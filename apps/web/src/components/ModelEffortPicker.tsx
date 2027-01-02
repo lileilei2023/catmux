@@ -353,6 +353,12 @@ export interface ModelEffortPickerProps {
   fullWidth?: boolean;
   disabled?: boolean;
   triggerClassName?: string;
+  /** Choices above the models that are not models, such as "the same as the chat". They take no effort. */
+  extras?: Array<{ id: string; label: string; description?: string; /** Said where the effort would be. */ effortNote?: string }>;
+  /** Only model and effort: no fast mode, and the effort is always said. */
+  plain?: boolean;
+  triggerText?: string;
+  title?: string;
 }
 
 export function ModelEffortPicker({
@@ -365,6 +371,10 @@ export function ModelEffortPicker({
   fullWidth = false,
   disabled = false,
   triggerClassName = '',
+  extras = [],
+  plain = false,
+  triggerText,
+  title,
 }: ModelEffortPickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -390,13 +400,14 @@ export function ModelEffortPicker({
   const all = useMemo(() => agents.flatMap((agent) => modelsOn(device, agent).models), [device, agents]);
 
   const normEffort = normalizeEffort(value.effort);
-  const steps = effortSteps(own.models.find((m) => isModel(m, value.model))?.efforts, normEffort);
+  const extra = extras.find((x) => x.id === value.model);
+  const steps = plain ? EFFORT_STEPS.filter((x) => x.value !== 'default') : effortSteps(own.models.find((m) => isModel(m, value.model))?.efforts, normEffort);
   const effortIndex = Math.max(
     0,
     steps.findIndex((s) => s.value === normEffort),
   );
   const currentEffortLabel = steps[effortIndex]?.label ?? '默认';
-  const currentModelLabel = getModelDisplayLabel(value.agentCli, value.model);
+  const currentModelLabel = extra?.label ?? getModelDisplayLabel(value.agentCli, value.model);
 
   useEffect(() => {
     if (open) {
@@ -530,6 +541,7 @@ export function ModelEffortPicker({
   /** The model in use has no row of its own: it is typed in, or among the folded ones. */
   const currentHidden =
     !isSearching &&
+    !extra &&
     value.agentCli === activeTab &&
     Boolean(value.model) &&
     ![...displayedModels, ...(showMore ? moreModels : [])].some(isCurrent);
@@ -542,7 +554,8 @@ export function ModelEffortPicker({
       model,
       effort: fitEffort(value.effort, modelsOn(device, agentCli).models.find((m) => m.id === model)?.efforts),
     }, true);
-    setOpen(false);
+    // The effort comes with the model here, so it stays open to set it.
+    if (!plain || extras.some((x) => x.id === model)) setOpen(false);
   };
 
   const handleSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -673,6 +686,11 @@ export function ModelEffortPicker({
 
               {/* As tall as .mep-body may get: its grid row would grow past that and hide the rest. */}
               <div ref={listRef} className="mep-list" style={{ maxHeight: 262 }} role="listbox" aria-label="模型列表">
+                {!isSearching && extras.map((x) => <button key={x.id || 'unset'} type="button" role="option" aria-selected={extra === x}
+                  className={`mep-model-item ${extra === x ? 'selected' : ''}`} onClick={() => handleSelectModel(activeTab, x.id)}>
+                  <span className="mep-model-main"><span className="mep-model-label">{x.label}</span></span>
+                  <span className="mep-model-desc cut">{x.description}</span>
+                </button>)}
                 {displayedModels.map(renderModel)}
 
                 {currentHidden && (
@@ -780,9 +798,10 @@ export function ModelEffortPicker({
             )}
 
             {/* Bottom Effort + Fast Mode Bar */}
-            <div className="mep-footer">
+            {extra?.effortNote && <div className="mep-footer small">{extra.effortNote}</div>}
+            {!extra && <div className="mep-footer">
               <span className="mep-effort-label" title="推理力度 (Effort)">
-                {currentEffortLabel}
+                {plain ? `推理强度：${currentEffortLabel}` : currentEffortLabel}
               </span>
 
               <div
@@ -818,7 +837,7 @@ export function ModelEffortPicker({
                 })}
               </div>
 
-              <button
+              {!plain && <button
                 type="button"
                 className={`mep-fast-btn ${value.fastMode ? 'active' : ''}`}
                 aria-pressed={value.fastMode}
@@ -827,8 +846,8 @@ export function ModelEffortPicker({
               >
                 <Icon name="Zap" size={14} />
                 <span>快速</span>
-              </button>
-            </div>
+              </button>}
+            </div>}
           </div>,
           document.body,
         )
@@ -846,17 +865,17 @@ export function ModelEffortPicker({
           open ? 'open' : ''
         } ${triggerClassName}`.trim()}
         onClick={() => setOpen((v) => !v)}
-        title={`${AGENT_META[value.agentCli].label} · ${currentModelLabel} · 推理力度 ${currentEffortLabel}${
+        title={title ?? `${AGENT_META[value.agentCli].label} · ${currentModelLabel} · 推理力度 ${currentEffortLabel}${
           value.fastMode ? ' · ⚡快速' : ''
         }`}
       >
         <span className="mep-trigger-left">
           <AgentIcon agent={value.agentCli} size={compact ? 15 : 17} />
-          <span className="mep-trigger-model cut">{currentModelLabel}</span>
+          <span className="mep-trigger-model cut">{triggerText ?? currentModelLabel}</span>
           {!compact && (
             <span className="mep-trigger-agent">{AGENT_META[value.agentCli].shortLabel}</span>
           )}
-          {normEffort !== 'default' && (
+          {normEffort !== 'default' && !extra && (
             <span className="mep-trigger-pill">{currentEffortLabel}</span>
           )}
           {value.fastMode && (

@@ -103,6 +103,10 @@ export interface Run {
   /** Cost before the first file change; null while nothing was changed. */
   before_edit_cost_usd?: number | null;
   first_edit_at?: number | null;
+  /** Prompt size of its newest request, and how much fits; null for runs from before these were kept. */
+  context_tokens?: number | null;
+  context_window?: number | null;
+  effort?: string | null;
   /** Bytes of log_ref already accounted for. */
   log_bytes?: number;
   started_at: number;

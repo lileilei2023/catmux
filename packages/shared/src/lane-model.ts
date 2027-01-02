@@ -1,19 +1,28 @@
 // Which model builds a lane of a Claude chat. The chat keeps its own model and with it its cache: a lane is
 // built by a subagent, which has a context of its own anyway.
 
-import type { AgentCli, EffortLevel, ProjectConfig } from './types.js';
+import { AGENT_MODEL_CATALOG, type AgentCli, type EffortLevel, type ProjectConfig } from './types.js';
 
 export const LANE_MODELS = ['haiku', 'sonnet', 'opus', 'fable'] as const;
 export type LaneModel = (typeof LANE_MODELS)[number];
-/** same: the chat's own. */
-export type LaneModelChoice = LaneModel | 'same';
+/** same: the chat's own. A family name is its newest model; a full name is exactly that one. */
+export type LaneModelChoice = LaneModel | 'same' | `claude-${string}`;
 export type LaneEffort = Exclude<EffortLevel, 'default'>;
 export const LANE_EFFORTS: readonly LaneEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-export interface LaneHelper { model: LaneModel; effort: LaneEffort }
+export interface LaneHelper {
+  model: LaneModel | `claude-${string}`;
+  effort: LaneEffort;
+  /** Full name of the model, when the family name would get another version. */
+  exact?: string;
+}
 export const DEFAULT_LANE_HELPER: LaneHelper = { model: 'sonnet', effort: 'medium' };
 
-export const isLaneModel = (x: unknown): x is LaneModelChoice => x === 'same' || (LANE_MODELS as readonly unknown[]).includes(x);
+const isFamily = (x: unknown): x is LaneModel => (LANE_MODELS as readonly unknown[]).includes(x);
+export const isLaneModel = (x: unknown): x is LaneModelChoice => x === 'same' || isFamily(x) || (typeof x === 'string' && x.length <= 80 && /^claude-[a-z0-9][a-z0-9.-]*(\[1m\])?$/.test(x));
+/** The subagent type that runs on exactly this model; the executor gets a file for it. */
+export const laneAgentName = (exact: string): string => `saidone-${exact.replace(/[^a-z0-9]+/g, '-').replace(/-$/, '')}`;
+const fullName = (model: string): string => AGENT_MODEL_CATALOG.find((m) => m.agent === 'claude' && m.id === model)?.fullId ?? model;
 export const isLaneEffort = (x: unknown): x is LaneEffort => (LANE_EFFORTS as readonly unknown[]).includes(x);
 
 export interface LaneModelSettings { model?: LaneModelChoice; effort?: LaneEffort }
@@ -29,7 +38,10 @@ export function laneHelper(block: LaneModelSettings | undefined, config: Pick<Pr
   if (!chat || (chat.agent_cli ?? 'claude') !== 'claude') return null;
   const { model, effort, from } = laneChoice(block, config);
   if (model === 'same') return null;
-  const main = LANE_MODELS.findIndex((x) => chat.model?.toLowerCase().includes(x));
-  if (from === 'default' && main >= 0 && main <= LANE_MODELS.indexOf(model)) return null;
-  return { model, effort };
+  const own = chat.model?.toLowerCase() ?? '';
+  const main = LANE_MODELS.findIndex((x) => own.includes(x));
+  if (from === 'default' && main >= 0 && main <= (LANE_MODELS as readonly string[]).indexOf(model)) return null;
+  // Claude Code gives a subagent asked for by family name the chat's own version when the chat is of that family.
+  const shifted = isFamily(model) && own.includes(model) && own !== model && own !== fullName(model);
+  return { model, effort, ...(isFamily(model) && !shifted ? {} : { exact: fullName(model) }) };
 }

@@ -61,6 +61,7 @@ import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
 import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
+import { prepareLaneAgents } from './lane-agents.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
 import { kickAfterQuota, quotaHold, waiveQuota } from './quota.js';
 import { aboutLane } from './lane-name.js';
@@ -1360,6 +1361,8 @@ done`, { timeoutMs: 5_000 });
       // The chat may be deleted, or a lane given to another one, while the message is on its way.
       const still = () => lanes.filter((x) => { const now = this.db.getTask(x.id); return now?.session_id === sessionId && LIVE.has(now.status); });
       try {
+        const exact = lanes.flatMap((x) => this.helperOf(x)?.exact ?? []);
+        if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact).catch(() => {}); // The message says what to do without.
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {
         this.justSent.delete(sessionId);

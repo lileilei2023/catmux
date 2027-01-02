@@ -9,8 +9,9 @@
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
-import type { LaneHelper } from './lane-model.js';
-import type { AgentCli, FlowItem } from './types.js';
+import { LANE_MODELS, laneAgentName, type LaneHelper } from './lane-model.js';
+import type { Run } from './flow-types.js';
+import type { AgentCli, FlowItem, Session } from './types.js';
 
 /** auto: only when the message asks for changes. train: the user chose to build. plain: just talk. */
 export type FlowMode = 'auto' | 'train' | 'direct' | 'plain';
@@ -244,7 +245,29 @@ function laneSection(lane: LaneBrief): string {
   ].join('\n');
 }
 
-const helperArgs = (x: LaneHelper) => `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
+function helperArgs(x: LaneHelper): string {
+  if (!x.exact) return `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
+  const family = LANE_MODELS.find((m) => x.exact!.includes(m));
+  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数${family ? `（提示没有这个类型时，才改成不写 subagent_type、model 参数写 ${family}）` : ''}`;
+}
+
+/** Why a person cannot talk to this subagent; null when it works. */
+export function canTalkTo(run: Pick<Run, 'kind' | 'external_id'>, session: Pick<Session, 'archived' | 'status' | 'runner_mode'> | null | undefined): string | null {
+  if (run.kind !== 'subagent') return '只有子任务能直接对话';
+  if (!session) return '它所在的对话已经不在了';
+  if (session.archived) return '它所在的对话已归档，取消归档后再说';
+  if (session.runner_mode !== 'native' || !run.external_id) return '这个子任务还没有编号，稍后再试';
+  return session.status === 'needs_you' ? '主对话正在等你回答，先回答它再跟子任务说话' : null;
+}
+
+/** A person's words for one subagent: the chat passes them on, since only the chat can reach it. */
+export function toSubtaskPrompt(run: { title: string; external_id: string | null; agent: string | null }, chatAgent: string, text: string): string {
+  const how = run.agent !== 'codex' ? `用 SendMessage 发给它，to 写 ${run.external_id}`
+    : chatAgent === 'codex' ? `用给子代理发消息的工具（followup_task 或 send_message）发给它，它的 thread id 是 ${run.external_id}`
+    : `它是你用 codex exec 启动的：在后台运行 codex exec resume ${run.external_id} -，内容从标准输入传入，工作目录和权限参数跟上次一样；它还在运行就先等它结束`;
+  return [`用户要直接跟子任务「${run.title}」说话。把 <to-subtask> 里的内容原样转给它：${how}。不要改写，不要自己去做，发完只回一句「已转达」。它回复以后也不用复述，用户会在子任务里看到。`,
+    '<to-subtask>', text, '</to-subtask>'].join('\n');
+}
 
 /** Goes before what a lane is told to repair. strong: what the weaker model did not get right, the chat's own model does. */
 export function viaHelper(lane: Pick<LaneBrief, 'key'>, helper: LaneHelper, strong: boolean, text: string): string {

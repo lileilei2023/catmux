@@ -35,7 +35,7 @@ const PR_COLUMNS = ['title', 'body', 'head_branch', 'base_branch', 'state', 'hea
   'remote_url', 'remote_number', 'sync_error', 'merged_at', 'task_id', 'train_id'] as const;
 const RUN_COLUMNS = ['block_id', 'session_id', 'task_id', 'train_id', 'agent', 'model', 'title', 'status', 'summary', 'log_ref',
   'tool_use_id', 'external_id', 'input_tokens', 'cache_read_tokens', 'cache_write_tokens', 'output_tokens',
-  'requests', 'cost_usd', 'before_edit_cost_usd', 'first_edit_at', 'log_bytes', 'started_at', 'ended_at'] as const;
+  'requests', 'cost_usd', 'before_edit_cost_usd', 'first_edit_at', 'log_bytes', 'context_tokens', 'context_window', 'effort', 'started_at', 'ended_at'] as const;
 
 function item(row: Row): Item {
   const { accept_json, labels_json, ...rest } = row;

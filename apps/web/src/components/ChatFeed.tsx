@@ -194,6 +194,7 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     runs,
     chatAnchor,
     clearChatAnchor,
+    showRun,
   } = useRelay();
   const runByTool = useMemo(
     () => new Map(Object.values(runs).filter(run => run.session_id === session.id && run.tool_use_id).map(run => [run.tool_use_id!, run])),
@@ -370,12 +371,12 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
     if (ev.kind === 'user') {
       lastSpeaker = 'user';
       const p = ev.payload as Partial<UserEventPayload>;
-      const text = p.text || '';
+      const text = p.subtask?.text || p.text || '';
       const redo = () => handleRollbackToEvent(ev.id, '撤回重发？', '撤回这条消息和它后面的全部回复，原文放回输入框。');
       return (
         <div key={ev.id} className="msg msg-user">
         <div
-          className={`user ${p.relay ? 'from-relay' : ''}`}
+          className={`user ${p.relay && !p.subtask ? 'from-relay' : ''}`}
           onContextMenu={(e) => {
             const items: ContextMenuEntry[] = [
               {
@@ -412,7 +413,9 @@ export function ChatFeed({ session, events, pendingNeedsYou }: ChatFeedProps) {
             openMenu(e, items);
           }}
         >
-          {p.relay
+          {p.subtask
+            ? <><button type="button" className="subtask-to" onClick={() => showRun(p.subtask!.run_id)}><Icon name="Workflow" size={13} />发给子任务「{p.subtask.title}」</button><MessageText text={p.subtask.text} media={files} /></>
+            : p.relay
             ? <details><summary>Saidone 自动发送：{text.split('\n')[0]}</summary>{text}</details>
             : <MessageText text={text} media={files} />}
           {p.flow && p.flow !== 'plain' && <details className="flow-note"><summary>{p.flow === 'direct' ? '直接做，不走流水线' : '已附带需求拆解说明'}</summary>{flowNote(p.flow, agentCli)}</details>}

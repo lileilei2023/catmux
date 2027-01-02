@@ -26,6 +26,8 @@ export interface UserEventPayload {
   flow?: FlowMode;
   /** Written by Relay itself (lane brief, gate repair), not typed by the user. */
   relay?: boolean;
+  /** A message the user wrote to one subagent, which the chat passes on. */
+  subtask?: { run_id: string; title: string; text: string };
 }
 
 export interface AssistantEventPayload {

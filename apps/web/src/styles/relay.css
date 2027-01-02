@@ -2941,7 +2941,9 @@ label.field > * {
 .agent-row:disabled { opacity: 1; }
 .agent-row:hover:not(:disabled) { background: var(--surface); }
 .agent-row.sel { background: var(--sel); }
-.agent-main { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.agent-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.agent-top { min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.agent-load { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .agent-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
 .agent-line { flex: 1 1 30%; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--muted); }
 .agent-facts { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -2954,7 +2956,7 @@ label.field > * {
 .menu-no { flex: none; min-width: 15px; color: var(--soft); font-variant-numeric: tabular-nums; }
 
 @media (max-width: 760px) {
-  .agent-main { flex-direction: column; gap: 0; }
+  .agent-top { flex-direction: column; gap: 0; }
   .agent-title, .agent-line { max-width: 100%; }
 }
 
@@ -3205,6 +3207,16 @@ label.field > * {
 .flow-now:hover { background: var(--line); }
 .flow-now b { font-weight: 600; color: var(--accent-text); }
 .flow-lane.is-stuck .flow-now b { color: var(--red); }
+.flow-maker { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 4px; border-radius: var(--r-s); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.flow-maker:hover { background: var(--hover); color: var(--ink); }
+.runtalk { display: flex; flex-direction: column; gap: 5px; margin: 12px 0 6px; }
+.page .runtalk, .insbody > .runtalk { position: sticky; bottom: 0; padding: 6px 0 8px; }
+.runtalk-box { display: flex; align-items: flex-end; gap: 6px; padding: 5px 6px 5px 11px; border: 1px solid var(--line); border-radius: var(--r-l); background: white; }
+.runtalk-box:focus-within { border-color: var(--accent); }
+.runtalk-box textarea { flex: 1; min-width: 0; min-height: 26px; max-height: 140px; padding: 3px 0; border: 0; outline: 0; box-shadow: none; resize: none; field-sizing: content; background: none; font-size: 13px; line-height: 1.55; }
+.subtask-to { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; font-size: 12px; color: var(--muted); }
+.runtalk-box textarea:focus, .runtalk-box textarea:focus-visible { border: 0; outline: 0; box-shadow: none; }
+.subtask-to:hover { color: var(--ink); }
 .flow-lane > .stages { width: 100%; padding-left: 4px; }
 .flow-more { margin: 2px 0 0 18px; }
 .flowbar .stage.is-running > *, .flowbar .stage.is-waiting > * { padding: 0 7px; border-radius: var(--r-m); background: var(--sel); color: var(--accent-text); }

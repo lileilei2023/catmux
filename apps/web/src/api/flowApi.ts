@@ -105,6 +105,8 @@ export const fixPullRequest = (prId: string) =>
   send<{ triggered: boolean; reason?: string; message?: string }>('POST', `/api/pull-requests/${id(prId)}/fix`);
 export const getRunLog = (runId: string, after: number, before?: number) =>
   requestJson<RunLogResponse>(`/api/runs/${id(runId)}/log?after=${after}${before ? `&before=${before}` : ''}`);
+/** The chat passes it on: only the chat can reach its subagents. */
+export const messageRun = (runId: string, text: string) => send<{ ok: true }>('POST', `/api/runs/${id(runId)}/message`, { text });
 /** Messages for the chat that went to one of its subagents. */
 export const getStrays = (sessionId: string) =>
   requestJson<StrayMessagesResponse>(`/api/sessions/${id(sessionId)}/strays`).then(r => r.strays);

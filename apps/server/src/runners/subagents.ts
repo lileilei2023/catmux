@@ -17,7 +17,7 @@
 import type { Run, Session, SessionEvent, SubagentEventPayload, TaskNotice, ToolUseEventPayload } from '@relay/shared';
 import type { RouteContext } from '../routes/context.js';
 import { readUsage, UsageMeter } from '../usage/meter.js';
-import { requestCostUsd } from '../usage/pricing.js';
+import { contextWindow, requestCostUsd } from '../usage/pricing.js';
 import { agentName, CODEX_AGENT_ALSO, CODEX_AGENT_TYPES, CODEX_META_GREP, CodexAgentLog, parseCodexAgentMeta } from './codex-transcript.js';
 import { shellQuote } from './remote/ssh-control.js';
 import { linesFunction, plainExec } from './transcript-files.js';
@@ -84,6 +84,7 @@ class AgentLog {
   private readonly requests = new Set<string>();
   private readonly sum = { input: 0, read: 0, write: 0, output: 0 };
   private cost: number | null = null;
+  private context: number | null = null;
   private current = { id: '', cost: 0 };
   private firstEditAt: number | null = null;
   private beforeEdit: number | null = null;
@@ -97,6 +98,10 @@ class AgentLog {
     this.lastAt = at;
     const id = typeof message.id === 'string' ? message.id : `line-${at}`;
     if (typeof message.model === 'string' && !message.model.startsWith('<')) this.model = message.model;
+    if (isRecord(message.usage)) {
+      const n = (key: string) => Number((message.usage as Json)[key]) || 0;
+      this.context = n('input_tokens') + n('cache_read_input_tokens') + n('cache_creation_input_tokens') || this.context;
+    }
     const delta = isRecord(message.usage) ? this.meter.add(id, this.model ?? undefined, readUsage(message.usage)) : null;
     if (delta) {
       this.requests.add(id);
@@ -113,6 +118,12 @@ class AgentLog {
     const blocks = Array.isArray(message.content) ? message.content.filter(isRecord) : [];
     for (const block of blocks) if (block.type === 'text' && typeof block.text === 'string') this.lastText = block.text;
     const tools = blocks.filter((b) => b.type === 'tool_use');
+    // How newer versions hand in their answer: the call ends the run.
+    const answer = tools.find((b) => b.name === 'SubagentHandback');
+    if (answer) {
+      this.turnOver = true;
+      if (isRecord(answer.input) && typeof answer.input.message === 'string') this.lastText = answer.input.message;
+    }
     if (this.firstEditAt === null && tools.some((b) => EDIT_TOOL_NAMES.has(String(b.name)))) {
       this.firstEditAt = at;
       if (this.cost !== null) this.beforeEdit = this.cost - (this.current.id === id ? this.current.cost : 0);
@@ -123,6 +134,7 @@ class AgentLog {
   totals(): Partial<Run> {
     return {
       model: this.model ?? undefined, requests: this.requests.size, log_bytes: this.offset,
+      context_tokens: this.context, context_window: contextWindow(this.model),
       input_tokens: this.sum.input, cache_read_tokens: this.sum.read, cache_write_tokens: this.sum.write,
       output_tokens: this.sum.output, cost_usd: this.cost,
       first_edit_at: this.firstEditAt, before_edit_cost_usd: this.beforeEdit,
@@ -590,7 +602,7 @@ done; done; true`;
     if (log.unsaved) {
       log.unsaved = false;
       const patch: Partial<Run> = {
-        ...log.totals(),
+        ...log.totals(), ...(typeof file.meta?.effort === 'string' ? { effort: file.meta.effort } : {}),
         summary: run.summary ?? (log.turnOver ? oneLine(log.lastText) : null) ?? undefined,
       };
       if (run.status !== 'running' && (log.lastAt ?? 0) > (run.ended_at ?? 0) + 2_000) {
@@ -788,6 +800,7 @@ true`);
       const patch: Partial<Run> = {
         model: t.model ?? undefined, requests: t.requests, log_bytes: follow.offset,
         input_tokens: t.input, cache_read_tokens: t.cacheRead, cache_write_tokens: t.cacheWrite, output_tokens: t.output, cost_usd: cost,
+        context_tokens: log.context, context_window: log.window, ...(log.effort ? { effort: log.effort } : {}),
         ...(title ? { title } : {}),
       };
       // Use lifecycle timestamps rather than the time of a later usage record.

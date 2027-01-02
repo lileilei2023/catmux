@@ -4,11 +4,13 @@ import { ignoreQuota, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration } from '../utils/format';
+import { isLive } from '../utils/timeline';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
 import { LaneModelButton } from './LaneModel';
 import { AssistBar } from './PipelineAssist';
 import { entriesOfChat } from './ProgressPanel';
+import { runLoad, runModel } from './RunView';
 import { Stages } from './Stages';
 import { SwitchPipeline } from './SwitchPipeline';
 
@@ -30,13 +32,16 @@ export function laneRows(entries: HomeEntry[]): HomeEntry[][] {
 export const stepText = (e: HomeEntry): string => (e.item.status === 'blocked' && e.needs_you.length ? '停下了，等你处理' : e.step);
 
 function Lane({ entries, folded, usual }: { entries: HomeEntry[]; folded: boolean; usual?: string }) {
-  const { openItem, reloadHome, showToast } = useRelay();
+  const { openItem, reloadHome, runs, showRun, showToast } = useRelay();
   const first = entries.find(e => e.group === 'needs_you') ?? entries[0];
   const stages = first.stages!;
   const at = currentStage(stages);
   const counting = Boolean(at?.started_at && !at.ended_at);
   const now = useNow(1000, counting);
   const { hold } = first;
+  // Who is building it: the one at work, or else the last that was.
+  const maker = Object.values(runs).filter(r => r.task_id && r.task_id === first.item.task_id && r.kind !== 'block' && r.model)
+    .sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.started_at - a.started_at)[0];
   return <div className={`flow-lane ${first.group === 'needs_you' ? 'is-stuck' : ''}`}>
     <button type="button" className="flow-now" title={entries.map(e => `#${e.item.number} ${e.item.title}`).join('\n')} onClick={() => openItem(first.item.id)}>
       <span className="item-no">{entries.map(e => `#${e.item.number}`).slice(0, 3).join(' ')}{entries.length > 3 && ' …'}</span>
@@ -48,6 +53,7 @@ function Lane({ entries, folded, usual }: { entries: HomeEntry[]; folded: boolea
       ? <SwitchPipeline taskIds={[first.item.task_id]} projectId={first.item.project_id} currentId={first.pipeline.id} primary={false} live={first.pipeline.name} onDone={() => void reloadHome()} />
       : first.pipeline.name !== usual && <span className="small" title="这一组单独选的流水线">{first.pipeline.name}</span>)}
     {hold && <button type="button" className="btn tiny" onClick={async () => { try { await ignoreQuota(first.item.project_id); await reloadHome(); } catch (err) { showToast(errorText(err)); } }}>不等了，现在继续</button>}
+    {maker && <button type="button" className="flow-maker" title="看这个子任务的过程，也可以直接跟它说话" onClick={() => showRun(maker.id)}>{[runModel(maker), ...runLoad(maker)].join(' · ')}</button>}
     {!folded && <Stages stages={stages} small />}
   </div>;
 }

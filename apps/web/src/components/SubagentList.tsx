@@ -7,7 +7,7 @@ import { describeTool } from '../utils/steps';
 import { isLive } from '../utils/timeline';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
-import { statusForRun, RunLog } from './RunView';
+import { statusForRun, runLoad, RunLog, runModel, RunTalk } from './RunView';
 
 export interface SubagentCall {
   id: string;
@@ -84,20 +84,23 @@ function Row({ call, now }: { call: SubagentCall; now: number }) {
   const title = titleOf(call);
   const line = latest ?? doing(call);
   const raw = !run && result?.content;
+  const load = run ? [runModel(run), ...runLoad(run)].filter(Boolean).join(' · ') : '';
   const facts = run ? [status.label, live || run.ended_at !== null ? formatDuration((run.ended_at ?? now) - run.started_at) : null, run.cost_usd ? `$${run.cost_usd.toFixed(2)}` : null] : [status.label];
   return <li>
     <button type="button" className={`agent-row ${run && panelRunId === run.id ? 'sel' : ''}`} disabled={!run && !raw}
       aria-label={`${title}，${status.label}，${open ? '收起' : '展开'}过程`} aria-expanded={open}
       onClick={() => setOpen(v => !v)}>
       <Icon name={status.icon} size={15} className={status.tone} />
-      <span className="agent-main"><span className="agent-title" title={title}>{title}</span>
+      <span className="agent-main"><span className="agent-top"><span className="agent-title" title={title}>{title}</span>
         {line && <span className="agent-line" title={line}>{line}</span>}</span>
+        {load && <span className="agent-load">{load}</span>}</span>
       <span className={`agent-facts ${live ? 'blue' : ''}`}>{facts.filter(Boolean).join(' · ')}</span>
       {(run || raw) && <Icon name={open ? 'ChevronDown' : 'ChevronRight'} size={14} className="dim" />}
     </button>
     {open && raw && <pre className="runlog-out">{raw}</pre>}
     {open && run && <div className="agent-log">
       {run.log_ref ? <RunLog runId={run.id} live={live} inline /> : <p className="small">没有可读取的过程记录。</p>}
+      <RunTalk run={run} />
       <button type="button" className="textbtn" onClick={() => showRun(run.id)}>在侧栏打开<Icon name="ChevronRight" size={13} /></button>
     </div>}
   </li>;

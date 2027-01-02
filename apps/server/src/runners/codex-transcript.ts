@@ -777,11 +777,15 @@ export class CodexAgentLog {
   result: string | null = null;
   readonly totals: CodexAgentTotals = { model: null, requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
   private lastTotal = -1;
+  /** Prompt of the newest request, what fits, and the effort it runs with. */
+  context: number | null = null;
+  window: number | null = null;
+  effort: string | null = null;
 
   read(record: Json): void {
     const p = record.payload;
     if (!isRecord(p)) return;
-    if (record.type === 'turn_context') { if (typeof p.model === 'string' && p.model) this.totals.model = p.model; return; }
+    if (record.type === 'turn_context') { if (typeof p.model === 'string' && p.model) this.totals.model = p.model; if (typeof p.effort === 'string') this.effort = p.effort; return; }
     if (typeof record.ordinal === 'number' && record.ordinal < this.start) return;
     const at = Date.parse(str(record.timestamp)) || Date.now();
     const step = (text: string) => { this.progress = text; this.progressAt = at; };
@@ -812,6 +816,10 @@ export class CodexAgentLog {
           const sum = promptTokens(counts) + counts.output;
           if (sum <= this.lastTotal) return;
           this.lastTotal = sum;
+          const info = p.info as Json;
+          const last = isRecord(info.last_token_usage) ? readCodexUsage(info.last_token_usage) : null;
+          if (last) this.context = promptTokens(last);
+          if (Number(info.model_context_window) > 0) this.window = Number(info.model_context_window);
           this.totals.requests += 1;
           Object.assign(this.totals, { input: counts.input, cacheRead: counts.cacheRead, cacheWrite: counts.cacheWrite5m, output: counts.output });
           break;

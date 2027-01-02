@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import type { RunLogResponse, StrayMessagesResponse } from '@relay/shared';
+import { canTalkTo, toSubtaskPrompt, type RunLogResponse, type StrayMessagesResponse } from '@relay/shared';
 import { findStrays, readRunLog } from '../runners/run-log.js';
 import { plainExec } from '../runners/transcript-files.js';
 import type { RouteContext } from './context.js';
@@ -25,6 +25,23 @@ export function registerRunRoutes(app: FastifyInstance, ctx: RouteContext): void
     } catch (err) {
       return reply.code(502).send({ error: err instanceof Error ? err.message : '读不到子代理的记录' });
     }
+  });
+
+  // A word for one subagent. Only its chat can reach it, so the chat is asked to pass it on.
+  app.post<{ Params: { id: string }; Body: { text?: unknown } }>('/api/runs/:id/message', async (req, reply) => {
+    const run = ctx.db.flow.getRun(req.params.id);
+    if (!run) return reply.code(404).send({ error: '没有这条执行记录' });
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+    if (!text) return reply.code(400).send({ error: '先写要说什么' });
+    const session = run.session_id ? ctx.db.getSession(run.session_id) : null;
+    const no = canTalkTo(run, session);
+    if (no) return reply.code(409).send({ error: no });
+    try {
+      await ctx.deliver(session!, toSubtaskPrompt(run, session!.agent_cli ?? 'claude', text), { subtask: { run_id: run.id, title: run.title, text } });
+    } catch (err) {
+      return reply.code(502).send({ error: err instanceof Error ? err.message : '没有发出去' });
+    }
+    return { ok: true };
   });
 
   app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string } }>('/api/runs/:id/log', async (req, reply): Promise<RunLogResponse> => {

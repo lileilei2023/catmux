@@ -9,7 +9,7 @@ import { isLive, isSubtask } from '../utils/timeline';
 import { Icon } from './Icon';
 import { ItemDetail } from './ItemDetail';
 import { ItemRow } from './ItemRow';
-import { statusForRun, RunHeader, RunLog, RunMeta, runTitle } from './RunView';
+import { statusForRun, RunHeader, RunLog, RunMeta, RunTalk, runTitle } from './RunView';
 import { TrainDetail } from './TrainDetail';
 
 const FINISHED_SHOWN = 8;
@@ -31,6 +31,7 @@ export function ProgressPanel({ session }: { session: Session }) {
     return <>
       <RunHeader run={run} onBack={() => showRun(null)} back={behind(detail?.kind)} />
       <RunLog key={runId} runId={runId} live={!run || isLive(run)} />
+      {run && <RunTalk key={`talk-${runId}`} run={run} />}
     </>;
   }
   const back = behind(panelTrail.at(-2)?.kind);
@@ -96,7 +97,7 @@ function Overview({ session }: { session: Session }) {
         return <button key={run.id} type="button" className="item-row" aria-label={`看过程：${runTitle(run)}，${status.label}`} onClick={() => showRun(run.id)}>
           <Icon name={status.icon} size={16} className={status.tone} />
           <span className="item-main"><span className="item-title">{runTitle(run)}</span>
-            <span className="item-step">{run.summary || <RunMeta run={run} /> }</span></span>
+            <span className="item-step">{run.summary || null}</span><RunMeta run={run} /></span>
           <time>{formatAgo(run.started_at)}</time>
         </button>;
       })}

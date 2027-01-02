@@ -504,6 +504,9 @@ export class RelayDatabase {
     this.ensureColumnExists('runs', 'before_edit_cost_usd', 'REAL');
     this.ensureColumnExists('runs', 'first_edit_at', 'INTEGER');
     this.ensureColumnExists('runs', 'block_id', 'TEXT');
+    this.ensureColumnExists('runs', 'context_tokens', 'INTEGER');
+    this.ensureColumnExists('runs', 'context_window', 'INTEGER');
+    this.ensureColumnExists('runs', 'effort', 'TEXT');
     for (const [column, type] of [['priority', 'TEXT'], ['priority_by', 'TEXT'], ['source', 'TEXT'], ['issue_number', 'INTEGER'], ['issue_url', 'TEXT'],
       ['issue_author', 'TEXT'], ['labels_json', 'TEXT'], ['external', 'INTEGER'], ['confirmed_at', 'INTEGER']]) this.ensureColumnExists('items', column, type);
     this.ensureColumnExists('runs', 'log_bytes', 'INTEGER NOT NULL DEFAULT 0');
