@@ -97,7 +97,7 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
   const newer = task && !closed ? newerOf(e, task) : null;
   const carried = task && !closed ? e.carried.get(task.id) : undefined;
   return { item, group, step: hold?.text ?? step(e, item, task, train, r), ...(hold ? { hold } : {}), unseen: item.updated_at > item.seen_at, needs_you,
-    ...(!closed && task?.block_index != null ? { pipeline: (({ id, name }) => ({ id, name }))(e.pipelineOf(task)) } : {}),
+    ...(!closed && task?.block_index != null ? { pipeline: (({ id, name }) => ({ id, name: e.store.getPipeline(id)?.name ?? name }))(e.pipelineOf(task)) } : {}),
     ...(newer ? { newer } : {}), ...(carried ? { carried } : {}),
     builder: task?.block_index != null ? e.builderOf(task) : null, ...(closed ? {} : { stages: wayOf(e, task, train, r.ways) }) };
 }

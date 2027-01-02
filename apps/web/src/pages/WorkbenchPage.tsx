@@ -1,5 +1,7 @@
 import { useAttachments } from '../components/Attachments';
 import { useCommandMenu } from '../components/CommandMenu';
+import { pipelineInUse } from '../utils/pipeline-in-use';
+import { InUsePipeline } from '../components/InUsePipeline';
 import { createItem, listPipelines, listTasks, startPoolDraft } from '../api/flowApi';
 import { errorText } from '../api/request';
 import type { FlowMode, Task } from '@relay/shared';
@@ -269,9 +271,10 @@ export function WorkbenchPage() {
   }, [target?.id, pipelineId, pipelinesVersion, drafting]);
   /** For the draft at hand only. */
   const [draftPipeline, setDraftPipeline] = useState<{ key: string; id: string } | null>(null);
-  const launchPipeline = pipelines.find(p => p.id === (draftPipeline && draftPipeline.key === poolDraft?.key ? draftPipeline.id : pipelineId));
+  const inUse = target ? pipelineInUse(pipelines, target) : undefined;
+  const launchPipeline = pipelines.find(p => p.id === (draftPipeline && draftPipeline.key === poolDraft?.key ? draftPipeline.id : inUse?.id));
   /** Only work that ends in a pull request is split by itself. */
-  const ships = Boolean(pipelines.find(p => p.id === pipelineId)?.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge' || (b.kind === 'discuss' && agentNow === 'claude'))));
+  const ships = Boolean(inUse && (inUse.plan.some(x => x.on) || inUse.lane.some(b => b.on && (b.kind === 'open_pr' || b.kind === 'merge' || (b.kind === 'discuss' && agentNow === 'claude')))));
   const autoFlow = inChat && ships;
   const flow: FlowMode | undefined = inChat ? flowOf(mode, autoFlow) : undefined;
   const modeOptions = messageModes(autoFlow);
@@ -429,6 +432,7 @@ export function WorkbenchPage() {
             <p className="small">
               {poolDraft ? '这是需求池草稿。可以修改内容；选好模型和权限后，发送才会开始。' : '说说要改什么，发出去就开始。一次说好几条需求也可以。'}
             </p>
+            {!poolDraft && <InUsePipeline project={activeProject} />}
           </div>
 
           <div className="composer quick-composer" {...(poolDraft ? {} : attachments.handlers)}>
@@ -448,7 +452,7 @@ export function WorkbenchPage() {
             {poolDraft && pipelineId && <label className="row draft-pipeline small"><Icon name="Workflow" size={14} />流水线
               <select value={launchPipeline?.id ?? pipelineId} disabled={busy} onChange={e => setDraftPipeline({ key: poolDraft.key, id: e.target.value })}>
                 {!launchPipeline && <option value={pipelineId}>项目默认</option>}
-                {pipelines.filter(p => p.lane.some(b => b.on && b.kind === 'develop')).map(p => <option key={p.id} value={p.id}>{p.name}{p.id === pipelineId ? '（项目默认）' : ''}</option>)}
+                {pipelines.filter(p => p.lane.some(b => b.on && b.kind === 'develop')).map(p => <option key={p.id} value={p.id}>{p.name}{p.id === inUse?.id ? '（在用）' : ''}</option>)}
               </select>
               <span className="cut" title={launchPipeline?.description}>{launchPipeline?.description}</span></label>}
             {poolDraft && poolFailure?.key === poolDraft.key && <div className="notice err" role="alert">{poolFailure.message}</div>}

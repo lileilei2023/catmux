@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, definitionProblems, TEMPLATE_IDS, outlineText, type MyBlock, type PlanStep, type Problem, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
+import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, isShipped, isTemplate, definitionProblems, TEMPLATE_IDS, outlineText, type MyBlock, type PlanStep, type Problem, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
 import { createPipeline, deleteMyBlock, deletePipeline, listMyBlocks, saveMyBlock, getPipelineExtras, getPipelineUsage, listPipelines, savePipeline, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
 import { PLAN_YAML_HELP, YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
+import { pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
 import { CodexModelFields, LaneModelFields } from './LaneModel';
 import { PlanColumn } from './pipeline/PlanColumn';
@@ -277,7 +278,7 @@ export function PipelineEditor() {
     ? <div className="empty-state"><h3>读不到流水线</h3><p>{error}</p><button type="button" className="btn primary" onClick={() => void load()}>重试</button></div>
     : <p className="small row home-wait"><Icon name="LoaderCircle" size={15} className="spin" />正在读取…</p>;
 
-  const usedId = list.some(p => p.id === activeProject.pipeline_id) ? activeProject.pipeline_id! : pipelineIdForTemplate(activeProject.workflow_template);
+  const usedId = pipelineInUse(list, activeProject)?.id;
   const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === usedId) ?? list[0];
   if (!current) return <div className="empty-state"><h3>没有流水线</h3></div>;
   // The ones that ship with Relay stay as they are: what is changed there is saved as one's own.
@@ -379,7 +380,7 @@ export function PipelineEditor() {
     pick(made.id);
   });
   const create = (from: Pipeline) => run(async () => {
-    const made = await createPipeline(activeProject!.id, { ...draftOf(from), name: freeName(from.name) });
+    const made = await createPipeline(activeProject!.id, { ...draftOf(from), name: freeName(`${from.name}（我的）`) });
     await load();
     setStarting(false);
     setBroken([]);

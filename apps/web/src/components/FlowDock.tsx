@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { BLOCK_INFO, FLOW_AGENTS, blockLabel, discussStep, pipelineIdForTemplate, type HomeEntry, type Pipeline, type Session, type Stage } from '@relay/shared';
+import { FLOW_AGENTS, discussStep, outline, outlineText, type HomeEntry, type Pipeline, type Session, type Stage } from '@relay/shared';
 import { ignoreQuota, listPipelines } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { formatDuration } from '../utils/format';
 import { isLive } from '../utils/timeline';
 import { useNow } from '../utils/useNow';
+import { pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
 import { BatchProgress, batchesOfChat, useBatches } from './pipeline/BatchProgress';
 import { NewerPipelines } from './NewerPipeline';
@@ -54,6 +55,7 @@ function Lane({ entries, folded, usual }: { entries: HomeEntry[]; folded: boolea
     {first.pipeline && first.item.task_id && (first.item.status === 'doing' && !first.needs_you.length
       ? <SwitchPipeline taskIds={[first.item.task_id]} projectId={first.item.project_id} currentId={first.pipeline.id} primary={false} live={first.pipeline.name} onDone={() => void reloadHome()} />
       : first.pipeline.name !== usual && <span className="small" title="这一组单独选的流水线">{first.pipeline.name}</span>)}
+    {first.newer && <span className="tag orange">{first.newer.other ? '用的是另一条流水线' : '用的是改之前的版本'}</span>}
     {hold && <button type="button" className="btn tiny" onClick={async () => { try { await ignoreQuota(first.item.project_id); await reloadHome(); } catch (err) { showToast(errorText(err)); } }}>不等了，现在继续</button>}
     {maker && <button type="button" className="flow-maker" title="看这个子任务的过程，也可以直接跟它说话" onClick={() => showRun(maker.id)}>{[runModel(maker), ...runLoad(maker)].join(' · ')}</button>}
     {!folded && <Stages stages={stages} small />}
@@ -67,12 +69,11 @@ export function FlowDock({ session }: { session: Session }) {
   const [pipeline, setPipeline] = useState<Pipeline | null>(null);
   const [asking, setAsking] = useState(false);
   const [folded, setFolded] = useState(() => { try { return localStorage.getItem(FOLD_KEY) === '1'; } catch { return false; } });
-  const wanted = project?.pipeline_id ?? null; const fallback = project && pipelineIdForTemplate(project.workflow_template);
   useEffect(() => {
     let stale = false;
-    listPipelines(session.project_id).then(list => { if (!stale) setPipeline(list.find(p => p.id === wanted) ?? list.find(p => p.id === fallback) ?? null); }, () => {});
+    if (project) listPipelines(session.project_id).then(list => { if (!stale) setPipeline(pipelineInUse(list, project) ?? null); }, () => {});
     return () => { stale = true; };
-  }, [session.project_id, wanted, fallback, pipelinesVersion]);
+  }, [session.project_id, project?.pipeline_id, project?.workflow_template, pipelinesVersion]);
 
   const batches = batchesOfChat(useBatches({ sessionId: session.id }));
   const entries = entriesOfChat(home, session);
@@ -82,16 +83,16 @@ export function FlowDock({ session }: { session: Session }) {
   const shown = !inspectorHidden && inspectorTab === 'progress';
   // Only a Claude chat can lead the two sides.
   const talks = (session.agent_cli ?? 'claude') === 'claude';
-  const steps = pipeline ? [...pipeline.lane.filter(b => b.on && (talks || b.kind !== 'discuss')).map(b => ({ b, train: false })), ...pipeline.train.filter(b => b.on).map(b => ({ b, train: true }))] : [];
+  const steps = pipeline ? outline(pipeline, talks) : [];
   const canAsk = pipeline && FLOW_AGENTS.includes(session.agent_cli ?? 'claude') && !session.archived;
   const fold = () => { setFolded(!folded); try { localStorage.setItem(FOLD_KEY, folded ? '0' : '1'); } catch { /* not kept */ } };
   return <section className="flowbar" aria-label="流水线">
     <div className="row flowbar-head">
       <button type="button" className="icon" aria-label={folded ? '展开流水线' : '收起流水线'} aria-expanded={!folded} onClick={fold}><Icon name={folded ? 'ChevronRight' : 'ChevronDown'} size={14} /></button>
       <button type="button" className="textbtn flowbar-name" title="看这条流水线怎么设的" onClick={() => openSettings('pipelines')}><Icon name="Workflow" size={14} /><span className="cut">{pipeline?.name ?? '流水线'}</span></button>
-      {!rows.length && !folded && <span className="flow-plan" title={steps.map(({ b }) => `${blockLabel(b)}：${BLOCK_INFO[b.kind].hint}`).join('\n')}>
-        {steps.map(({ b, train }, i) => <span key={i} className={train && !steps[i - 1]?.train ? 'starts-train' : ''}>{blockLabel(b)}</span>)}</span>}
-      {!rows.length && folded && <span className="small">{steps.length} 步</span>}
+      {pipeline && !folded && <span className="flow-plan" title={`下一条需求这样走：${outlineText(pipeline)}`}>
+        {steps.map(({ label, train }, i) => <span key={i} className={train && !steps[i - 1]?.train ? 'starts-train' : ''}>{label}</span>)}</span>}
+      {folded && <span className="small">{steps.length} 步</span>}
       {!talks && discussStep(pipeline) && <span className="small" title="讨论要由 Claude 对话来主持">这个对话不讨论计划</span>}
       <span className="push" />
       {pipeline && !session.archived && <LaneModelButton session={session} project={project} block={pipeline.lane.find(b => b.kind === 'develop' && b.on)} />}

@@ -91,3 +91,21 @@ it('changes to a pipeline with steps before the split, for a stopped lane and fo
   expect((await use(second.id)).statusCode).toBe(200);
   expect((await home()).some((x) => x.newer)).toBe(false);
 });
+
+it('follows a new name, names another pipeline with the same steps, and tells open pages when the choice changes', async () => {
+  w = await world();
+  const first = make('甲线', SHORT); const second = make('乙线', SHORT);
+  await use(first.id);
+  await w.begin([item('甲')]);
+  const seen: string[] = [];
+  const broadcast = w.handle.sse.broadcast.bind(w.handle.sse);
+  w.handle.sse.broadcast = (x) => { seen.push(x.type); return broadcast(x); };
+  await w.handle.app.inject({ method: 'PUT', url: `/api/pipelines/${first.id}`, payload: { name: '改名后', lane: first.lane, train: [] } });
+  expect((await home())[0]).toMatchObject({ pipeline: { id: first.id, name: '改名后' } });
+  expect((await home())[0].newer).toBeUndefined();
+  await use(second.id);
+  expect(seen.filter((x) => x === 'pipelines')).toHaveLength(2);
+  expect((await home())[0].newer).toMatchObject({ id: second.id, other: true });
+  expect((await w.post('/api/tasks/newer-pipeline', { task_ids: [w.lane('A').id] })).statusCode).toBe(200);
+  expect(pinned('A').id).toBe(second.id);
+});

@@ -35,8 +35,9 @@ export function standingOf(e: FlowEngine, task: Task): Standing | null {
   // Its own pipeline was edited; or it is as it was, and the project uses another by now.
   const own = e.store.getPipeline(old.id);
   const next = own && steps(own) !== steps(old) ? own : chosen;
-  if (steps(old) === steps(next)) return null;
   const other = next.id !== old.id;
+  // A new name or a step nobody has to walk changes nothing; another pipeline is said even when its lanes are alike.
+  if (!other && steps(old) === steps(next)) return null;
   const cannot = (blocked: string): Standing => ({ pipeline: next, at: 0, other, blocked });
   const [from, to] = [enabled(old.lane), enabled(next.lane)];
   const toTrain = enabled(next.train);
