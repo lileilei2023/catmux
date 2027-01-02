@@ -110,10 +110,6 @@ npm run relay:dev:web       # 开发模式的网页
 
 代码在 `apps/server`、`apps/web` 和 `packages/shared`。设计取舍见 [docs/relay-roadmap.md](docs/relay-roadmap.md)。
 
-## 它的前身：Catmux
-
-仓库里还留着最早的 Catmux，一个轻量的远程 tmux 工作台，可以单独安装使用。说明见 [docs/catmux.md](docs/catmux.md)。
-
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。

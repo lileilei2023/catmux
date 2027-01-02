@@ -23,6 +23,3 @@ dist-types/
 npm-debug.log*
 .DS_Store
 Thumbs.db
-
-# Catmux
-test/artifacts/
