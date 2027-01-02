@@ -105,6 +105,18 @@ npx tsx scripts/orchestration-probe.ts --agent-types            # SSH 同样加�
 - 实现：写完新文件后等 8 秒再把消息送进对话（`scheduler/lane-agents.ts`）。只读类型名是 `saidone-readonly` 或 `saidone-<型号>-readonly`。
 - **没有测**：用户级 `~/.claude/agents/` 在对话启动时还不存在（本机已经有这个目录，没有挪走它）；文件里不写 `model` 的只读类型（实测用的定义写了 `model`）；第二台机器和 Linux。
 
+## 6. 经 Saidone 跑一次 Claude 加 Codex
+
+2027-01-02，本机。隔离的 Saidone（临时库、临时状态目录、单独的 tmux 服务），真实的 Claude Code 2.1.354（`sonnet`，low）和 codex-cli 0.163.0-alpha.11.1，两步调研加汇总。
+
+| | 开始（UTC） | 结束 |
+|---|---|---|
+| Codex 调研（`codex exec -s read-only`） | 11:32:09.4 | 11:32:29.2 |
+| Claude 调研（对话里开的 `saidone-readonly` 子代理） | 11:32:20.2 | 11:32:29.8 |
+| Claude 汇总 | 11:32:33.9 | 11:32:43.6 |
+
+两方重叠约 9 秒。对话早已开着，`saidone-readonly`（不写 `model`）是这次现写的，等 8 秒后派发成功；整个过程没有新开 Claude 会话。
+
 ## 探针自己踩到的两点
 
 - 新目录的「Trust this folder?」默认选中的是 `No, exit`，直接按回车会让 Claude 退出。程序自动启动对话时要先移到 `Yes`。

@@ -9,6 +9,8 @@ import {
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
 import type { HostExec } from '../runners/detached.js';
+import { arrived, dispatchText, runMark, sendMark, subagentOf, type Launch } from './chat-steps.js';
+import { agentTypeName, prepareAgentTypes, type AgentType } from './lane-agents.js';
 import { errorText, HostOfflineError, type FlowEngine } from './engine.js';
 import { clip, differencesOf, missingNote, writeMaterial } from './outputs.js';
 import { batchOver, readyToGather, settleRow, type Row } from './settle-row.js';
@@ -27,6 +29,10 @@ interface Work {
 }
 
 const RETRY_MS = 30_000;
+/** A message that arrived shows in the chat's record within moments. */
+const CONFIRM_MS = 45_000;
+/** After its turn ends, how long a chat may take to show the call it made. */
+const GRACE_MS = 30_000;
 
 export class Batches {
   constructor(private readonly e: FlowEngine) {}
@@ -49,6 +55,11 @@ export class Batches {
         this.e.later(err instanceof HostOfflineError ? RETRY_MS : this.e.pollJobsMs, () => this.kick(batchId));
       }
     });
+  }
+
+  /** The chat is free again, or has something new in its record. */
+  turnEnded(sessionId: string): void {
+    for (const batch of this.store.listBatches({ sessionId, open: true })) void this.kick(batch.id);
   }
 
   /** The definition is copied into the batch: a change to it later is for the next one. */
@@ -183,13 +194,17 @@ export class Batches {
       if (this.row(batch.id, work.id).state !== 'todo') continue;
       this.store.addAttempt({ batch_id: batch.id, step_id: work.id, attempt: 1, agent: agentOf(work.worker), status: 'waiting' });
     }
+    // Codex is started first and does not wait for the chat.
+    const toSend: Array<{ work: Work; attempt: Attempt }> = [];
     await Promise.all(works.map(async (work) => {
       const { last, state } = this.row(batch.id, work.id);
       if (state !== 'waiting' && state !== 'running') return;
       const worker: Worker = last!.agent === 'codex' ? 'codex' : 'claude';
       if (worker === 'codex') await this.codex(batch, work, last!);
-      else this.fail(batch, last!, '这一步要 Claude 做，现在还派不出去');
+      else if (this.store.listReceipts(last!.id).some((x) => x.handoff === 'sending')) await this.collect(batch, work, last!);
+      else toSend.push({ work, attempt: last! });
     }));
+    if (toSend.length) await this.send(batch, toSend);
     return works.map((x) => this.row(batch.id, x.id));
   }
 
@@ -214,10 +229,83 @@ export class Batches {
     this.fail(batch, attempt, `Codex 没有跑完：${(state.error ?? (state.state === 'unknown' ? '任务不见了' : `退出码 ${state.exitCode}`)).slice(0, 600)}`);
   }
 
-  private pass(batch: Batch, work: Work, attempt: Attempt, text: string): void {
+  // ---- Claude: a read-only subagent of the person's own chat ----
+
+  private typeOf(step: Work['step']): AgentType {
+    return { readOnly: true, ...(step.model && step.model !== 'same' ? { model: step.model } : {}) };
+  }
+
+  /** One message for everything that is to start, so that it starts together. */
+  private async send(batch: Batch, list: Array<{ work: Work; attempt: Attempt }>): Promise<void> {
+    const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
+    if (!chat) return;
+    // Said by the view; nobody else takes it over. Looked at again, for a chat frees up without telling.
+    if (this.e.chatBlocker(chat)) { this.e.later(this.e.pollJobsMs, () => this.kick(batch.id)); return; }
+    const project = this.e.project(batch.project_id);
+    const exec = this.exec(batch);
+    try {
+      await prepareAgentTypes(exec, list.map((x) => this.typeOf(x.work.step)), { host: project.remote_host_id ?? '', noticeMs: this.e.typeNoticeMs });
+    } catch (err) {
+      if (err instanceof HostOfflineError) throw err;
+      for (const x of list) this.fail(batch, x.attempt, errorText(err));
+      return;
+    }
+    const launches: Launch[] = await Promise.all(list.map(async ({ work, attempt }) => ({
+      attemptId: attempt.id, label: work.label, type: agentTypeName(this.typeOf(work.step)), effort: work.step.effort,
+      file: await writeMaterial(exec, batch.id, `${work.id}-${attempt.attempt}-task.md`, await work.text()),
+    })));
+    await this.e.handOver(chat.id, async (session) => {
+      if (batchOver(this.store.getBatch(batch.id)!)) return;
+      // Written before it goes: after a restart the record says whether it arrived, and it is never sent twice.
+      this.e.store.atomic(() => {
+        for (const { attempt } of list) {
+          this.store.addReceipt(attempt.id, 'sending', session.id, sendMark(list[0].attempt.id));
+          this.store.beginAttempt(attempt.id);
+        }
+      });
+      try {
+        await this.e.ctx.deliver(session, dispatchText(launches), { batch: batch.id });
+      } catch (err) {
+        for (const { attempt } of list) this.fail(batch, attempt, `消息没能送进对话：${errorText(err)}。到终端看一眼；确认没送到再点重试，不会自动重发`);
+      }
+    });
+    this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
+  }
+
+  private async collect(batch: Batch, work: Work, attempt: Attempt): Promise<void> {
+    const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
+    if (!chat?.claude_session_id) return this.fail(batch, attempt, '派给它的对话已经不在了');
+    const exec = this.exec(batch);
+    const receipts = this.store.listReceipts(attempt.id);
+    const sent = receipts.find((x) => x.handoff === 'sending')!;
+    const delivered = receipts.find((x) => x.handoff === 'delivered');
+    const found = await subagentOf(exec, chat.claude_session_id, runMark(attempt.id), agentTypeName(this.typeOf(work.step)));
+    if (!delivered) {
+      if (found.state !== 'none' || await arrived(exec, chat.claude_session_id, sent.detail!)) {
+        this.store.addReceipt(attempt.id, 'delivered', chat.id);
+      } else if (Date.now() - sent.created_at > (this.e.confirmMs ?? CONFIRM_MS)) {
+        return this.fail(batch, attempt, '对话记录里没有这条消息，可能粘贴了没有回车。到终端看一眼；确认没送到再点重试，不会自动重发');
+      }
+    }
+    if (found.state === 'passed') return this.pass(batch, work, attempt, found.result);
+    if (found.state === 'failed') return this.fail(batch, attempt, found.why);
+    // Subagents live inside the chat's process.
+    if (chat.archived || ['interrupted', 'error', 'done'].includes(chat.status)) {
+      return this.fail(batch, attempt, chat.archived ? '对话归档了，子代理没有做完' : '对话中断了，子代理没有做完');
+    }
+    if (found.state === 'none' && delivered && chat.status === 'idle' && Date.now() - delivered.created_at > (this.e.graceMs ?? GRACE_MS)) {
+      return this.fail(batch, attempt, '对话这一轮结束了也没有开子代理');
+    }
+    this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
+  }
+
+  private async pass(batch: Batch, work: Work, attempt: Attempt, text: string): Promise<void> {
+    const result = `${work.prefix ?? ''}${clip(text)}`;
+    // Where the view says it is, and where the next step reads it.
+    await writeMaterial(this.exec(batch), batch.id, `${work.id}-${attempt.attempt}.md`, result);
     if (batchOver(this.store.getBatch(batch.id)!)) return;
     this.e.store.atomic(() => {
-      this.store.addOutput(attempt.id, 'result', `${work.prefix ?? ''}${clip(text)}`);
+      this.store.addOutput(attempt.id, 'result', result);
       this.store.endAttempt(attempt.id, 'passed');
     });
   }

@@ -101,6 +101,12 @@ export interface FlowEngineOptions {
   pollJobsMs?: number;
   offlineRetryMs?: number;
   offlineTellMs?: number;
+  /** How long a message may take to show in the chat's record before a person is asked. */
+  confirmMs?: number;
+  /** After a chat's turn, how long it may take to show the subagent it started. */
+  graceMs?: number;
+  /** How long a new subagent type takes to be noticed by an open chat; tests have no such chat. */
+  typeNoticeMs?: number;
   /** How often to check whether an existing execution has been removed. */
   pollExecutionsMs?: number;
 }
@@ -137,6 +143,9 @@ function withConfirm<P extends Pick<Pipeline, 'train'>>(p: P): P {
 
 export class FlowEngine {
   public readonly pollJobsMs: number;
+  public readonly confirmMs?: number;
+  public readonly graceMs?: number;
+  public readonly typeNoticeMs?: number;
   public readonly codex: CodexRunner;
   public stopped = false;
   /** The steps before there are lanes, for pipelines that have any. */
@@ -179,6 +188,9 @@ export class FlowEngine {
     this.hostExecFor = options.hostExec ?? ((host) => hostExec(host, ctx.remoteSshOpts));
     this.codex = options.codex ?? { start: startCodex, poll: pollCodex, problem: codexProblem };
     this.pollJobsMs = options.pollJobsMs ?? 3_000;
+    this.confirmMs = options.confirmMs;
+    this.graceMs = options.graceMs;
+    this.typeNoticeMs = options.typeNoticeMs;
     this.batches = new Batches(this);
   }
 
@@ -1347,6 +1359,27 @@ done`, { timeoutMs: 5_000 });
     return Boolean(last) && Date.now() - last!.created_at >= SILENT_MS;
   }
 
+  /** Why this chat cannot be given a Claude step right now; null when it can. */
+  chatBlocker(session: Session): string | null {
+    if (session.archived) return '源对话已归档，取消归档后接着做';
+    if ((session.agent_cli ?? 'claude') !== 'claude') return `源对话是 ${session.agent_cli === 'agy' ? 'Antigravity' : session.agent_cli === 'codex' ? 'Codex' : '自定义命令'}，开不了 Claude 的子代理`;
+    if (session.runner_mode !== 'native') return '只有终端里的 Claude 对话能开只读子代理';
+    if (['interrupted', 'error', 'done'].includes(session.status)) return '源对话中断了，在对话里继续它以后接着做';
+    if (!this.idle(session)) return session.status === 'needs_you' ? '源对话在等你回答' : '源对话正在忙，等它空下来';
+    const held = quotaHold(this, this.project(session.project_id), 'claude');
+    return held ? held.text : null;
+  }
+
+  /** One message at a time per chat, and only into one that is free. */
+  async handOver(sessionId: string, send: (session: Session) => Promise<void>): Promise<void> {
+    await this.serial(`chat ${sessionId}`, async () => {
+      const session = this.db.getSession(sessionId);
+      if (this.stopped || !session || this.chatBlocker(session)) return;
+      this.justSent.set(sessionId, Date.now());
+      await send(session);
+    });
+  }
+
   /** Text for lanes that have something to say, in one message. */
   compose(lanes: Task[]): string {
     const boxes = lanes.map((task) => ({ task, box: this.store.outbox(task.id)! }));
@@ -1499,6 +1532,7 @@ done`, { timeoutMs: 5_000 });
       void this.kickLane(task.id);
     }
     void this.flush(sessionId);
+    this.batches.turnEnded(sessionId);
     this.missingReviews(sessionId);
   }
 

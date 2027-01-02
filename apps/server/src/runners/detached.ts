@@ -41,6 +41,8 @@ export interface DetachedState {
   state: 'running' | 'exited' | 'unknown';
   exitCode: number | null;
   output: string;
+  /** With unknown: its folder was made, and the command never came to run. */
+  unstarted?: boolean;
   /** Byte offset to pass next time. */
   next: number;
 }
@@ -83,7 +85,9 @@ export async function readDetached(exec: HostExec, id: string, after = 0): Promi
   const res = await exec(`${checked(id)} [ -d "$D" ] || { echo unknown; exit 0; }
 if [ -f "$D/exit" ]; then echo "exited $(cat "$D/exit")"
 elif [ -f "$D/pid" ] && kill -0 "$(cat "$D/pid")" 2>/dev/null; then echo running
-elif [ ! -f "$D/pid" ]; then echo running
+elif [ ! -f "$D/pid" ]; then
+  # The shell writes it as it starts: a folder this old without one will never run.
+  if [ -n "$(find "$D" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then echo unstarted; else echo running; fi
 else sleep 0.3; if [ -f "$D/exit" ]; then echo "exited $(cat "$D/exit")"; else echo unknown; fi; fi
 tail -c +${Math.max(0, Math.floor(after)) + 1} "$D/out.log" | head -c 1000000 | base64`);
   if (res.exitCode !== 0) throw new Error(res.stderr.trim() || '读不到执行机上的命令状态');
@@ -92,6 +96,7 @@ tail -c +${Math.max(0, Math.floor(after)) + 1} "$D/out.log" | head -c 1000000 | 
   const bytes = Buffer.from(rest.join(''), 'base64');
   return {
     state: state === 'running' || state === 'exited' ? state : 'unknown',
+    ...(state === 'unstarted' ? { unstarted: true } : {}),
     exitCode: state === 'exited' ? Number(code) : null,
     output: bytes.toString('utf8'), next: after + bytes.length,
   };

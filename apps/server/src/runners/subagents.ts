@@ -386,6 +386,8 @@ export class SubagentTracker {
   private laneOf(session: Session, input: Json, at: number): string | null {
     const lanes = this.ctx.db.listTasks({ projectId: session.project_id }).filter((t) => t.worktree_path);
     const brief = JSON.stringify(input);
+    // Research before there are lanes belongs to none of them.
+    if (brief.includes('[saidone-run:')) return null;
     const named = lanes.filter((t) => {
       for (let i = brief.indexOf(t.worktree_path!); i >= 0; i = brief.indexOf(t.worktree_path!, i + 1)) {
         // "/wt/lane-1" is not "/wt/lane-10".

@@ -124,6 +124,7 @@ true`)}`);
     else if (e.type === 'token_usage_record' && isRecord(payload.usage)) { add(state.usage, payload.usage); state.usage.requests += 1; }
   }
   if (state.usage.requests === 0 && turn && !resumed) { add(state.usage, turn); state.usage.requests = turns; }
+  if (job.unstarted) { state.error = 'Codex 没有启动成：任务目录建好了，命令没有跑起来'; return state; }
   // An "error" event that Codex got over (a dropped connection) is not a failure.
   if (!failed && !(over && job.exitCode !== 0)) state.error = null;
   if (over && job.exitCode !== 0) state.error ??= tail.trim() || `Codex 退出码 ${job.exitCode}`;
