@@ -208,6 +208,21 @@ it('catches up after a restart without counting anything twice', async () => {
   expect(handle.db.getSession(session.id)!.total_output_tokens).toBe(37);
 });
 
+it('leaves the database alone when it is closed during a round', async () => {
+  const { session } = chat(true);
+  main(session.id).launch('tu1');
+  tracker.scan(session.id);
+  ctx.markSessionActive(session.id);
+  const internals = tracker as unknown as { hosts: Map<string, object>; tick(k: string, h: object): Promise<void> };
+  const [[key, host]] = internals.hosts;
+  const round = internals.tick(key, host);
+  expect(ssh).toHaveLength(1); // Under way.
+  tracker.close();
+  await handle.close();
+  await expect(round).resolves.toBeUndefined();
+  expect(internals.hosts.size).toBe(0); // And no next one.
+});
+
 it('leaves an unreachable host alone unless a chat is open there', async () => {
   const { session, host } = chat(true);
   main(session.id).launch('tu1');
@@ -340,4 +355,37 @@ it('serves the log of a run by byte offset', async () => {
   expect((await handle.app.inject({ url: '/api/runs' })).statusCode).toBe(400);
   rmSync(agentFile('a1'));
   expect((await get(0)).statusCode).toBe(404);
+});
+
+it('has a subagent running from the moment it is sent a message, until it has answered', async () => {
+  const { session } = chat();
+  ctx.markSessionActive(session.id);
+  const m = main(session.id);
+  m.launch('tu1');
+  m.result('tu1', 'Async agent launched successfully.', launched('a1'));
+  meta('a1', 'tu1', { finished: true });
+  write('a1', { id: 'm1', at: 1000, out: 10, text: '做好了' });
+  await tracker.poll();
+  m.notice('a1', 'completed', '做好了', 2000);
+  await tracker.poll();
+  expect(runs(session.id)[0].status).toBe('passed');
+
+  const send = (id: string) => ctx.createRunnerCallbacks(session).onEvent({ kind: 'tool_use', payload: { toolUseId: id, name: 'SendMessage', input: { to: 'a1' } } });
+  send('sm1');
+  expect(runs(session.id)[0]).toMatchObject({ status: 'running', ended_at: null });
+  expect(handle.db.getSession(session.id)!.active_subagents).toBe(1);
+  // Its old end turn, its finished mark and the old notice say nothing about the new message.
+  await tracker.poll();
+  m.notice('a1', 'completed', '做好了', 2000, 'user');
+  expect(runs(session.id)[0].status).toBe('running');
+  write('a1', { id: 'm2', at: 9000, out: 20, text: '不用改代码' });
+  await tracker.poll();
+  expect(runs(session.id)[0]).toMatchObject({ status: 'passed', summary: expect.any(String) });
+  expect(handle.db.getSession(session.id)!.active_subagents).toBe(0);
+
+  // A message that did not arrive leaves it as it was.
+  send('sm2');
+  expect(runs(session.id)[0].status).toBe('running');
+  ctx.createRunnerCallbacks(session).onEvent({ kind: 'tool_result', payload: { toolUseId: 'sm2', content: 'No agent a1', isError: true } });
+  expect(runs(session.id)[0].status).toBe('passed');
 });

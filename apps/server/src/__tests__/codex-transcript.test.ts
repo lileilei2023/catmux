@@ -18,6 +18,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_CODEX = path.join(here, 'helpers', 'fake-codex.mjs');
 const temps: string[] = [];
 const children: ChildProcess[] = [];
+const sockets: string[] = [];
 
 function tempDir(prefix: string): string {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -40,6 +41,8 @@ afterEach(() => {
   for (const child of children.splice(0)) child.kill('SIGKILL');
 });
 afterAll(() => {
+  // A start that came through only after its test had given up brings the server back.
+  for (const socket of sockets) endTmux(socket);
   for (const dir of temps) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -269,6 +272,39 @@ describe('following the record', () => {
   });
 });
 
+describe('following a record with a CLI that was just started', () => {
+  // The first read can come late on a busy machine, when the new CLI has already answered. That
+  // answer must not pass for something from before: the chat would stay "running" for good.
+  it.each([['here', 'local'], ['on an executor', 'far']])('%s: shows what it wrote before the first read, and only that', async (_name, hostKey) => {
+    const home = tempDir('relay-codex-home-');
+    const id = 'ffffffff-0000-4000-8000-000000000006';
+    const file = path.join(home, 'sessions/2026/12/30', `rollout-2026-12-30T00-00-00-${id}.jsonl`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const turn = (text: string, at: string) => [
+      line('event_msg', { type: 'task_started' }, at),
+      line('response_item', { type: 'message', id: text, role: 'assistant', content: [{ type: 'output_text', text }] }, at),
+      line('event_msg', { type: 'task_complete' }, at),
+    ].join('\n');
+    fs.writeFileSync(file, `${line('session_meta', { id, cwd: '/w' })}\n${turn('before', new Date(Date.now() - 60_000).toISOString())}\n`);
+    const seen: string[] = [];
+    const observer = new CodexSessionObserver({
+      sessionId: `new-${hostKey}`, cwd: '/w', hostKey, pollIntervalMs: 50, codexHome: home, catchUp: true, newCli: true, knownId: id,
+      io: { locate: async (script) => (await shellExec(null)(script)).stdout, read: localCodexRead() },
+      root: () => null,
+    }, {
+      onEvent: (e) => seen.push(`${e.kind}:${e.payload.text}`),
+      onTurnStart: () => seen.push('start'),
+      onTurnEnd: (end) => seen.push(`end:${end.kind}`),
+    });
+    // Written after the CLI was started and before anything was read. Seconds ahead: an executor's clock is whole seconds.
+    fs.appendFileSync(file, `${turn('after', new Date(Date.now() + 3000).toISOString())}\n`);
+    observer.start();
+    await waitFor(() => seen.includes('end:complete'));
+    observer.stop();
+    expect(seen).toEqual(['start', 'assistant:after', 'end:complete']);
+  });
+});
+
 describe('the native runner with Codex', () => {
   const runners: NativeCliObserverRunner[] = [];
   afterEach(async () => {
@@ -327,6 +363,7 @@ describe('the native runner with Codex', () => {
     const home = tempDir('relay-codex-home-');
     const cwd = tempDir('relay-codex-work-');
     const tmux: TmuxOptions = { socket: `relay-codex-test-${process.pid}`, stateDir: tempDir('relay-codex-state-') };
+    sockets.push(tmux.socket);
     const pastes = path.join(home, 'pastes.txt');
     try {
       const first = runner(home, tmux, { FAKE_CODEX_PASTES: pastes });
@@ -372,6 +409,7 @@ describe('the native runner with Codex', () => {
     const home = tempDir('relay-codex-home-');
     const cwd = tempDir('relay-codex-work-');
     const tmux: TmuxOptions = { socket: `relay-codex-old-${process.pid}`, stateDir: tempDir('relay-codex-state-') };
+    sockets.push(tmux.socket);
     try {
       const first = runner(home, tmux, { FAKE_CODEX_CLOSE: '1' });
       const a = chat();
@@ -431,6 +469,7 @@ describe('the SSH runner with Codex', () => {
     const home = path.join(dir, 'codex-home');
     const cwd = tempDir('relay-codex-work-');
     const tmux: TmuxOptions | undefined = withTmux ? { socket: `relay-codex-ssh-${process.pid}`, stateDir: path.join(dir, 'state') } : undefined;
+    if (tmux) sockets.push(tmux.socket);
     const r = createRemoteNativeCliRunner({
       sshBinary: fakeSsh(dir), localSpawnCwd: dir, controlDir: path.join(dir, 'cm'), initialPromptDelayMs: 300,
       jsonlPollIntervalMs: 100, env: { CODEX_HOME: home }, tmux,
@@ -578,8 +617,11 @@ describe('stopping Codex without tmux', () => {
     const home = tempDir('relay-codex-home-');
     const cwd = tempDir('relay-codex-work-');
     const argsLog = path.join(home, 'args.txt');
+    // A copy of its own, so that it is not mistaken for one that another test or run left behind.
+    const binary = path.join(home, 'fake-codex.mjs');
+    fs.copyFileSync(FAKE_CODEX, binary);
     const r = createNativeCliObserverRunner({
-      codexBinary: FAKE_CODEX, initialPromptDelayMs: 300, jsonlPollIntervalMs: 50,
+      codexBinary: binary, initialPromptDelayMs: 300, jsonlPollIntervalMs: 50,
       env: { CODEX_HOME: home, FAKE_CODEX_ARGS: argsLog }, codexHome: home,
     });
     runners.push(r);
@@ -609,7 +651,7 @@ describe('stopping Codex without tmux', () => {
     await waitFor(() => screen.includes('CODEX_GOT:go on') && statuses.at(-1) === 'idle');
 
     // The process itself ends, as with a Ctrl-C signal.
-    const pid = execFileSync('/bin/sh', ['-c', `ps -A -o pid=,command= | grep -F ${JSON.stringify(`node ${FAKE_CODEX}`)} | grep -v grep | awk '{print $1}'`]).toString().trim();
+    const pid = execFileSync('/bin/sh', ['-c', `ps -A -o pid=,command= | grep -F ${JSON.stringify(`node ${binary}`)} | grep -v grep | awk '{print $1}'`]).toString().trim();
     expect(pid).toMatch(/^\d+$/);
     process.kill(Number(pid), 'SIGINT');
     await waitFor(() => statuses.at(-1) === 'interrupted');

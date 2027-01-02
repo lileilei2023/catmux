@@ -107,7 +107,8 @@ it('shows each codex exec of a Claude chat as a subtask until its record says it
   expect(log!.entries.map((e) => e.text)).toEqual(expect.arrayContaining(['先看规则', '好了']));
   await ctx.subagents.poll();
   expect(runs(session.id)).toHaveLength(2);
-});
+  // 1.8 s alone, 3.6 s with the whole suite running: too close to the 5 s a test gets by default.
+}, 20_000);
 
 it('calls it interrupted once the process is gone without a word, not while it is only silent', async () => {
   const { session } = chat();

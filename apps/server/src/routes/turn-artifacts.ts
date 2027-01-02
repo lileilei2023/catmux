@@ -12,7 +12,8 @@ function scanScript(cwd: string, beforeHead?: string): string {
   // identity and high-resolution timestamps as well, since their status can stay MM/??.
   return `set -eo pipefail
 cd ${shellQuoteRemotePath(cwd)}
-export LC_ALL=C
+# Lanes commit at the same moment; a status that refreshes the index would make that fail.
+export LC_ALL=C GIT_OPTIONAL_LOCKS=0
 if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
   prefix=$(git rev-parse --show-prefix)
   head=$(git rev-parse --verify HEAD 2>/dev/null) || head=

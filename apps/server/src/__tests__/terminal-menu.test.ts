@@ -2,6 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { NeedsYouItem } from '@relay/shared';
+import type { RouteContext } from '../routes/context.js';
+import { TerminalScreen } from '../routes/terminal-screen.js';
+import { MenuWatcher } from '../runners/menu-watcher.js';
 import { parseMenu } from '../runners/terminal-menu.js';
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/screens');
@@ -54,4 +58,28 @@ describe('menus on recorded screens', () => {
   it.each(['no-slash-list', 'no-slash-filter', 'no-settings-panel', 'no-codex-idle', 'no-idle', 'no-list-in-answer', 'no-codex-draft'])('%s is not a menu', (name) => {
     expect(parseMenu(screen(name))).toBeNull();
   });
+});
+
+it('answers the menu that comes back after a reconnect, though an old input line is seen first', async () => {
+  const rule = '─'.repeat(40);
+  const menu = [rule, ' Which one?', ' ❯ 1. Red', '   2. Green', '', ' esc to cancel'];
+  const screen = new TerminalScreen();
+  const typed: string[] = [];
+  const ctx = {
+    isClosed: false, terminalScreen: () => screen, isSessionActive: () => false,
+    db: { getSession: () => ({ id: 's' }) },
+    getRunnerForSession: () => ({ writeTerminal: async (_id: string, data: string) => {
+      typed.push(data);
+      screen.write(data === '\r' ? '\x1b[2J\x1b[H' : `\x1b[2J\x1b[H${menu.join('\r\n').replace('❯ 1.', '  1.').replace('  2.', '❯ 2.')}`);
+    } }),
+  } as unknown as RouteContext;
+  const item = { id: 'n', session_id: 's', payload: { reason: 'terminal_menu', menuKey: parseMenu(menu)!.key } } as unknown as NeedsYouItem;
+  // Scrolled-away lines come before tmux draws the screen of now.
+  screen.write(`ready\r\n${rule}\r\n❯\u00a0\r\n${rule}\r\n`);
+  setTimeout(() => screen.write(`\x1b[2J\x1b[H${menu.join('\r\n')}`), 300);
+  const watcher = new MenuWatcher(ctx);
+  try {
+    expect(await watcher.answer(item, { index: 2 })).toBe(true);
+    expect(typed).toEqual(['\x1b[B', '\r']);
+  } finally { watcher.close(); }
 });

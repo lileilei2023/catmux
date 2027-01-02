@@ -1,7 +1,7 @@
 // The home page, requirements, pipelines, pull requests and departures.
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type SaveResult, type Task } from '@relay/shared';
+import { ALL_SETTINGS, EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validateDefinition, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type SaveResult, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -12,7 +12,7 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { applyProposal, askingNow, assist, seenTemplate, shareTemplate, templateNews, useTemplate } from '../scheduler/pipeline-ai.js';
-import { beyondPipelines, definitionOf, draftOf, myBlockOf } from '../scheduler/pipeline-draft.js';
+import { beyondPipelines, definitionOf, draftOf, myBlockOf, openedNow, previewOpen } from '../scheduler/pipeline-draft.js';
 import { startTrial, trialOf } from '../scheduler/trial.js';
 import { poolState } from '../scheduler/rules.js';
 import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
@@ -328,7 +328,7 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post('/api/definitions', async (req, reply) => {
     const to = owner(req.body);
     if (!to) return missing(reply, '项目');
-    const { draft, problems } = definitionOf(req.body, { template: to.projectId === null });
+    const { draft, problems } = definitionOf(req.body, { opened: openedNow(), template: to.projectId === null });
     if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     return answer(reply, store.definitions.save(to.projectId, draft, to.id), '流水线');
   });
@@ -338,9 +338,42 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
   app.post('/api/my-blocks', async (req, reply) => {
     const to = owner(req.body);
     if (!to) return missing(reply, '项目');
-    const { draft, problems } = myBlockOf(req.body);
+    const { draft, problems } = myBlockOf(req.body, { opened: openedNow() });
     if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
     return answer(reply, store.definitions.saveBlock(to.projectId, draft.name, draft.block, to.id), '积木');
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/my-blocks/:id', async (req, reply) => {
+    if (!previewOpen()) return reply.code(409).send({ error: '还没有开放' });
+    return store.definitions.deleteBlock(req.params.id) ? { ok: true } : missing(reply, '积木');
+  });
+
+  /** Whether the test switch for pipelines in three parts is on; the page shows nothing of them otherwise. */
+  app.get('/api/pipeline-preview', async () => ({ open: previewOpen() }));
+
+  /** Which pipeline in three parts a project goes by; null: one of the old ones. */
+  app.get<{ Params: { id: string } }>('/api/projects/:id/definition', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    return { definition_id: store.definitions.chosen(project)?.id ?? null };
+  });
+
+  /** null goes back to the old pipeline the project had, which was left as it was all along. */
+  app.put<{ Params: { id: string }; Body: { definition_id?: unknown } }>('/api/projects/:id/definition', async (req, reply) => {
+    const project = db.getProject(req.params.id);
+    if (!project) return missing(reply, '项目');
+    const wanted = req.body?.definition_id ?? null;
+    if (wanted !== null) {
+      if (!previewOpen()) return reply.code(409).send({ error: '拆需求前的步骤还没有开放' });
+      const found = typeof wanted === 'string' ? store.definitions.get(wanted) : null;
+      if (!found || (found.project_id && found.project_id !== project.id)) return missing(reply, '流水线');
+      // A template may leave things open; what a project runs may not.
+      const problems = validateDefinition(found);
+      if (problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
+    }
+    store.definitions.choose(project, wanted as string | null);
+    announce(project.id);
+    return { definition_id: wanted };
   });
 
   app.get<{ Params: { id: string } }>('/api/projects/:id/suggested-commands', async (req, reply) => {
@@ -358,11 +391,18 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     if (!project) return missing(reply, '项目');
     const b = req.body ?? {};
     const text = typeof b.text === 'string' ? b.text.slice(0, 4000) : '';
+    let definition: PipelineAssistRequest['definition'];
+    if (b.definition !== undefined) {
+      if (!previewOpen()) return reply.code(409).send({ error: '拆需求前的步骤还没有开放' });
+      const parsed = definitionOf(b.definition?.draft, { opened: ALL_SETTINGS, template: true });
+      if (!parsed.draft) return reply.code(400).send({ error: parsed.problems.join('；'), problems: parsed.problems });
+      definition = { draft: parsed.draft, ...(typeof b.definition.id === 'string' && b.definition.id ? { id: b.definition.id } : {}) };
+    }
     if (b.agent_cli !== undefined && !FLOW_AGENTS.includes(b.agent_cli as AgentCli)) return reply.code(400).send({ error: '这个引擎不能用来改流水线' });
     const draft = b.draft ? draftOf(b.draft) : undefined;
     if (draft === null) return reply.code(400).send({ error: '流水线的内容不完整' });
     try {
-      const session_id = await assist(ctx, project, { ...b, text, draft }, async (payload) => {
+      const session_id = await assist(ctx, project, { ...b, text, draft, definition }, async (payload) => {
         const res = await app.inject({ method: 'POST', url: '/api/sessions', payload });
         const body = res.json() as { session?: { id: string }; error?: string };
         if (!body.session) throw new Error(body.error ?? '没能打开对话');

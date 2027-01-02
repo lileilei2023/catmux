@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import {
-  BLOCK_INFO, DEFAULT_ROUNDS, COMMAND_KEYS, COMMAND_LABEL, FLOW_AGENTS, blockLabel, changedFields, diffBlocks, riskyCommand,
-  type AgentCli, type BlockChange, type NeedsYouItem, type PipelineAssistRequest, type PipelineBlock, type PipelineDraft, type PipelineProposal, type Project,
+  BLOCK_INFO, DEFAULT_ROUNDS, COMMAND_KEYS, COMMAND_LABEL, FLOW_AGENTS, blockLabel, changedFields, diffBlocks, diffPlan, planText, riskyCommand,
+  type AgentCli, type BlockChange, type NeedsYouItem, type PipelineAssistRequest, type PipelineBlock, type PipelineDraft, type PipelineProposal, type PlanCell, type Project,
 } from '@relay/shared';
 import { applyPipelines, assistPipeline, startTrial, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
@@ -90,14 +90,19 @@ function Change({ change }: { change: BlockChange }) {
 }
 
 /** Both columns with what is added, taken out and changed; without an earlier version just the steps. */
-export function PipelineChanges({ before, after }: { before: PipelineDraft | null; after: PipelineDraft }) {
+export function PipelineChanges({ before, after }: { before: (PipelineDraft & { plan?: PlanCell[] }) | null; after: PipelineDraft & { plan?: PlanCell[] } }) {
   const column = (key: 'lane' | 'train', title: string) => {
     const list = before ? diffBlocks(before[key], after[key]) : after[key].map((block): BlockChange => ({ how: 'same', block }));
     return <div><h4>{title}</h4>{list.length ? <ol>{list.map((x, i) => before ? <Change key={i} change={x} />
       : <li key={i} className={`pipe-change ${x.block.on ? '' : 'is-off'}`}><div className="row"><b>{blockLabel(x.block)}</b>{(x.block.kind === 'develop' || x.block.kind === 'review') && <span className="tag orange">花 token</span>}</div>
         <span className="small">{summary(x.block)}</span></li>)}</ol> : <p className="small">没有步骤</p>}</div>;
   };
-  return <div className="pipe-changes">{column('lane', '每条 lane')}{column('train', '整趟班车')}</div>;
+  const plan = after.plan && (before ? diffPlan(before.plan ?? [], after.plan) : after.plan.map(c => ({ how: 'same' as const, label: '', text: planText(c), before: undefined })));
+  return <div className="pipe-changes">
+    {plan && <div className="pb-plan-changes"><h4>拆需求前</h4>{plan.length ? <ol>{plan.map((x, i) => <li key={i} className={`pipe-change is-${x.how}`}>
+      {MARK[x.how] && <span className="row"><span className={`tag ${x.how === 'added' ? 'green' : x.how === 'removed' ? 'red' : 'orange'}`}>{MARK[x.how]}</span></span>}
+      {x.before && <span className="small"><s>{x.before}</s></span>}<span>{x.text}</span></li>)}</ol> : <p className="small">没有步骤</p>}</div>}
+    {column('lane', '每条 lane')}{column('train', '整趟班车')}</div>;
 }
 
 /** What the model made, to be taken or left. */

@@ -4,10 +4,15 @@
 
 import type { AgentCli } from './types.js';
 import type { CommandSuggestions } from './flow-types.js';
-import { BLOCK_INFO, blockLabel, validatePipeline, type BlockKind, type Pipeline, type PipelineBlock, type PipelineDraft } from './pipeline.js';
+import {
+  BLOCK_INFO, PARALLEL_KINDS, PLAN_INFO, PLAN_LIMITS, blockLabel, cellLabel, validatePipeline,
+  type BlockKind, type DefinitionDraft, type Pipeline, type PipelineBlock, type PipelineDraft, type PlanCell, type PlanGather, type PlanStep,
+} from './pipeline.js';
 import { newBlock, tidyPipeline, type Column } from './pipeline-edit.js';
 
 export interface ProposedPipeline extends PipelineDraft {
+  /** A pipeline in three parts: the part before the split. */
+  plan?: PlanCell[];
   /** In one sentence, what it is good for or what was changed. */
   why: string;
 }
@@ -17,7 +22,9 @@ export interface PipelineProposal {
   /** The pipeline it changes; null when it offers new ones. */
   base: string | null;
   /** The pipeline as it was shown to the model; a later change by hand is not overwritten unseen. */
-  before: PipelineDraft | null;
+  before: (PipelineDraft & { plan?: PlanCell[] }) | null;
+  /** It is about a pipeline in three parts: which one is saved (null: none yet) and how often it had been changed. */
+  definition?: { id: string | null; version: number | null };
   /** Commands of the project, where they differ from its settings. */
   commands: CommandSuggestions;
   /** What the user should know, such as missing tests. */
@@ -32,6 +39,8 @@ export interface PipelineAssistRequest {
   pipeline_id?: string;
   /** What is on screen, also when it was not saved. */
   draft?: PipelineDraft;
+  /** A pipeline in three parts as it is on screen; `id` when it is saved. Left out for the old pipelines. */
+  definition?: { id?: string; draft: DefinitionDraft };
   /** Only this step is to be changed. */
   step?: { column: Column; index: number };
   /** Ask in this chat, which knows what was worked on; otherwise one is opened for it. */
@@ -252,3 +261,95 @@ export interface TrialResult { ok: boolean; at: number; seconds: number; tail: s
 const LEAVES_THE_MACHINE = /\b(deploy|publish|release|rollout)\b|\bgit\s+push\b|\bterraform\s+apply\b|\bkubectl\b|\bmigrat(e|ion)s?\b|\brsync\b|\bscp\b|\bssh\b/i;
 /** Not run just to see whether it works. */
 export const riskyCommand = (command: string): boolean => LEAVES_THE_MACHINE.test(command);
+
+// ---- Pipelines in three parts ----
+
+const PLAN_FORMAT = [
+  '这条流水线分三段：plan 是拆需求前，每批走一次；lane 是每组需求各走一遍；train 是全部汇合后走一遍。步骤写成 JSON，只能用下面这些字段，不要自创：',
+  `- plan 里的每一块：{"kind":"ask","name":"交出来的东西叫什么","agent":"claude 或 codex 或 same","prompt":"要它做什么"}（${PLAN_INFO.ask.label}，花 token）、{"kind":"wait","name":"","prompt":"要用户看什么"}（${PLAN_INFO.wait.label}）、{"kind":"split","prompt":"拆的时候注意什么，可以不写"}（${PLAN_INFO.split.label}，plan 非空时必须有且只有一个，放最后）。`,
+  `- 要同时做几件事写成一个组：{"kind":"group","steps":[两到 ${PLAN_LIMITS.parallel} 个 ${PARALLEL_KINDS.join('、')} 步骤，名字互不相同],"gather":{"name":"汇总出来的东西叫什么","agent":"claude","prompt":"汇总时注意什么，可以不写"}}。只有 plan 里能同时做，组里不能再套组。`,
+  '- ask、gather 可以写 model 和 effort（Claude 一方）、codexModel 和 codexEffort（Codex 一方），用户点名才写。',
+  '- lane 可用的 kind：prepare（必须在最前）、develop（必须有且只有一个）、check、review、custom（name 和 command）、open_pr、merge（必须在 lane 最后，且 train 里也要有 merge，前面要有 check）。plan 非空时不能用 discuss。',
+  '- train 可用的 kind：check、review、custom、confirm（停下来等人点一次，要在 merge 和 release 前面）、merge、release（必须最后）。',
+  '- onFail：stop、fix_once、continue（只有 custom 和 review 能用）。不写 on 就是启用。已有的步骤保留原来的 id。',
+].join('\n');
+
+/** Asks for a change of a pipeline in three parts; one that is still bare is made into what was asked for. */
+export function buildDefinitionPrompt(b: PipelineBrief, draft: DefinitionDraft): string {
+  return [
+    '按用户的要求改这条流水线。不要改项目里的文件，也不要运行会改动项目、部署或发布的命令；需要核对命令是否存在时可以读文件。',
+    wish(b.text),
+    '只改要求里说到的，其他步骤原样保留。',
+    `现在的流水线：\n${JSON.stringify({ name: draft.name, plan: draft.plan, lane: draft.lane, train: draft.train })}`,
+    ...known(b), PLAN_FORMAT,
+    '最后只输出一个代码块，pipelines 里只放改好的这一条，输出完整内容；name、why、notes 和要做的事用大白话：',
+    '```relay-pipeline\n{"notes":[],"pipelines":[{"name":"原来的名字","why":"一句话说明改了什么","plan":[{"kind":"split"}],"lane":[{"kind":"prepare"},{"kind":"develop"},{"kind":"check"},{"kind":"merge"}],"train":[{"kind":"confirm"},{"kind":"merge"}]}]}\n```',
+  ].filter(Boolean).join('\n\n');
+}
+
+type Loose = Record<string, unknown>;
+const record = (x: unknown): Loose | null => (x && typeof x === 'object' && !Array.isArray(x) ? x as Loose : null);
+function cellsOf(x: unknown): unknown {
+  const cell = record(typeof x === 'string' ? { kind: x } : x);
+  if (!cell) return x;
+  return {
+    ...cell, on: cell.on !== false,
+    ...(cell.kind === 'group' ? { steps: Array.isArray(cell.steps) ? cell.steps.map(cellsOf) : cell.steps, gather: cell.gather ?? {} } : {}),
+  };
+}
+
+/**
+ * null when there is no readable answer. `check` is the same reading and the same rules a save goes through; the lane and
+ * the train are cleaned and put into order first, as those of the old pipelines are.
+ */
+export function parseDefinitionAnswer(
+  text: string,
+  clean: (draft: PipelineDraft) => PipelineDraft | null,
+  check: (raw: unknown) => { draft?: DefinitionDraft; problems?: string[] },
+): { notes: string[]; pipeline: (DefinitionDraft & { why: string }) | null; problems: string[] } | null {
+  const body = [...text.matchAll(ANSWER_RE)].at(-1)?.[1];
+  if (body === undefined) return null;
+  let raw: { notes?: unknown; pipelines?: unknown };
+  try { raw = JSON.parse(body) as typeof raw; } catch { return null; }
+  const x = raw && Array.isArray(raw.pipelines) ? record(raw.pipelines[0]) : null;
+  if (!x) return null;
+  const notes = (Array.isArray(raw.notes) ? raw.notes : []).map((n) => line(n, 300)).filter(Boolean).slice(0, 6);
+  const name = line(x.name, 80) || '新流水线';
+  const lane = blocksOf(x.lane); const train = blocksOf(x.train ?? []);
+  const cleaned = lane && train && Array.isArray(x.plan ?? []) ? clean({ name, lane, train }) : null;
+  if (!cleaned) return { notes, pipeline: null, problems: ['有不认识的步骤'] };
+  const ready = tidyPipeline(cleaned);
+  const why = line(x.why, 200);
+  const result = check({ name, description: why, plan: ((x.plan ?? []) as unknown[]).map(cellsOf), lane: ready.lane, train: ready.train });
+  return result.draft ? { notes, pipeline: { ...result.draft, why }, problems: [] } : { notes, pipeline: null, problems: result.problems ?? [] };
+}
+
+const WHO = { same: '当前对话', claude: 'Claude', codex: 'Codex' } as const;
+const workerText = (x: PlanStep | PlanGather) => [
+  x.agent ? WHO[x.agent] : null, x.model ? `模型 ${x.model}` : null, x.effort ? `强度 ${x.effort}` : null,
+  x.codexModel ? `Codex 模型 ${x.codexModel}` : null, x.codexEffort ? `Codex 强度 ${x.codexEffort}` : null,
+].filter(Boolean).join('，');
+const stepText = (s: PlanStep) => [`${cellLabel(s)}${s.on ? '' : '（关着）'}`, [workerText(s), s.prompt].filter(Boolean).join('：')].filter(Boolean).join(' - ');
+
+/** Everything a block of the plan is set to, in words. */
+export function planText(cell: PlanCell): string {
+  if (cell.kind !== 'group') return stepText(cell);
+  const how = [workerText(cell.gather), cell.gather.prompt].filter(Boolean).join('：');
+  return `同时做${cell.on ? '' : '（关着）'}：${cell.steps.map(stepText).join('；')}。汇总成「${cell.gather.name?.trim() || '汇总'}」${how ? `（${how}）` : ''}`;
+}
+
+export interface PlanChange { how: BlockChange['how']; label: string; text: string; before?: string }
+
+/** The blocks before the split of both versions in one list, in the order of the new one. */
+export function diffPlan(before: PlanCell[], after: PlanCell[]): PlanChange[] {
+  const label = (c: PlanCell) => (c.kind === 'group' ? '同时做' : cellLabel(c));
+  const same = (a: PlanCell, b: PlanCell) => a.id === b.id || (a.kind === b.kind && (a.kind === 'group' || label(a) === label(b)));
+  const left = [...before];
+  const out = after.map((c): PlanChange => {
+    const at = left.findIndex((x) => same(x, c));
+    if (at < 0) return { how: 'added', label: label(c), text: planText(c) };
+    const [old] = left.splice(at, 1);
+    return planText(old) === planText(c) ? { how: 'same', label: label(c), text: planText(c) } : { how: 'changed', label: label(c), text: planText(c), before: planText(old) };
+  });
+  return [...out, ...left.map((c): PlanChange => ({ how: 'removed', label: label(c), text: planText(c) }))];
+}

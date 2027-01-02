@@ -385,6 +385,7 @@ export class NativeCliObserverRunner implements RunnerAdapter {
         knownId,
         sent: () => managed.sent,
         catchUp: again || Boolean(knownId),
+        newCli: !again && agentCli === 'codex',
         pollIntervalMs: this.options.jsonlPollIntervalMs,
         codexHome: this.options.codexHome,
       }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again, agentCli === 'agy' ? 'Antigravity' : 'Codex'))

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, validatePipeline, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
-import { createPipeline, deletePipeline, getPipelineExtras, getPipelineUsage, listPipelines, savePipeline, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
+import { createPipeline, deletePipeline, getPipelineExtras, getPipelinePreview, getPipelineUsage, getProjectDefinition, listPipelines, savePipeline, setProjectDefinition, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
-import { YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
+import { YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
 import { Icon } from './Icon';
+import { DefinitionEditor } from './pipeline/DefinitionEditor';
 import { CodexModelFields, LaneModelFields } from './LaneModel';
 import { AssistBar, Asking, PipelineChanges, ProposalCard, TrialPanel, summary } from './PipelineAssist';
 import { copyToClipboard, formatWhen } from '../utils/format';
@@ -95,7 +96,9 @@ function ListField({ label, placeholder, value, onChange }: { label: string; pla
       onKeyDown={e => { if (e.key === 'Enter') commit(); }} /></label>;
 }
 
-function BlockColumn({ column, blocks, onChange, ask }: {
+export function BlockColumn({ column, blocks, onChange, ask, exclude = [] }: {
+  /** Kinds that cannot be added here. */
+  exclude?: PipelineBlock['kind'][];
   column: Column; blocks: PipelineBlock[]; onChange: (blocks: PipelineBlock[]) => void;
   /** A model changes one step only. */
   ask: (index: number) => ReactNode;
@@ -133,7 +136,7 @@ function BlockColumn({ column, blocks, onChange, ask }: {
     setDrag(null);
     setOver(null);
   };
-  const addable = COLUMN_KINDS[column].filter(kind => canAdd(column, blocks, kind));
+  const addable = COLUMN_KINDS[column].filter(kind => canAdd(column, blocks, kind) && !exclude.includes(kind));
 
   return <section className="pipe-col" aria-label={COLUMN_TEXT[column].title}>
     <h3>{COLUMN_TEXT[column].title}<span>{COLUMN_TEXT[column].hint}</span></h3>
@@ -182,6 +185,8 @@ function BlockColumn({ column, blocks, onChange, ask }: {
             setAdding(false);
             // A step of one's own says nothing until it has a name and a command.
             setOpen(kind === 'custom' ? next.findIndex(b => b.kind === 'custom' && !blocks.includes(b)) : null);
+            const at = next.findIndex(b => !blocks.includes(b));
+            window.requestAnimationFrame(() => list.current?.children[at]?.scrollIntoView({ block: 'nearest' }));
           }}>{BLOCK_INFO[kind].label}</button>)}
           <button type="button" className="textbtn" onClick={() => setAdding(false)}>取消</button></div>
       : <button type="button" className="textbtn" onClick={() => setAdding(true)}><Icon name="Plus" size={13} />加一块</button>)}
@@ -221,7 +226,7 @@ let kept: Record<string, PipelineDraft> = {};
 const MODE_KEY = 'relay_pipeline_mode';
 
 /** The pipeline as text. What does not parse stays as typed and says where it is wrong. */
-function YamlView({ shown, onChange, onProblems }: { shown: PipelineDraft; onChange: (draft: PipelineDraft) => void; onProblems: (list: string[]) => void }) {
+export function YamlView({ shown, onChange, onProblems, help = YAML_HELP }: { shown: TextDraft; onChange: (draft: TextDraft) => void; onProblems: (list: string[]) => void; help?: string }) {
   const { showToast } = useRelay();
   const [text, setText] = useState(() => toYaml(shown));
   const sent = useRef(JSON.stringify(shown));
@@ -248,14 +253,32 @@ function YamlView({ shown, onChange, onProblems }: { shown: PipelineDraft; onCha
         if (draft) { sent.current = JSON.stringify(draft); onChange(draft); }
       }} />
     <div className="row"><button type="button" className="textbtn" onClick={async () => showToast(await copyToClipboard(text) ? '已复制' : '复制失败')}><Icon name="Copy" size={13} />复制</button></div>
-    <details><summary>写法示例</summary><pre className="mono">{YAML_HELP}</pre></details>
+    <details><summary>写法示例</summary><pre className="mono">{help}</pre></details>
   </div>;
 }
 
 const GROUPS: Array<[string, (p: Pipeline) => boolean]> = [['本项目', p => p.project_id !== null], ['公共模板', isTemplate], ['自带', isShipped]];
 
-/** Pick and rearrange the steps every requirement goes through. */
+const VIEW_KEY = 'relay_pipeline_view';
+
+/** The pipelines; with the server's test switch on, also those in three parts. */
 export function PipelineEditor() {
+  const [preview, setPreview] = useState(false);
+  const [three, setThree] = useState(() => { try { return localStorage.getItem(VIEW_KEY) === 'three'; } catch { return false; } });
+  useEffect(() => { void getPipelinePreview().then(setPreview, () => {}); }, []);
+  const view = (next: boolean) => { setThree(next); try { localStorage.setItem(VIEW_KEY, next ? 'three' : 'old'); } catch { /* not kept */ } };
+  if (!preview) return <Pipelines preview={false} />;
+  return <>
+    <div className="segment pb-view" role="group" aria-label="看哪一种">
+      <button type="button" aria-pressed={!three} onClick={() => view(false)}>流水线</button>
+      <button type="button" aria-pressed={three} onClick={() => view(true)}>三段编排（测试）</button>
+    </div>
+    {three ? <DefinitionEditor /> : <Pipelines preview />}
+  </>;
+}
+
+/** Pick and rearrange the steps every requirement goes through. */
+function Pipelines({ preview }: { preview: boolean }) {
   const { activeProject, updateProject, putProject, openPromptDialog, showToast, pipelinesVersion, needsYou, sessions } = useRelay();
   const projectId = activeProject?.id;
   const [list, setList] = useState<Pipeline[] | null>(null);
@@ -270,6 +293,8 @@ export function PipelineEditor() {
 
   const [extras, setExtras] = useState<PipelineExtras | null>(null);
   const [making, setMaking] = useState(false);
+  /** The project goes by a pipeline in three parts, so that none of these is in use. */
+  const [threePart, setThreePart] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!projectId) return;
@@ -288,14 +313,19 @@ export function PipelineEditor() {
   }, [live, look]);
   useEffect(() => { setList(null); setSelectedId(null); setBroken([]); }, [projectId]);
   useEffect(() => { void load(); }, [load, pipelinesVersion]);
+  useEffect(() => {
+    setThreePart(null);
+    if (preview && projectId) void getProjectDefinition(projectId).then(setThreePart, () => {});
+  }, [preview, projectId, pipelinesVersion, activeProject?.pipeline_id]);
 
   if (!activeProject) return <div className="empty-state"><h3>先添加一个项目</h3></div>;
   if (!list) return error
     ? <div className="empty-state"><h3>读不到流水线</h3><p>{error}</p><button type="button" className="btn primary" onClick={() => void load()}>重试</button></div>
     : <p className="small row home-wait"><Icon name="LoaderCircle" size={15} className="spin" />正在读取…</p>;
 
-  const usedId = list.some(p => p.id === activeProject.pipeline_id) ? activeProject.pipeline_id! : pipelineIdForTemplate(activeProject.workflow_template);
-  const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === usedId) ?? list[0];
+  const oldId = list.some(p => p.id === activeProject.pipeline_id) ? activeProject.pipeline_id! : pipelineIdForTemplate(activeProject.workflow_template);
+  const usedId = threePart ? '' : oldId;
+  const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === oldId) ?? list[0];
   if (!current) return <div className="empty-state"><h3>没有流水线</h3></div>;
   // The ones that ship with Relay stay as they are: what is changed there is saved as one's own.
   const shipped = isShipped(current);
@@ -369,6 +399,7 @@ export function PipelineEditor() {
     if (template) {
       if (dirty && !await store()) return;
       const made = await useTemplateHere(current!.id, activeProject!.id);
+      if (threePart) { await setProjectDefinition(activeProject!.id, null); setThreePart(null); }
       putProject(made.project);
       await load();
       setSelectedId(made.pipeline.id);
@@ -383,6 +414,8 @@ export function PipelineEditor() {
       await load();
       setSelectedId(id);
     }
+    // Going back to an old one: the choice of three parts is dropped first, whichever old one it is.
+    if (threePart) { await setProjectDefinition(activeProject!.id, null); setThreePart(null); }
     await updateProject(activeProject!.id, { pipeline_id: id });
   });
   const copy = () => run(async () => {
@@ -401,7 +434,9 @@ export function PipelineEditor() {
     onConfirm: () => run(async () => { await deletePipeline(current!.id); keep(current!, null); setBroken([]); setSelectedId(null); await load(); }),
   });
 
-  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId);
+  // Those about a pipeline in three parts are looked at where it is edited.
+  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId
+    && !(x.payload.proposal as PipelineProposal).definition);
   const card = (need: (typeof proposals)[number]) => <section key={need.id} className="card pipe-proposal"><b>{need.title}</b>
     <ProposalCard need={need} onDone={id => { keep(current, null); setBroken([]); setFresh(n => n + 1); void load().then(() => { if (id) setSelectedId(id); }); }} /></section>;
   const newOnes = proposals.filter(x => !(x.payload.proposal as PipelineProposal).base);

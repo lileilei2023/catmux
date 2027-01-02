@@ -19,6 +19,7 @@ import { RouteContext } from './routes/context.js';
 import { registerAttachmentRoutes } from './routes/attachments.js';
 import { registerDepartureRoutes } from './routes/departures.js';
 import { registerFileOpsRoutes } from './routes/file-ops.js';
+import { registerBatchRoutes } from './routes/batches.js';
 import { registerFlowRoutes } from './routes/flow.js';
 import { registerGitRoutes } from './routes/git.js';
 import { registerHealthRoutes } from './routes/health.js';
@@ -377,6 +378,7 @@ export async function createRelayApp(
   registerTaskRoutes(app, ctx);
   registerTrainRoutes(app, ctx);
   registerFlowRoutes(app, ctx);
+  registerBatchRoutes(app, ctx);
   registerDepartureRoutes(app, ctx);
   registerScheduleRoutes(app, ctx);
   registerRunRoutes(app, ctx);

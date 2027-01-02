@@ -53,6 +53,7 @@ import { hostExec, type HostExec } from '../runners/detached.js';
 import { shellQuoteRemotePath } from '../runners/remote/ssh-control.js';
 import { codexProblem, pollCodex, startCodex } from '../runners/codex-exec.js';
 import { laneUsage } from '../usage/items.js';
+import { Batches } from './batch.js';
 import { LANE_BLOCKS, TRAIN_BLOCKS } from './blocks/index.js';
 import { codexBuilds } from './blocks/codex.js';
 import type { CodexRunner, Outcome } from './blocks/types.js';
@@ -63,7 +64,7 @@ import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
 import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
-import { prepareLaneAgents } from './lane-agents.js';
+import { prepareAgentTypes, prepareLaneAgents } from './lane-agents.js';
 import { pollCarriers } from './newer-pipeline.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
 import { kickAfterQuota, quotaHold, waiveQuota } from './quota.js';
@@ -90,6 +91,8 @@ const REVIEW_GRACE_MS = 60_000;
 
 export type StopReason = 'confirm_departure' | 'lane_blocked' | 'release_failed' | 'release_unknown' | 'local_changes';
 
+type PinnedPipeline = Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'>;
+
 export interface FlowEngineOptions {
   hostExec?: (host: RemoteHost | null) => HostExec;
   /** Stands in for Codex in tests. */
@@ -100,6 +103,12 @@ export interface FlowEngineOptions {
   pollJobsMs?: number;
   offlineRetryMs?: number;
   offlineTellMs?: number;
+  /** How long a message may take to show in the chat's record before a person is asked. */
+  confirmMs?: number;
+  /** After a chat's turn, how long it may take to show the subagent it started. */
+  graceMs?: number;
+  /** How long a new subagent type takes to be noticed by an open chat; tests have no such chat. */
+  typeNoticeMs?: number;
   /** How often to check whether an existing execution has been removed. */
   pollExecutionsMs?: number;
 }
@@ -136,8 +145,13 @@ function withConfirm<P extends Pick<Pipeline, 'train'>>(p: P): P {
 
 export class FlowEngine {
   public readonly pollJobsMs: number;
+  public readonly confirmMs?: number;
+  public readonly graceMs?: number;
+  public readonly typeNoticeMs?: number;
   public readonly codex: CodexRunner;
   public stopped = false;
+  /** The steps before there are lanes, for pipelines that have any. */
+  public readonly batches: Batches;
 
   /** Finished lanes that are on their way in somebody else's pull request; found again after a restart. */
   readonly carried = new Map<string, CarriedBy>();
@@ -161,6 +175,8 @@ export class FlowEngine {
   private afterChange: Array<() => void> = [];
   /** Lanes whose turn ended with only part of their requirements reported. */
   public readonly partial = new Set<string>();
+  /** Repairs that were reported while their subagent was still at work. */
+  public readonly held = new Set<string>();
   /** Set while a person asked to check a lane by hand. */
   public readonly manual = new Set<string>();
   public readonly noRepair = new Set<string>();
@@ -174,6 +190,10 @@ export class FlowEngine {
     this.hostExecFor = options.hostExec ?? ((host) => hostExec(host, ctx.remoteSshOpts));
     this.codex = options.codex ?? { start: startCodex, poll: pollCodex, problem: codexProblem };
     this.pollJobsMs = options.pollJobsMs ?? 3_000;
+    this.confirmMs = options.confirmMs;
+    this.graceMs = options.graceMs;
+    this.typeNoticeMs = options.typeNoticeMs;
+    this.batches = new Batches(this);
   }
 
   get db() { return this.ctx.db; }
@@ -198,6 +218,7 @@ export class FlowEngine {
       if (task.status === 'boarded') for (const x of this.laneItems(task)) if (x.status === 'doing') this.setItem(x.id, { status: 'ready', train_id: task.train_id, note: null });
     }
     for (const train of this.db.listTrains()) if (!this.trainOver(train)) this.kickTrain(train.id);
+    this.batches.start();
     const branches = new Map<string, string>();
     this.recovering = this.recover(branches).catch(() => {});
     this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
@@ -519,9 +540,29 @@ export class FlowEngine {
     return train.express || asksAgain(this, train) ? withConfirm(own) : own;
   }
 
-  /** Exact model versions need a file on the executor first; the message says what to do without. */
-  async prepareModels(session: Session, exact: string[]): Promise<void> {
-    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact).catch(() => {});
+  /** Exact model versions need a file on the executor first. Throws with the reason when there is none to be had. */
+  async prepareModels(session: Session, exact: string[], rewrite = false): Promise<void> {
+    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact, this.typeNoticeMs, session.remote_host_id ?? '', rewrite);
+  }
+
+  /**
+   * Before a Claude CLI starts: its agents folder and the types its project is likely to ask for. A chat that
+   * began without the folder does not find a type that is written into it later, not right away.
+   */
+  async prepareTypes(session: Session): Promise<void> {
+    if ((session.agent_cli ?? 'claude') !== 'claude' || !this.ctx.getRunnerForSession(session)?.needsCli) return;
+    try {
+      const project = this.project(session.project_id);
+      const definition = this.store.definitions.chosen(project);
+      const lane = definition?.lane ?? this.store.pipelineFor(project).lane;
+      const exact = laneHelper(lane.find((x) => x.on && x.kind === 'develop'), project.config, session)?.exact;
+      const types = [...(exact ? [{ model: exact }] : []), ...this.batches.typesFor(definition?.plan ?? [], project, session)];
+      await prepareAgentTypes(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), types,
+        { host: session.remote_host_id ?? '', noticeMs: this.typeNoticeMs, ahead: true });
+    } catch (err) {
+      // Not needed yet: whoever needs one writes it then, and says why when that fails.
+      console.warn('[relay-server] subagent types:', errorText(err));
+    }
   }
 
   trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }
@@ -883,6 +924,12 @@ export class FlowEngine {
    * so they count as its report; the lane is still checked like any other. Without commits a person is asked.
    */
   async noticeQuiet(): Promise<void> {
+    for (const id of this.held) {
+      const task = this.db.getTask(id);
+      if (task && this.helperBusy(task)) continue;
+      this.held.delete(id);
+      if (task) void this.kickLane(id);
+    }
     const waiting = this.db.listTasks().filter((x) => {
       const chat = this.chatOf(x);
       return chat && x.block_index != null && LIVE.has(x.status) && this.blockOf(x)?.kind === 'develop' && !this.usesCodex(x)
@@ -904,6 +951,7 @@ export class FlowEngine {
   private async settleQuiet(task: Task, state: { since: number; head?: string; told?: boolean }): Promise<void> {
     const project = this.project(task.project_id); const o = this.git(project); const dir = task.worktree_path;
     const silent = this.laneItems(task).filter((x) => x.status !== 'blocked' && !x.verify);
+    const from = task.context?.repairFrom;
     if (dir) {
       const head = await revParse(dir, 'HEAD', o);
       const dirty = Boolean((await execGitOrThrow(dir, ['status', '--porcelain'], o)).trim());
@@ -912,7 +960,9 @@ export class FlowEngine {
         const history = await History.read(dir, [`${await laneBase(this, project, task)}..${head}`], o);
         const found = silent.map((item) => ({ item, commit: history.of(item.number).commit }));
         state.head = now;
-        if (!dirty && found.length && found.every((x) => x.commit)) {
+        // After a repair the commits from before prove nothing: something has to have come since.
+        const added = !from || Number((await execGit(dir, ['rev-list', '--count', `${from}..${head}`], o)).stdout.trim()) > 0;
+        if (!dirty && added && found.length && found.every((x) => x.commit)) {
           // Already in the main branch: the regular look at it closes them.
           if ((await onMain(this, project, head)).there) return;
           const chat = this.chatOf(this.db.getTask(task.id) ?? task);
@@ -935,6 +985,23 @@ export class FlowEngine {
       detail: `对话空闲了 ${Math.round(QUIET_ASK_MS / 60_000)} 分钟以上，这些需求没有回报：${silent.map((x) => `#${x.number}`).join('、')}。点「重试」让它接着做，或在需求详情里标记完成、放回需求池。`,
       worktreePath: task.worktree_path, branchName: task.branch_name,
     });
+  }
+
+  /** A subagent of this lane is at work, also one that was sent a message and took up its work again. */
+  helperBusy(task: Task): boolean {
+    return this.store.listRuns({ taskId: task.id, status: 'running' }).some((x) => x.kind === 'subagent');
+  }
+
+  /** A repair is on its way to the chat: remember what the worktree had before it. */
+  async markRepair(lanes: Task[]): Promise<void> {
+    for (const { id } of lanes) {
+      const task = this.db.getTask(id);
+      const box = this.store.outbox(id);
+      if (!task?.worktree_path || box?.kind !== 'text' || box.raw || this.blockOf(task)?.kind !== 'develop') continue;
+      const project = this.project(task.project_id);
+      const head = await revParse(task.worktree_path, 'HEAD', this.git(project)).catch(() => null);
+      if (head) this.setTask(id, { context: { ...(task.context ?? { remoteHostId: project.remote_host_id ?? null, cwd: project.cwd, agent: 'claude' }), repairFrom: head } });
+    }
   }
 
   /** What a train is waiting for the network with, if it is. */
@@ -1111,6 +1178,8 @@ done`, { timeoutMs: 5_000 });
   /** Back to the chat it came from; the fix is reported and checked like the first time. */
   sendBack(task: Task, text: string, strong = false): void {
     for (const x of this.laneItems(task)) if (x.verify) this.setItem(x.id, { verify: null });
+    // A new dispatch gets its own second try.
+    if (task.context?.typeRetry) this.setTask(task.id, { context: { ...task.context, typeRetry: undefined } });
     this.store.setOutbox(task.id, { kind: 'text', text, ...(strong ? { strong } : {}) });
     this.setTask(task.id, {
       status: 'repairing', retry_count: task.retry_count + 1,
@@ -1146,6 +1215,7 @@ done`, { timeoutMs: 5_000 });
     }
     if (this.cards({ taskId }).some((x) => x.payload.quota)) waiveQuota(this, this.project(task.project_id));
     this.settleCards({ taskId });
+    if (task.context?.typeRetry) this.setTask(taskId, { context: { ...task.context, typeRetry: undefined } });
     const items = this.laneItems(task).filter((x) => x.status !== 'done' && x.status !== 'ready');
     if (block.kind === 'develop') {
       const run = this.store.listRuns({ taskId, status: 'running' }).find((x) => x.block === 'develop');
@@ -1204,13 +1274,13 @@ done`, { timeoutMs: 5_000 });
     return session && !session.archived ? session : null;
   }
 
-  private developing(sessionId: string, paused = false): Task[] {
+  developing(sessionId: string, paused = false): Task[] {
     const session = this.db.getSession(sessionId);
     return session ? this.db.listTasks({ projectId: session.project_id }).filter((x) => x.session_id === sessionId &&
       (LIVE.has(x.status) || (paused && (x.status === 'interrupted' || x.status === 'frozen'))) && this.blockOf(x)?.kind === 'develop') : [];
   }
 
-  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string; agent?: LaneAgent; express?: boolean }): Task {
+  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string; agent?: LaneAgent; express?: boolean; pipeline?: PinnedPipeline }): Task {
     const { items } = input;
     const context: TaskContext = {
       sourceSessionId: session.id, remoteHostId: session.remote_host_id ?? null, cwd: session.cwd, agent: session.agent_cli ?? 'claude',
@@ -1225,7 +1295,7 @@ done`, { timeoutMs: 5_000 });
       status: input.blocked ? 'frozen' : 'ready',
     });
     const project = this.project(session.project_id);
-    this.store.pinPipeline('tasks', created.id, input.train ? this.trainPipeline(input.train) : this.store.pipelineFor(project));
+    this.store.pinPipeline('tasks', created.id, input.pipeline ?? (input.train ? this.trainPipeline(input.train) : this.store.pipelineFor(project)));
     const task = this.setTask(created.id, { session_id: session.id, batch_id: input.batch, lane_key: input.key, block_index: 0 });
     for (const x of items) this.setItem(x.id, { task_id: task.id, session_id: session.id, train_id: null, ...(input.blocked ? { status: 'blocked' as const } : { status: 'todo' as const, note: null }) });
     const linked = this.db.linkSessionTask(session.id, task.id);
@@ -1237,7 +1307,7 @@ done`, { timeoutMs: 5_000 });
    * Requirements split out of a message: record them, group them, start. What this chat has said before
    * and is not over is not recorded again: it is started when it still lies in the pool, else left alone.
    */
-  register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[]; known: Item[] } {
+  register(session: Session, planned: PlannedItem[], from: { pipeline?: PinnedPipeline; detail?: string } = {}): { items: Item[]; tasks: Task[]; known: Item[] } {
     const { fresh, known } = splitKnown(planned, this.store.listItems({ sessionId: session.id }));
     const made = fresh.map((x) => {
       const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id, source: 'chat' });
@@ -1246,19 +1316,20 @@ done`, { timeoutMs: 5_000 });
     });
     const start = [...known.filter((x) => inPool(this, x.item)), ...made];
     return {
-      items: start.map((x) => x.item), tasks: start.length ? this.startItems(session, start) : [],
+      items: start.map((x) => x.item), tasks: start.length ? this.startItems(session, start, from) : [],
       known: known.filter((x) => !start.includes(x)).map((x) => x.item),
     };
   }
 
-  startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string; express?: boolean } = {}): Task[] {
+  startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string; express?: boolean; pipeline?: PinnedPipeline } = {}): Task[] {
     const project = this.project(session.project_id);
     const max = Math.max(1, project.config.maxLanes ?? DEFAULT_MAX_LANES);
-    const current = this.developing(session.id);
+    // Lanes with a pipeline of their own are not mixed into lanes that walk another one.
+    const current = more.pipeline ? [] : this.developing(session.id);
     const room = max - current.length;
     const batch = randomUUID().slice(0, 8);
     const tasks: Task[] = [];
-    const usual: LaneAgent = this.store.pipelineFor(project).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
+    const usual: LaneAgent = (more.pipeline ?? this.store.pipelineFor(project)).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
     // Naming the usual builder says nothing new.
     const plans = entries.map(({ planned: { agent, ...x }, item }) => ({ item, planned: agent && agent !== usual ? { ...x, agent } : x }));
     for (const lane of planLanes(plans.map((x) => x.planned), Math.max(1, room))) {
@@ -1315,6 +1386,27 @@ done`, { timeoutMs: 5_000 });
     return Boolean(last) && Date.now() - last!.created_at >= SILENT_MS;
   }
 
+  /** Why this chat cannot be given a Claude step right now; null when it can. */
+  chatBlocker(session: Session, claude = true): string | null {
+    if (session.archived) return '源对话已归档，取消归档后接着做';
+    if (claude && (session.agent_cli ?? 'claude') !== 'claude') return `源对话是 ${session.agent_cli === 'agy' ? 'Antigravity' : session.agent_cli === 'codex' ? 'Codex' : '自定义命令'}，开不了 Claude 的子代理`;
+    if (claude && session.runner_mode !== 'native') return '只有终端里的 Claude 对话能开只读子代理';
+    if (['interrupted', 'error', 'done'].includes(session.status)) return '源对话中断了，在对话里继续它以后接着做';
+    if (!this.idle(session)) return session.status === 'needs_you' ? '源对话在等你回答' : '源对话正在忙，等它空下来';
+    const held = quotaHold(this, this.project(session.project_id), session.agent_cli ?? 'claude');
+    return held ? held.text : null;
+  }
+
+  /** One message at a time per chat, and only into one that is free. */
+  async handOver(sessionId: string, send: (session: Session) => Promise<void>, claude = true): Promise<void> {
+    await this.serial(`chat ${sessionId}`, async () => {
+      const session = this.db.getSession(sessionId);
+      if (this.stopped || !session || this.chatBlocker(session, claude)) return;
+      this.justSent.set(sessionId, Date.now());
+      await send(session);
+    });
+  }
+
   /** Text for lanes that have something to say, in one message. */
   compose(lanes: Task[]): string {
     const boxes = lanes.map((task) => ({ task, box: this.store.outbox(task.id)! }));
@@ -1324,6 +1416,7 @@ done`, { timeoutMs: 5_000 });
     });
     return [...boxes.flatMap((x) => {
       if (x.box.kind !== 'text') return [];
+      if (x.box.raw) return [x.box.text];
       const helper = this.blockOf(x.task)?.kind === 'develop' ? this.helperOf(x.task) : null;
       return [helper ? viaHelper({ key: x.task.lane_key ?? 'A' }, helper, x.box.strong === true, x.box.text) : x.box.text];
     }), ...(briefs.length ? [buildLanesPrompt(briefs)] : [])].join('\n\n');
@@ -1373,7 +1466,9 @@ done`, { timeoutMs: 5_000 });
       const still = () => lanes.filter((x) => { const now = this.db.getTask(x.id); return now?.session_id === sessionId && LIVE.has(now.status); });
       try {
         const exact = lanes.flatMap((x) => this.helperOf(x)?.exact ?? []);
-        await this.prepareModels(session, exact);
+        const again = lanes.some((x) => { const box = this.store.outbox(x.id); return box?.kind === 'text' && box.raw; });
+        await this.prepareModels(session, exact, again);
+        await this.markRepair(lanes);
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {
         this.justSent.delete(sessionId);
@@ -1466,6 +1561,7 @@ done`, { timeoutMs: 5_000 });
       void this.kickLane(task.id);
     }
     void this.flush(sessionId);
+    this.batches.turnEnded(sessionId);
     this.missingReviews(sessionId);
   }
 

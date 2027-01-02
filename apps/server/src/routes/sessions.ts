@@ -500,6 +500,10 @@ function flowMode(value: unknown): FlowMode | undefined {
 }
 
 export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): void {
+  /** The person's message still goes; the chat is told not to make do with another type. */
+  const discussModels = (session: Session, exact: string | undefined) => ctx.engine.prepareModels(session, exact ? [exact] : [])
+    .catch((err) => ctx.engine.note(session.id, err instanceof Error ? err.message : String(err), 'warn'));
+
   app.get<{ Params: { id: string; name: string } }>('/api/sessions/:id/transcript-media/:name', async (req, reply) => {
     const { id, name } = req.params;
     const media = ctx.db.getSession(id) && imageFile(ctx.db.dbPath, id, name);
@@ -728,13 +732,14 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
+        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}), ...(out.research ? { research: true } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
       ctx.observeMediaPaths(session, userEvent.payload);
     }
 
-    await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
+    await discussModels(session, out.discuss?.helper?.exact);
+    await ctx.engine.prepareTypes(session);
     const callbacks = ctx.createRunnerCallbacks(session);
     let claudeSessionId: string;
     try {
@@ -1424,13 +1429,13 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
+        payload: { text, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}), ...(out.research ? { research: true } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
 
       await ctx.beginTurnFiles(session);
       ctx.observeMediaPaths(session, userEvent.payload);
-      await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
+      await discussModels(session, out.discuss?.helper?.exact);
       await runner.sendMessage(session.id, out.text);
       ctx.commandWatch.sent(session.id, text);
       return reply.code(200).send({ ok: true, event: userEvent });

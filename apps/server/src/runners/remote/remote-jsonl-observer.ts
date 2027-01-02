@@ -89,8 +89,8 @@ export class RemoteJsonlObserver {
   private remainderBuf: Buffer = Buffer.alloc(0);
 
   private pollTimer: NodeJS.Timeout | null = null;
-  private reading = false;
-  private pendingRead = false;
+  private reading: Promise<void> | null = null;
+  private following: Promise<void> | null = null;
   private errorCount = 0;
 
   private readonly parser: ClaudeTranscriptParser;
@@ -169,21 +169,22 @@ export class RemoteJsonlObserver {
     }
   }
 
-  async pollNow(): Promise<void> {
-    if (this.stopped) return;
-    if (this.reading) {
-      this.pendingRead = true;
-      return;
+  /**
+   * Reads what is new. Asked during a read, it reads once more after it, and
+   * returns then: whoever stops the observer next has lost nothing. One more
+   * only, so that reads slower than the polling do not keep it waiting for ever.
+   */
+  pollNow(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (!this.reading) {
+      this.reading = this.readRemoteBytes().finally(() => { this.reading = null; });
+      return this.reading;
     }
-    this.reading = true;
-    try {
-      do {
-        this.pendingRead = false;
-        await this.readRemoteBytes();
-      } while (this.pendingRead && !this.stopped);
-    } finally {
-      this.reading = false;
-    }
+    this.following ??= this.reading.catch(() => {}).then(() => {
+      this.following = null;
+      return this.pollNow();
+    });
+    return this.following;
   }
 
   private async readRemoteBytes(): Promise<void> {

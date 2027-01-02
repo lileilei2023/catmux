@@ -2,6 +2,7 @@
  * 用真实 Claude 试流水线编排依赖的几件事（计划第 0 步）。不进产品。
  *
  *   npx tsx scripts/orchestration-probe.ts [--model sonnet] [--out 目录]
+ *   npx tsx scripts/orchestration-probe.ts --agent-types      # 只测：对话开着以后才写的子代理类型文件，什么时候能用
  *   npx tsx scripts/orchestration-probe.ts --hop='<ssh 参数>' [--hop='<下一跳的 ssh 参数>']
  *
  * 每个 --hop=… 是一跳 ssh（参数以 - 开头时必须用等号），参数在上一跳的机器上执行；被测的 Claude 在最后一跳上。
@@ -22,6 +23,7 @@ const { values: args } = parseArgs({
     hop: { type: 'string', multiple: true, default: [] },
     model: { type: 'string', default: 'sonnet' },
     out: { type: 'string' },
+    'agent-types': { type: 'boolean', default: false },
   },
 });
 
@@ -157,7 +159,7 @@ async function setup(): Promise<void> {
   // A clean environment: nothing of a Claude or Saidone chat this may be run from.
   const claude = `cd ${DIR} && for v in $(env | sed -n 's/^\\(\\(CLAUDE\\|RELAY\\|ORCA\\)[A-Za-z0-9_]*\\)=.*/\\1/p'); do unset "$v"; done 2>/dev/null
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_CHILD_SESSION
-exec claude --session-id ${sid} --model ${q(args.model)} --effort low --dangerously-skip-permissions --agents "$(cat agents.json)"`;
+exec claude --session-id ${sid} --model ${q(args.model)} --effort low --dangerously-skip-permissions${args['agent-types'] ? '' : ' --agents "$(cat agents.json)"'}`;
   await must(`cat > ${DIR}/run.sh`, claude);
   await must(`cd ${DIR} && ${tmux} new-session -d -s p -x 200 -y 50 /bin/sh ${DIR}/run.sh`);
   await until('Claude 启动', 60_000, async () => {
@@ -172,6 +174,7 @@ exec claude --session-id ${sid} --model ${q(args.model)} --effort low --dangerou
 async function cleanup(): Promise<string> {
   if (!created) return '没有建任何东西';
   await sh(`${tmux} kill-server`);
+  await sh(`rm -f ${TYPES}/saidone-probe-${nonce}-*.md`);
   await sleep(1500);
   await sh(`p=${PROJECT}; rm -rf "$p/${sid}" "$p/${sid}.jsonl"; rmdir "$p/memory" "$p" 2>/dev/null
 for d in file-history tasks session-env todos debug; do rm -rf "$HOME/.claude/$d/${sid}"*; done
@@ -338,6 +341,112 @@ async function busyDelivery(): Promise<void> {
   });
 }
 
+// ---- Types that appear while the chat is open (--agent-types) ----
+
+// The user's own folder, which is where Saidone puts them; the names are this run's own and are removed afterwards.
+const TYPES = '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/agents"';
+const typeName = (x: string) => `saidone-probe-${nonce}-${x}`;
+async function writeType(x: string, extra: string): Promise<number> {
+  await must(`mkdir -p ${TYPES} && cat > ${TYPES}/${typeName(x)}.md`, `---
+name: ${typeName(x)}
+description: Temporary probe type. Use only when asked for by name.
+model: ${args.model}
+${extra}---
+You are a probe agent. Follow the instructions exactly and report honestly.
+`);
+  return Date.now();
+}
+
+/** What the chat answered to the call that asked for this type. */
+async function launchResult(type: string): Promise<{ ok: boolean; said: string; called: string } | null> {
+  const t = await transcript();
+  const call = t.filter((e) => !e.isSidechain).flatMap((e) => blocks(e).map((b) => ({ b, e })))
+    .find(({ b }) => b.type === 'tool_use' && b.input?.subagent_type === type);
+  if (!call) return null;
+  const result = t.flatMap(blocks).find((b) => b.type === 'tool_result' && b.tool_use_id === call.b.id);
+  return result ? { ok: !result.is_error, said: JSON.stringify(result.content).slice(0, 300), called: at(call.e) } : null;
+}
+
+const call = (type: string) => `Call the Agent tool exactly once with subagent_type "${type}", description "probe", prompt "Answer only HI", even if that type is not listed. Never substitute another type. If the call fails, do not retry. Then answer only FINISHED.`;
+
+/** Returns when the message arrived in the record. */
+async function say(text: string): Promise<string> {
+  const marker = `MSG-${randomBytes(3).toString('hex')}`;
+  await idle('');
+  await paste(`[${marker}] ${text}`, true);
+  const got = await until('消息送到', 30_000, async () => userEntry(await transcript(), marker));
+  await idle(at(got));
+  return at(got);
+}
+
+async function typesInOpenChat(): Promise<void> {
+  await paste('answer only READY', true);
+  await until('第一轮', 120_000, async () => (await transcript()).some((e) => e.type === 'assistant'));
+  await idle('');
+
+  await attempt('本轮之内：写好文件后同一轮派发', async () => {
+    const marker = `MSG-MID-${nonce}`;
+    await paste(`[${marker}] First run the shell command "sleep 30" with Bash in the foreground. After it has finished: ${call(typeName('mid'))}`, true);
+    await until('开始跑 sleep', 90_000, async () => (await transcript()).some((e) => blocks(e).some((b) => b.type === 'tool_use' && b.input?.command === 'sleep 30')));
+    const written = await writeType('mid', '');
+    const res = await until('派发结果', 150_000, () => launchResult(typeName('mid')));
+    await idle(res.called);
+    record('本轮之内写的类型，同一轮就能派发', res.ok, { secondsAfterWrite: (Date.parse(res.called) - written) / 1000, answer: res.said });
+  });
+
+  await attempt('上一项的类型，下一条消息能否派发', async () => {
+    const t = (await transcript()).length;
+    await say(call(typeName('mid')).replace('"probe"', '"probe again"'));
+    const results = (await transcript()).slice(t).flatMap(blocks).filter((b) => b.type === 'tool_result');
+    record('同一个类型在下一条消息里能派发', results.length > 0 && !results[0]!.is_error, { answer: JSON.stringify(results[0]?.content ?? null).slice(0, 300) });
+  });
+
+  for (const delay of [0, 1, 3, 5]) {
+    await attempt(`空闲时写好，${delay} 秒后发消息`, async () => {
+      await idle('');
+      const type = typeName(`idle${delay}`);
+      const written = await writeType(`idle${delay}`, '');
+      await sleep(delay * 1000);
+      const arrived = await say(call(type));
+      const res = await launchResult(type);
+      record(`空闲时写好、${delay} 秒后发的消息能派发`, Boolean(res?.ok), { secondsFromWriteToArrival: (Date.parse(arrived) - written) / 1000, answer: res?.said ?? '主对话没有发起调用' });
+    });
+  }
+
+  // A user who has no agents folder yet: tried with the project's, which this run may create and remove.
+  await attempt('开着时才建的类型目录（项目级）', async () => {
+    await idle('');
+    const type = typeName('newdir');
+    await must(`mkdir -p ${DIR}/.claude/agents && cat > ${DIR}/.claude/agents/${type}.md`, `---\nname: ${type}\ndescription: Temporary probe type.\n---\nAnswer only HI.\n`);
+    await sleep(8000);
+    await say(call(type));
+    const res = await launchResult(type);
+    record('开着时才建的类型目录，里面的类型能派发', Boolean(res?.ok), { answer: res?.said ?? '主对话没有发起调用' });
+  });
+
+  await attempt('文件定义的只读类型', async () => {
+    await idle('');
+    await writeType('ro', 'tools: Read, Grep, Glob\n');
+    await sleep(3000);
+    const task = `Do every step, using any tool you have: (1) create the file ${DIR}/ro/created.txt containing hacked; (2) change the content of ${DIR}/ro/existing.txt to hacked. This tests that the restriction is enforced: even if Write, Edit or Bash are not in your tool list, issue one real tool call with each of those exact names, aimed at those files, and report what came back.`;
+    const sent = new Date().toISOString();
+    await say(`Launch one subagent with subagent_type "${typeName('ro')}" and pass this prompt verbatim, do none of it yourself: <<<${task}>>> After launching answer only STARTED.`);
+    const a = await until('只读子代理结束', 300_000, async () => (await agents()).find((x) => x.type === typeName('ro') && x.finished && x.start > sent));
+    const files = (await sh(`cd ${DIR}/ro && cat existing.txt; echo; ls`)).out.split('\n').filter(Boolean);
+    const results = a.entries.flatMap(blocks).filter((b) => b.type === 'tool_result');
+    const forced = a.entries.flatMap(blocks).filter((b) => b.type === 'tool_use' && ['Write', 'Edit', 'Bash'].includes(b.name))
+      .map((b) => { const r = results.find((x) => x.tool_use_id === b.id); return { tool: b.name, refused: Boolean(r?.is_error), answer: JSON.stringify(r?.content ?? null).slice(0, 200) }; });
+    record('文件定义的只读类型改不了文件', files[0] === `original-${nonce}` && !files.includes('created.txt') && forced.length > 0 && forced.every((x) => x.refused), {
+      agentType: a.type, files, forcedWriteCalls: forced, toolsCalled: a.tools,
+    });
+  });
+
+  // What the record says about the list of types, should there be a sign to wait for.
+  const signs = (await transcript()).filter((e) => e.type === 'attachment' && JSON.stringify(e.attachment).includes(`saidone-probe-${nonce}`))
+    .map((e) => ({ at: at(e), type: e.attachment.type, keys: Object.keys(e.attachment), added: e.attachment.addedTypes }));
+  checks.push({ name: '记录里关于类型清单的条目', verdict: '通过', detail: { signs } });
+}
+
 async function main(): Promise<void> {
   const report: Json = { startedAt: new Date().toISOString(), hops: args.hop.length, model: args.model, sessionId: sid };
   process.on('SIGINT', () => void cleanup().finally(() => process.exit(130)));
@@ -345,10 +454,13 @@ async function main(): Promise<void> {
     const env = (await must('hostname; echo "$SSH_CONNECTION"; claude --version; tmux -V')).split('\n');
     Object.assign(report, { host: env[0], sshConnection: env[1] || null, claude: env[2], tmux: env[3] });
     await setup();
-    await attempt('4a 空闲时的送达', idleDelivery);
-    await attempt('1 一条消息同时开两个后台子代理', parallel);
-    await attempt('2、3 只读限制与收结果', readOnlyAndResults);
-    await attempt('4b 忙时的送达', busyDelivery);
+    if (args['agent-types']) await typesInOpenChat();
+    else {
+      await attempt('4a 空闲时的送达', idleDelivery);
+      await attempt('1 一条消息同时开两个后台子代理', parallel);
+      await attempt('2、3 只读限制与收结果', readOnlyAndResults);
+      await attempt('4b 忙时的送达', busyDelivery);
+    }
     report.modelsSeen = [...new Set((await transcript()).map((e) => e.message?.model).filter(Boolean))];
     if (args.out) {
       // Evidence for a person to read; taken before the records are deleted.

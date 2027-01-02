@@ -1,6 +1,7 @@
 import { TerminalScreen } from './terminal-screen.js';
 import { fileReferences, mediaKind, messageKey, splitAttachments, stripFlowNote } from '@relay/shared';
 import { ConversationFlow } from '../scheduler/flow.js';
+import { typeRefused } from '../scheduler/type-retry.js';
 import type {
   AgentCli,
   EffortLevel,
@@ -305,6 +306,7 @@ export class RouteContext {
     const start = async () => {
       this.clearTerminalBuffer(session.id);
       const relayOut = await this.outputFiles.root(session, true);
+      await this.engine.prepareTypes(session);
       const { claudeSessionId } = await runner.start({ ...this.startInput(session, remoteHost), relayOut }, this.createRunnerCallbacks(session));
       this.markSessionActive(session.id);
       if (claudeSessionId && claudeSessionId !== session.claude_session_id) {
@@ -753,6 +755,7 @@ export class RouteContext {
         // A slash command such as /compact ends with its output and without a Stop hook.
         if (session.runner_mode === 'native' && this.commandEnded(sessionId, saved)) callbacks.onStatus('idle', 'command_done');
         this.subagents.observe(sessionId, saved);
+        typeRefused(this.engine, sessionId, saved);
         if (event.kind === 'assistant' && typeof event.payload.text === 'string') {
           void registerReplyFiles(this, session, event.payload.text).catch(() => {});
         }

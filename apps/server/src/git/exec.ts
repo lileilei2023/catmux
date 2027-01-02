@@ -25,6 +25,8 @@ const STRIPPED_ENV_KEYS = new Set([
  */
 const FORCED_NON_INTERACTIVE_ENV: Record<string, string> = {
   GIT_TERMINAL_PROMPT: '0',
+  // A status read in the background must not hold the index just when the agent in that worktree commits.
+  GIT_OPTIONAL_LOCKS: '0',
   GH_PROMPT_DISABLED: '1',
   GH_NO_UPDATE_NOTIFIER: '1',
   NO_COLOR: '1',
