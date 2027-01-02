@@ -9,7 +9,7 @@
     "test": "npm run relay:test",
     "relay:build": "tsc -b && npm --workspace=@relay/web run build",
     "relay:typecheck": "tsc -b",
-    "relay:test": "npm --workspace=@relay/web run test && npm --workspace=@relay/server run test",
+    "relay:test": "npm --workspace=@relay/shared run build && npm --workspace=@relay/web run test && npm --workspace=@relay/server run test",
     "relay:probe": "tsx scripts/p0-probe.ts",
     "relay:dev:server": "npm --workspace=@relay/server run dev",
     "relay:dev:web": "npm --workspace=@relay/web run dev",
