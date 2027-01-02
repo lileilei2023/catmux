@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RunnerCallbacks } from '@relay/shared';
 import { PromptQueue } from '../runners/prompt-queue.js';
 import type { PtyProcess } from '../runners/native/pty-process.js';
+import { CliLink, memoryOutbox } from '../runners/tmux.js';
 
 const INPUT_LINE = '────────\r\n❯\u00a0Try "fix lint errors"';
 
@@ -43,4 +44,29 @@ it('submits queued messages one at a time and drops them on abort', () => {
   vi.advanceTimersByTime(1000);
   expect(t.writes).toEqual(['a', '\r', 'b']);
   expect(t.events).toEqual([]);
+});
+
+it('stays closed when tmux says it is attached only after Saidone let go', async () => {
+  vi.useRealTimers();
+  let data = (_chunk: string) => {};
+  const pty = { exited: false, onData: (f: typeof data) => { data = f; }, onExit: () => {}, resize: () => {}, kill: async () => {} } as unknown as PtyProcess;
+  let closed = false;
+  const reads: boolean[] = [];
+  const box = memoryOutbox();
+  const connected = vi.fn();
+  const exec = vi.fn(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+  const link = new CliLink({
+    sessionId: 's', agentCli: 'claude', tmux: { socket: 'none', stateDir: '/nowhere' }, exec, open: () => pty,
+    // The database behind it is closed by then.
+    callbacks: { outbox: { ...box, list: () => { reads.push(closed); return box.list(); } } } as unknown as RunnerCallbacks,
+    interruptDirect: () => {}, onConnected: connected, onEnd: () => {},
+  });
+  link.start({ cwd: '/', command: 'x' }, 'hi');
+  await link.detach();
+  closed = true;
+  data('\x1b]7717;tmux\x07');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(reads).not.toContain(true);
+  expect(exec).not.toHaveBeenCalled();
+  expect(connected).not.toHaveBeenCalled();
 });

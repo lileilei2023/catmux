@@ -237,6 +237,37 @@ export class DefinitionStore {
     return { ...rest, content: JSON.parse(String(content_json)) } as unknown as Batch;
   }
 
+  /** Newest last. Asking must not make the tables in a database where none of this is used. */
+  listBatches(match: { projectId?: string; sessionId?: string; open?: boolean } = {}): Batch[] {
+    if (!this.used()) return [];
+    const where = ['1 = 1']; const args: SQLInputValue[] = [];
+    if (match.projectId) { where.push('project_id = ?'); args.push(match.projectId); }
+    if (match.sessionId) { where.push('session_id = ?'); args.push(match.sessionId); }
+    if (match.open) where.push("status IN ('running', 'waiting')");
+    return this.rows<{ id: string }>(`SELECT id FROM batches WHERE ${where.join(' AND ')} ORDER BY created_at, rowid`, args).map((x) => this.getBatch(x.id)!);
+  }
+
+  setBatch(id: string, status: Batch['status']): void {
+    this.run('UPDATE batches SET status = ?, updated_at = ? WHERE id = ?', status, Date.now(), id);
+  }
+
+  /** On its way: sent to a chat, or a job that was started. */
+  beginAttempt(id: string): void {
+    this.run("UPDATE attempts SET status = 'running', started_at = ?, ended_at = NULL WHERE id = ?", Date.now(), id);
+  }
+
+  listOutputs(attemptId: string): StepOutput[] {
+    return this.rows('SELECT * FROM outputs WHERE attempt_id = ? ORDER BY created_at, rowid', [attemptId]);
+  }
+
+  listReceipts(attemptId: string): Receipt[] {
+    return this.rows('SELECT * FROM receipts WHERE attempt_id = ? ORDER BY created_at, rowid', [attemptId]);
+  }
+
+  private used(): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'definitions'").get());
+  }
+
   /** Writing the same try twice keeps the first; `created` says which it was. */
   addAttempt(a: Pick<Attempt, 'batch_id' | 'step_id' | 'attempt'> & Partial<Pick<Attempt, 'agent' | 'status'>>): { attempt: Attempt; created: boolean } {
     const added = this.prepare(`INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
@@ -269,7 +300,7 @@ export class DefinitionStore {
 
   deleteProject(projectId: string): void {
     // Nothing to remove, and no reason to make the tables for it.
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'definitions'").get()) return;
+    if (!this.used()) return;
     const batches = 'SELECT id FROM batches WHERE project_id = ?';
     const attempts = `SELECT id FROM attempts WHERE batch_id IN (${batches})`;
     this.run(`DELETE FROM receipts WHERE attempt_id IN (${attempts})`, projectId);

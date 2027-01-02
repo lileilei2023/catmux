@@ -22,6 +22,10 @@ const isFamily = (x: unknown): x is LaneModel => (LANE_MODELS as readonly unknow
 export const isLaneModel = (x: unknown): x is LaneModelChoice => x === 'same' || isFamily(x) || (typeof x === 'string' && x.length <= 80 && /^claude-[a-z0-9][a-z0-9.-]*(\[1m\])?$/.test(x));
 /** The subagent type that runs on exactly this model; the executor gets a file for it. */
 export const laneAgentName = (exact: string): string => `saidone-${exact.replace(/[^a-z0-9]+/g, '-').replace(/-$/, '')}`;
+/** Only these: a helper that has them cannot change a file, however the chat itself is allowed to. */
+export const READ_ONLY_TOOLS = ['Read', 'Grep', 'Glob'] as const;
+/** Without a version it runs on the chat's own model. Never the name of a type that may write. */
+export const readOnlyAgentName = (exact?: string): string => (exact ? `${laneAgentName(exact)}-readonly` : 'saidone-readonly');
 const fullName = (model: string): string => AGENT_MODEL_CATALOG.find((m) => m.agent === 'claude' && m.id === model)?.fullId ?? model;
 export const isLaneEffort = (x: unknown): x is LaneEffort => (LANE_EFFORTS as readonly unknown[]).includes(x);
 

@@ -569,6 +569,7 @@ export class CliLink {
   }
 
   private onMark(value: string): void {
+    if (this.done) return; // Said after Saidone let go; the database may be closed by now.
     if (value === 'direct') {
       this.goDirect();
       this.notice('warn', 'cli_not_persistent', '执行机上没有可用的 tmux：断线或 Saidone 重启会中止这个对话。装好 tmux 后，重新打开的对话不再受影响。');

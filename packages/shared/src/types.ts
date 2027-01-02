@@ -520,6 +520,10 @@ export interface TaskContext {
   builder?: 'claude' | 'codex';
   /** P00: a train of its own, which leaves by itself once its checks have passed. */
   express?: boolean;
+  /** Sent back for repair: the worktree's head when that went out. Only what comes after it is the repair. */
+  repairFrom?: string;
+  /** A subagent type the chat did not know, asked for once more: the type, and the calls that were refused. */
+  typeRetry?: { type: string; calls: string[] };
   /** For a chat that goes on with somebody else's lane: what is there already. */
   handover?: string;
   /** Commits for these requirements that an earlier lane left on its branch. */

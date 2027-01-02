@@ -69,9 +69,9 @@ async function setup(config = {}) {
     done: async () => { await handle.close(); rmSync(cwd, { recursive: true, force: true }); } };
 }
 
-// The message comes once the lane's worktree is made, with several git processes. vi.waitFor gives 1 s by
+// Each step takes several git processes, such as making the lane's worktree. vi.waitFor gives 1 s by
 // default; with the whole suite running this wait alone measured 0.6 s, and more on a busier machine.
-const LANE_MADE = { timeout: 10_000 };
+const STEP = { timeout: 10_000 };
 
 it('splits a dictated message, builds in the same chat and boards once every item is verified', async () => {
   const t = await setup();
@@ -83,7 +83,7 @@ it('splits a dictated message, builds in the same chat and boards once every ite
     expect(users()[0].payload).toEqual({ text: '改颜色，再加个文件栏', flow: 'auto' });
 
     t.runner.say(plan('改颜色', '加文件栏'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), STEP);
     const running = t.task();
     expect(running).toMatchObject({ status: 'running', session_id: session.id, title: '改颜色 等 2 项' });
     expect(t.handle.db.listSessions({ projectId: t.project.id })).toHaveLength(1);
@@ -101,13 +101,13 @@ it('splits a dictated message, builds in the same chat and boards once every ite
 
     // An item without evidence, or left out, is asked for once more.
     t.runner.say(report({ id: 1, status: 'done', verify: '看过页面' }, { id: 2, status: 'done', verify: '' }));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3), STEP);
     expect(t.runner.sent[2]).toContain('#2 加文件栏');
     expect(t.task().status).toBe('repairing');
 
     t.runner.say(report({ id: 1, status: 'done', verify: '看过页面' }, { id: 2, status: 'done', verify: 'npm test 通过' }));
-    await vi.waitFor(() => expect(t.task().status).toBe('boarded'));
-    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'));
+    await vi.waitFor(() => expect(t.task().status).toBe('boarded'), STEP);
+    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'), STEP);
     // The gate had no commands to run; the message must not claim it did.
     expect(t.notes(session.id).at(-1)).toContain('未配置检查命令');
     const train = t.handle.db.listTrains(t.project.id)[0];
@@ -126,9 +126,9 @@ it('splits a dictated message, builds in the same chat and boards once every ite
     await t.post(`/api/sessions/${session.id}/messages`, { text: '再加一个', flow: 'auto' });
     expect(t.runner.sent.at(-1)).toBe('再加一个');
     t.runner.say(plan('再加一个'));
-    await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(2));
-    await vi.waitFor(() => expect(t.handle.db.getSession(session.id)!.task_id).not.toBe(running.id));
-    await vi.waitFor(() => expect(t.runner.sent.at(-1)).toContain('工作树：'));
+    await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(2), STEP);
+    await vi.waitFor(() => expect(t.handle.db.getSession(session.id)!.task_id).not.toBe(running.id), STEP);
+    await vi.waitFor(() => expect(t.runner.sent.at(-1)).toContain('工作树：'), STEP);
     const next = t.handle.db.getTask(t.handle.db.getSession(session.id)!.task_id!)!;
     expect(next.train_id).toBe(train.id);
     expect(next.id).not.toBe(running.id);
@@ -140,16 +140,16 @@ it('sends one gate failure back to the chat, then freezes', async () => {
   try {
     const session = await t.chat('改一下', 'train');
     t.runner.say(plan('改一下'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), STEP);
     writeFileSync(join(t.task().worktree_path!, 'x.txt'), 'x\n');
     const finished = report({ id: 1, status: 'done', verify: '跑过' });
     t.runner.say(finished);
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3), STEP);
     expect(t.task().status).toBe('repairing');
     expect(t.runner.sent[2]).toContain('relay-report');
     t.runner.say(finished);
-    await vi.waitFor(() => expect(t.task().status).toBe('frozen'));
-    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('停下了'));
+    await vi.waitFor(() => expect(t.task().status).toBe('frozen'), STEP);
+    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('停下了'), STEP);
     expect(existsSync(t.task().worktree_path!)).toBe(true);
     expect(t.runner.sent).toHaveLength(3);
   } finally { await t.done(); }
@@ -160,20 +160,20 @@ it('refuses a hand check of an empty worktree, and takes work of one lane into a
   try {
     const session = await t.chat('一');
     t.runner.say(plan('一'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), STEP);
     t.runner.say('还在看');
     expect((await t.post(`/api/tasks/${t.task().id}/verify`)).json().code).toBe('EMPTY_CANDIDATE');
     expect(t.task().status).toBe('running');
 
     // Said while the lane is still being built: it joins that lane.
     t.runner.say(plan('二'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(3), STEP);
     expect(t.runner.sent[2]).toContain('#2 二');
     expect(t.runner.sent[2]).not.toContain('#1 一');
     expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1);
     writeFileSync(join(t.task().worktree_path!, 'x.txt'), 'x\n');
     t.runner.say(report({ id: 1, status: 'done', verify: '跑过' }, { id: 2, status: 'done', verify: '跑过' }));
-    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'));
+    await vi.waitFor(() => expect(t.notes(session.id).at(-1)).toContain('已上车'), STEP);
   } finally { await t.done(); }
 }, 20000);
 
@@ -216,7 +216,7 @@ it('tells Claude what each way of handling a message means', async () => {
     expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(0);
     await send('做吧', 'train');
     t.runner.say(plan('改颜色'));
-    await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1));
+    await vi.waitFor(() => expect(t.handle.db.listTasks({ projectId: t.project.id })).toHaveLength(1), STEP);
   } finally { await t.done(); }
 }, 20000);
 

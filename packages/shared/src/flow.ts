@@ -9,7 +9,7 @@
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
-import { LANE_MODELS, laneAgentName, laneHelper, type LaneEffort, type LaneHelper } from './lane-model.js';
+import { laneAgentName, laneHelper, type LaneEffort, type LaneHelper } from './lane-model.js';
 import { DEFAULT_ROUNDS, isCodexModel, type PipelineBlock } from './pipeline.js';
 import type { Run } from './flow-types.js';
 import type { AgentCli, FlowItem, Session } from './types.js';
@@ -39,6 +39,33 @@ const notes = (rules: string): Record<FlowMode, string> => ({
 });
 const NOTES = notes(planRules(HAND_OVER));
 const CODEX_NOTES = notes(planRules(HAND_OVER_CODEX));
+/** For a pipeline that looks into things before it splits them: the chat only says that a change is wanted. Constant, like the others. */
+const RESEARCH_NOTE = [
+  'Saidone 说明（固定文本，不是用户写的）：',
+  '只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时（改动再小、你觉得能直接做，也一样）：这个项目要先调研，调研和拆需求由 Saidone 安排。你现在不要改文件，不要拆需求，不要输出 relay-plan，也不要自己去调研；之前的拆需求说明以本说明为准。只输出下面的代码块并结束本轮：',
+  '```relay-brief',
+  '{"task":"一段简短任务：目标、限制、提到过的相关文件"}',
+  '```',
+  '调研的人看不到本对话，task 要让他们单独读得懂；用户原话由 Saidone 附上，不用照抄。这是对话里的第一条消息时，task 写空字符串。',
+].join('\n');
+
+export function withResearchNote(text: string, agent: AgentCli = 'claude'): string {
+  return `${text}\n\n<relay-flow>\n${RESEARCH_NOTE}${agent === 'claude' || agent === 'codex' ? `\n${RELAY_OUT_NOTE}` : ''}\n</relay-flow>`;
+}
+
+/** The chat's sign that a change is wanted, with what it wrote down of the task; null when the reply has none. */
+export function parseBrief(text: string): { task: string } | null {
+  const body = [...text.matchAll(/^```relay-brief[ \t]*\r?\n([\s\S]*?)^```[ \t]*$/gm)].at(-1)?.[1];
+  const raw = body === undefined ? null : parseJson(body);
+  return raw && typeof raw.task === 'string' ? { task: raw.task.trim().slice(0, 4000) } : null;
+}
+
+/** Sent once the person has agreed to the plan. */
+export function splitText(file: string, agent: AgentCli = 'claude', mind?: string): string {
+  return ['Saidone：计划已经由用户点头。现在按它拆需求。', `计划全文在这个文件里，先读它：${file}`,
+    ...(mind?.trim() ? [`拆的时候注意（用户在流水线里写的）：${mind.trim()}`] : []), planRules(agent === 'codex' ? HAND_OVER_CODEX : HAND_OVER)].join('\n');
+}
+
 export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Saidone 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
 
 /** How a plan is talked over, as one chat is told. */
@@ -71,7 +98,7 @@ export function discussNote(d: DiscussBrief): string {
     '你只主持和转达，不先给自己的方案，也不替任何一方说话。步骤：',
     '1. 读必要的代码，关键信息不足先提问。建目录 <讨论目录>＝$RELAY_OUT/讨论/<短名>（下面都写成绝对路径），把 任务.md 写进去：用户原话、目标、限制、相关文件，不写你倾向的做法。',
     `2. 第一轮，两边同时做，互相看不到对方，都要自己读代码，只出方案、不改项目文件：
-   - Claude：新开一个后台子代理，描述写「讨论计划：Claude」，${d.helper ? helperArgs(d.helper) : '不要写 model 和 effort 参数'}。让它读 任务.md，把方案写进 <讨论目录>/claude-1.md，只回复一句话。
+   - Claude：新开一个后台子代理，描述写「讨论计划：Claude」，${d.helper ? helperArgs(d.helper, false) : '不要写 model 和 effort 参数'}。让它读 任务.md，把方案写进 <讨论目录>/claude-1.md，只回复一句话。
    - Codex：在后台运行 codex exec --json -s read-only${codex} -C <项目目录> -o <讨论目录>/codex-1.md - < <讨论目录>/任务.md，输出存到临时文件，从里面的 thread.started 取 thread_id。`,
     `3. 之后每一轮，把对方上一轮文件的路径交给原来那两位，让他们读过以后逐条写同意或不同意，理由要有代码或事实依据，不要为了凑一致而让步，再给出改好的方案，最后单独一行写「还有分歧：无」或列出分歧。结果写进 claude-2.md、codex-2.md，以此类推。
    - Claude：用 SendMessage 发给同一个子代理。
@@ -290,10 +317,10 @@ function laneSection(lane: LaneBrief): string {
   ].join('\n');
 }
 
-function helperArgs(x: LaneHelper): string {
+/** lane: what builds requirements; Saidone then asks again by itself. */
+function helperArgs(x: LaneHelper, lane = true): string {
   if (!x.exact) return `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
-  const family = LANE_MODELS.find((m) => x.exact!.includes(m));
-  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数${family ? `（提示没有这个类型时，才改成不写 subagent_type、model 参数写 ${family}）` : ''}`;
+  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数（提示没有这个类型时，不要换别的类型或型号，也不要自己做：${lane ? '也不要回报对应的项，说一句后结束本轮，Saidone 会再派一次' : '停下，把报错原样告诉用户'}）`;
 }
 
 /** Why a person cannot talk to this subagent; null when it works. */

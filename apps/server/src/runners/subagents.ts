@@ -155,6 +155,8 @@ export class SubagentTracker {
   private readonly codex = new Map<string, CodexFollow>();
   /** Runs that ended while part of the transcript may be unread, with a time limit. */
   private readonly owed = new Map<string, number>();
+  /** Claude subagents that were sent a message and have not answered it yet. */
+  private readonly resumed = new Map<string, { at: number; since: number; call: string; requests: number; was: Pick<Run, 'status' | 'ended_at'> }>();
   /** Chats whose whole folder is to be listed, to find what was missed. */
   private readonly full = new Set<string>();
   private readonly wasActive = new Set<string>();
@@ -250,7 +252,8 @@ export class SubagentTracker {
     const session = this.ctx.db.getSession(sessionId);
     if (!session || !this.follows(session)) return;
     if (event.kind === 'tool_result') {
-      if (!this.isCodex(session) || typeof event.payload.toolUseId !== 'string') return;
+      if (typeof event.payload.toolUseId !== 'string') return;
+      if (!this.isCodex(session)) { this.refused(session, event.payload); return; }
       const run = this.ctx.db.flow.findRun(sessionId, event.payload.toolUseId);
       if (run?.kind !== 'subagent' || run.log_ref || run.ended_at !== null) return;
       const content = typeof event.payload.content === 'string' ? event.payload.content : '';
@@ -278,7 +281,11 @@ export class SubagentTracker {
         const under = event.parent_tool_use_id ? this.ctx.db.flow.findRun(sessionId, event.parent_tool_use_id) : null;
         const run = under ?? this.runs(sessionId).find((r) => r.external_id && r.external_id === input.to)
           ?? (this.isCodex(session) ? this.codexRunNamed(session, agentName(input.to)) : undefined);
-        if (run && run.status !== 'running') { this.owed.set(run.id, event.created_at + RESUME_MS); this.schedule(session, SOON_MS); }
+        if (run && run.status !== 'running') {
+          if (this.isCodex(session) || run.agent !== 'claude') this.owed.set(run.id, event.created_at + RESUME_MS);
+          else if (Date.now() - event.created_at < RESUME_MS) this.reopen(session, run, typeof toolUseId === 'string' ? toolUseId : '', event.created_at);
+          this.schedule(session, SOON_MS);
+        }
       }
       return;
     }
@@ -290,6 +297,35 @@ export class SubagentTracker {
     if (p.state === 'completed' || p.state === 'failed') {
       this.ended(session, run, p.state === 'completed' ? 'passed' : 'failed', p.summary, event.created_at);
     }
+  }
+
+  /**
+   * It takes up its work again from the moment it is told to, not only once its record shows that: until then
+   * nothing that was read before says it is over.
+   */
+  private reopen(session: Session, run: Run, call: string, at: number): void {
+    this.resumed.set(run.id, { at, since: Date.now(), call, requests: run.requests ?? 0, was: { status: run.status, ended_at: run.ended_at } });
+    this.owed.delete(run.id);
+    this.save(run.id, { status: 'running', ended_at: null });
+    this.count(session.id);
+  }
+
+  /** The message did not reach it. */
+  private refused(session: Session, payload: Json): void {
+    const found = [...this.resumed].find(([, x]) => x.call === payload.toolUseId);
+    if (!found) return;
+    let result: unknown;
+    try { result = JSON.parse(String(payload.content)); } catch { /* plain text */ }
+    if (payload.isError || (isRecord(result) && result.success === false)) this.unresume(session.id, found[0]);
+  }
+
+  private unresume(sessionId: string, runId: string): void {
+    const was = this.resumed.get(runId)?.was;
+    this.resumed.delete(runId);
+    if (!was || this.ctx.db.flow.getRun(runId)?.status !== 'running') return;
+    this.save(runId, was);
+    this.forget(runId);
+    this.count(sessionId);
   }
 
   notice(sessionId: string, n: TaskNotice): void {
@@ -358,6 +394,8 @@ export class SubagentTracker {
   private laneOf(session: Session, input: Json, at: number): string | null {
     const lanes = this.ctx.db.listTasks({ projectId: session.project_id }).filter((t) => t.worktree_path);
     const brief = JSON.stringify(input);
+    // Research before there are lanes belongs to none of them.
+    if (brief.includes('[saidone-run:')) return null;
     const named = lanes.filter((t) => {
       for (let i = brief.indexOf(t.worktree_path!); i >= 0; i = brief.indexOf(t.worktree_path!, i + 1)) {
         // "/wt/lane-1" is not "/wt/lane-10".
@@ -373,6 +411,8 @@ export class SubagentTracker {
 
   private ended(session: Session, run: Run, status: Run['status'], result: string | null | undefined, at: number): void {
     // A notice can be repeated after the subagent was already sent back to work.
+    if (at <= (this.resumed.get(run.id)?.at ?? -Infinity)) return;
+    this.resumed.delete(run.id);
     if (run.status === 'running' && (this.logs.get(run.id)?.lastAt ?? 0) > at + 2_000) return;
     if (run.status === status) return;
     this.save(run.id, {
@@ -629,7 +669,10 @@ done; done; true`;
       db.flow.updateRun(run.id, { log_bytes: log.offset });
     }
 
+    const asked = this.resumed.get(run.id);
+    if (asked && log.totals().requests! > asked.requests) this.resumed.delete(run.id);
     if (run.status === 'running') {
+      if (this.resumed.has(run.id)) return false;
       const quiet = Date.now() - log.grewAt;
       const finished = file.meta?.finished;
       if (log.turnOver && (finished === true || (finished !== false && quiet > QUIET_MS))) {
@@ -647,6 +690,8 @@ done; done; true`;
     const over = this.wasActive.has(session.id) || ['done', 'error', 'interrupted'].includes(session.status);
     for (const run of this.runs(session.id)) {
       if (run.status !== 'running') continue;
+      const asked = this.resumed.get(run.id);
+      if (asked && Date.now() - asked.since > RESUME_MS) { this.unresume(session.id, run.id); continue; }
       if (this.isExec(session, run)) {
         const follow = this.codex.get(run.id);
         if (Date.now() - Math.max(follow?.grewAt ?? run.started_at, follow?.aliveAt ?? 0) > CODEX_EXEC_DEAD_MS) this.stopped(session.id, run);
@@ -678,6 +723,7 @@ done; done; true`;
       : this.logs.get(run.id)?.lastAt ?? Date.now() });
     this.forget(run.id);
     this.owed.delete(run.id);
+    this.resumed.delete(run.id);
     this.count(sessionId);
   }
 
