@@ -2,10 +2,10 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  ALL_SETTINGS, BUILTIN_PIPELINES, OPENED, PLAN_INFO, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
+  ALL_SETTINGS, BUILTIN_PIPELINES, PLAN_INFO, definitionProblems, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
   type DefinitionDraft, type PipelineBlock, type PlanCell, type PlanStep,
 } from '@relay/shared';
-import { beyondPipelines, definitionOf } from '../scheduler/pipeline-draft.js';
+import { definitionOf } from '../scheduler/pipeline-draft.js';
 import { world } from './flow-world.js';
 
 const train = BUILTIN_PIPELINES.find((p) => p.id === 'builtin:train')!;
@@ -15,22 +15,21 @@ const research = (): DefinitionDraft => withIds({
   plan: [newPlanGroup([{ ...ask('Claude 调研'), agent: 'claude' }, { ...ask('Codex 调研'), agent: 'codex' }]), newPlanStep('wait'), newPlanStep('split')],
 });
 const withPlan = (plan: unknown[], rest: Partial<DefinitionDraft> = {}): string[] => validateDefinition({ ...research(), ...rest, plan: plan as PlanCell[] });
-const open = { opened: ALL_SETTINGS };
 
 describe('definitions', () => {
   it('holds research side by side, gathering, waiting and the split', () => {
     expect(validateDefinition(research())).toEqual([]);
-    const parsed = definitionOf(research(), open);
+    const parsed = definitionOf(research());
     expect(parsed.draft).toEqual({ ...research(), ...parsed.draft, description: '' });
     expect(parsed.draft!.plan.map((x) => x.kind)).toEqual(['group', 'wait', 'split']);
   });
 
   it('keeps every number when blocks are moved and renamed', () => {
-    const first = definitionOf(research(), open).draft!;
+    const first = definitionOf(research()).draft!;
     const group = first.plan[0];
     if (group.kind !== 'group') throw new Error('no group');
     const moved = { ...first, name: '改名', plan: [{ ...group, steps: moveBlock(group.steps, 0, 1).map((s) => ({ ...s, name: `${s.name}（新）` })) }, ...first.plan.slice(1)], lane: moveBlock(first.lane, 2, 3) };
-    const again = definitionOf(moved, open).draft!;
+    const again = definitionOf(moved).draft!;
     expect(again.plan).toEqual(moved.plan);
     expect(again.lane.map((x) => x.id)).toEqual(moved.lane.map((x) => x.id));
     expect([...first.lane, ...first.train].every((x) => x.id)).toBe(true);
@@ -65,34 +64,57 @@ describe('definitions', () => {
   });
 });
 
-describe('what is open', () => {
+describe('what can be saved', () => {
   it('takes every shipped pipeline as it is', () => {
-    for (const p of BUILTIN_PIPELINES) expect(definitionOf({ ...p, plan: [] }).problems).toBeUndefined();
+    for (const p of BUILTIN_PIPELINES) expect(definitionOf(p).problems).toBeUndefined();
   });
 
-  it('refuses the new blocks, groups and unknown settings instead of dropping them', () => {
-    for (const kind of ['ask', 'wait', 'split', 'group', 'gather']) expect(OPENED[kind]).toBeUndefined();
-    expect(definitionOf(research()).problems).toEqual(expect.arrayContaining(['「同时做」还没有开放', '「停下来等我」还没有开放', '「拆成需求」还没有开放', '「Claude 调研」还没有开放', '「汇总」还没有开放']));
+  it('takes the blocks and groups before the split, and refuses unknown settings instead of dropping them', () => {
+    for (const kind of ['ask', 'wait', 'split', 'group', 'gather']) expect(ALL_SETTINGS[kind]).toBeDefined();
+    expect(definitionOf(research()).problems).toBeUndefined();
     const lane = train.lane.map((x) => (x.kind === 'check' ? { ...x, criteria: ['要过'], labels: ['a'] } : x));
-    expect(definitionOf({ name: 'x', lane, train: train.train }).problems).toEqual(['「检查」的设置「criteria」还没有开放', '「检查」的设置「labels」还没有开放']);
+    expect(definitionOf({ name: 'x', lane, train: train.train }).problems).toEqual(['「检查」的设置「criteria」不认识', '「检查」的设置「labels」不认识']);
     const bad = train.lane.map((x) => (x.kind === 'develop' ? { ...x, model: 'gpt-nothing' } : x));
     expect(definitionOf({ name: 'x', lane: bad, train: train.train }).problems).toEqual(['「开发」的设置「model」填得不对']);
   });
 
-  it('refuses them on the old pipelines too', async () => {
+  it('saves the steps before the split with the pipeline, and refuses what stands in the wrong place', async () => {
     const w = await world();
     const body = { project_id: w.projectId, name: 'x', lane: train.lane, train: train.train };
-    for (const extra of [{ plan: research().plan }, { lane: [...train.lane, { kind: 'ask', on: true }] }, { lane: train.lane.map((x) => ({ ...x, gather: {} })) }]) {
+    for (const [extra, why] of [
+      [{ plan: [{ ...newPlanStep('ask'), name: '甲' }, newPlanStep('split')] }, '还没有写要它做什么'],
+      [{ lane: [...train.lane, { kind: 'ask', on: true }] }, '「让 AI 做一件事」只能放在拆需求前'],
+      [{ lane: train.lane.map((x) => ({ ...x, gather: {} })) }, '的设置「gather」不认识'],
+    ] as const) {
       const res = await w.post('/api/pipelines', { ...body, ...extra });
       expect(res.statusCode).toBe(400);
-      expect(res.json().error).toContain('还没有开放');
+      expect(res.json().error).toContain(why);
     }
     const made = (await w.post('/api/pipelines', body)).json();
-    const put = await w.handle.app.inject({ method: 'PUT', url: `/api/pipelines/${made.id}`, payload: { ...made, plan: research().plan } });
-    expect(put.statusCode).toBe(400);
-    expect((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines.at(-1)).toEqual(made);
+    const put = (payload: object) => w.handle.app.inject({ method: 'PUT', url: `/api/pipelines/${made.id}`, payload });
+    const added = await put({ ...made, plan: research().plan });
+    expect(added.statusCode).toBe(200);
+    expect((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines.at(-1)).toEqual(added.json());
+    expect(added.json().plan.map((x: PlanCell) => x.kind)).toEqual(['group', 'wait', 'split']);
+    // Saved without a word about them, they stay; an empty list takes them away.
+    expect((await put({ ...body, name: '改名' })).json()).toMatchObject({ name: '改名', plan: added.json().plan });
+    expect((await put({ ...body, plan: [] })).json().plan).toEqual([]);
     // A setting of another kind of block is left out, as it always was.
-    expect(beyondPipelines({ lane: train.lane.map((x) => ({ ...x, rounds: 2 })), train: [] })).toEqual([]);
+    const more = await put({ ...body, lane: train.lane.map((x) => ({ ...x, rounds: 2 })) });
+    expect(more.statusCode).toBe(200);
+    expect(more.json().lane.every((x: PipelineBlock) => x.rounds === undefined)).toBe(true);
     await w.close();
+  });
+});
+
+describe('where it says why', () => {
+  it('points at the step a reason is about, also inside a group', () => {
+    const group = newPlanGroup([{ ...ask('甲'), prompt: '' }, ask('乙')]);
+    const lane = [...train.lane.slice(0, 2), { kind: 'custom', on: true, name: '构建' } as PipelineBlock, ...train.lane.slice(2)];
+    const found = definitionProblems({ name: 'x', plan: [group, newPlanStep('split')], lane, train: train.train });
+    expect(found).toContainEqual({ text: '「甲」还没有写要它做什么', part: 'plan', index: 0, id: group.steps[0].id });
+    expect(found).toContainEqual({ text: '「构建」还没有写命令', part: 'lane', index: 2 });
+    expect(definitionProblems({ name: 'x', plan: [], lane: [], train: [] })).toContainEqual({ text: '每条 lane 要有且只有一个「开发」', part: 'lane' });
+    expect(definitionProblems({ name: ' ', plan: [], lane: train.lane, train: train.train })).toEqual([{ text: '给流水线起个名字' }]);
   });
 });

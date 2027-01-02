@@ -106,7 +106,7 @@ it('starts one whose hand-out was cut off by a restart', async () => {
 it('keeps to what the batch began with when the pipeline is changed', async () => {
   const { id, definition } = await begin();
   await w.wait(() => codex.jobs.size === 2);
-  w.flow.definitions.update(definition.id, '调研', '', { plan: [ask('丁')], lane: definition.lane, train: [] });
+  w.flow.updatePipeline(definition.id, { name: '调研', plan: [ask('丁')], lane: definition.lane, train: [] });
   codex.finish('请做', '好');
   await w.wait(() => codex.jobs.size === 3);
   codex.finish('你在汇总', '好');

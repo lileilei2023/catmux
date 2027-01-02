@@ -1,5 +1,5 @@
 import {
-  BUILTIN_PIPELINES, PARALLEL_KINDS, mayContinue, validateDefinition,
+  mayContinue, validateDefinition,
   type BlockKind, type DefinitionContent, type DefinitionDraft, type PipelineBlock, type Pipeline, type PlanCell, type PlanGroup, type PlanKind, type PlanStep,
 } from './pipeline.js';
 
@@ -57,8 +57,6 @@ type Lists = Pick<Pipeline, 'lane' | 'train'>;
 const isOn = (blocks: PipelineBlock[], kind: BlockKind) => blocks.some(b => b.kind === kind && b.on);
 
 /** Switches on the block of that kind, adding it where it belongs when there is none. */
-export const turnOnBlock = (column: Column, blocks: PipelineBlock[], kind: BlockKind): PipelineBlock[] => turnOn(column, blocks, kind);
-
 function turnOn(column: Column, blocks: PipelineBlock[], kind: BlockKind): PipelineBlock[] {
   const at = blocks.findIndex(b => b.kind === kind);
   return at < 0 ? addBlock(column, blocks, kind) : blocks.map((b, i) => (i === at ? { ...b, on: true } : b));
@@ -122,7 +120,7 @@ export const STEP_IDEAS: Array<{ name: string; command: string; paths?: string[]
   { name: '发个通知', command: 'curl -fsS -X POST -d "分支 $RELAY_BRANCH 走到这一步了" "https://换成你的通知地址"', onFail: 'continue' },
 ];
 
-// ---- The part before the split: where a block goes, and the starting points ----
+// ---- The part before the split: where a block goes ----
 
 /** Before or after a place, beside what is there, or at the end of a part that is empty. */
 export type PlanSpot = { ref: string; pos: 'before' | 'after' | 'par' } | { ref: null; pos: 'end' };
@@ -170,40 +168,8 @@ export function putCell(plan: PlanCell[], node: PlanCell, spot: PlanSpot): PlanC
   return next.map((c, i) => (i === at.i ? beside : c));
 }
 
-/** Whether this may be dropped beside that one, to be done at the same time. */
-export const canStandBeside = (node: PlanCell | PlanStep): boolean =>
-  (node.kind === 'group' ? node.steps : [node]).every((s) => (PARALLEL_KINDS as readonly string[]).includes(s.kind));
-
 /** Why a change cannot be made, by the same rules that check a save: the first thing that is wrong only after it. */
 export function whyNot(before: DefinitionDraft, after: DefinitionDraft): string | null {
   const had = new Set(validateDefinition(before, true));
   return validateDefinition(after, true).find((x) => !had.has(x)) ?? null;
-}
-
-export const RESEARCH_ASKS = [
-  { name: '代码现状', agent: 'claude' as const, prompt: '调研现有代码是怎么做的，哪些地方会受影响' },
-  { name: '可选方案', agent: 'codex' as const, prompt: '调研可选方案和别人的做法，写出各自的代价' },
-];
-export const RESEARCH_GATHER = '计划';
-export const RESEARCH_WAIT = { name: '看计划', prompt: '方案和要花的时间' };
-
-const researchStep = (x: (typeof RESEARCH_ASKS)[number]): PlanStep => ({ ...newPlanStep('ask'), ...x });
-export const researchGroup = (): PlanGroup => {
-  const group = newPlanGroup(RESEARCH_ASKS.map(researchStep));
-  return { ...group, gather: { ...group.gather, name: RESEARCH_GATHER } };
-};
-
-export type StartId = 'research' | 'blank';
-export const STARTS: Array<{ id: StartId; name: string; hint: string }> = [
-  { id: 'research', name: '并行调研', hint: '两家同时调研，汇总后给你看' },
-  { id: 'blank', name: '空白', hint: '自己搭' },
-];
-
-/** Both starting points share their lane and train, so that only the part before the split tells them apart. */
-export function startDefinition(id: StartId): DefinitionDraft {
-  const { lane, train } = BUILTIN_PIPELINES[0];
-  const plan: PlanCell[] = id === 'research'
-    ? [researchGroup(), { ...newPlanStep('wait'), ...RESEARCH_WAIT }, newPlanStep('split')]
-    : [newPlanStep('split')];
-  return withIds({ name: id === 'research' ? '并行调研' : '我的流水线', plan, lane: structuredClone(lane), train: structuredClone(train) });
 }

@@ -21,37 +21,58 @@ const same = (a: PipelineBlock | undefined, b: PipelineBlock | undefined) => a?.
 const waits = (task: Task) => task.status === 'pr_ready' && !task.train_id;
 
 export interface Ahead { pipeline: Pipeline; at: number }
+/** Where a lane stands against what its pipeline, or the project, says now. */
+export type Standing = Ahead & { other: boolean; blocked?: string };
 
-/** Where the lane would go on in the pipeline as it is now; null when nothing changed for it, or it cannot go over. */
-export function aheadOf(e: FlowEngine, task: Task): Ahead | null {
+const steps = (p: Pick<Pipeline, 'lane' | 'train'>) => JSON.stringify([enabled(p.lane), enabled(p.train)]);
+
+/** null when the lane goes the way it would go if it were begun now, or there is nothing left for it to do. */
+export function standingOf(e: FlowEngine, task: Task): Standing | null {
   if (task.block_index == null || !(waits(task) || LIVE.has(task.status))) return null;
   const old = e.store.pinnedPipeline('tasks', task.id);
-  const next = old && !old.id.startsWith('builtin:') ? e.store.getPipeline(old.id) : null;
-  if (!old || !next) return null;
+  if (!old) return null;
+  const chosen = e.store.pipelineFor(e.project(task.project_id));
+  // Its own pipeline was edited; or it is as it was, and the project uses another by now.
+  const own = e.store.getPipeline(old.id);
+  const next = own && steps(own) !== steps(old) ? own : chosen;
+  const other = next.id !== old.id;
+  // A new name or a step nobody has to walk changes nothing; another pipeline is said even when its lanes are alike.
+  if (!other && steps(old) === steps(next)) return null;
+  const cannot = (blocked: string): Standing => ({ pipeline: next, at: 0, other, blocked });
   const [from, to] = [enabled(old.lane), enabled(next.lane)];
-  const [fromTrain, toTrain] = [enabled(old.train), enabled(next.train)];
-  if (JSON.stringify([from, fromTrain]) === JSON.stringify([to, toTrain])) return null;
+  const toTrain = enabled(next.train);
+  if (waits(task) && e.carried.has(task.id)) return null;
   // What it has boarded, or opened, cannot be taken back; a train without a shared branch is joined at the start only.
-  if (has(from, 'merge') && !has(to, 'merge')) return null;
-  if (toTrain.length && !has(to, 'merge') && !task.train_id) return null;
+  if (has(from, 'merge') && !has(to, 'merge')) return cannot('这组是按「合并上车」开工的，新的步骤里 lane 不合并');
+  if (toTrain.length && !has(to, 'merge') && !task.train_id) return cannot('新的步骤要单独开 PR 再由班车发布，只能从开工时加入');
   if (waits(task)) {
-    if (e.carried.has(task.id)) return null;
     const built = to.findIndex((x) => x.kind === 'develop');
     let at = built + 1;
     while (at < to.length && from.some((x) => same(x, to[at]))) at += 1;
-    return built >= 0 && at < to.length ? { pipeline: next, at } : null;
+    return built >= 0 && at < to.length ? { pipeline: next, at, other } : null;
   }
   const at = task.block_index; const now = from[at]?.kind;
-  if (!now || now === 'merge' || now === 'open_pr' || now === 'prepare') return null;
-  return from.slice(0, at + 1).every((x, i) => same(x, to[i]) && (x.agent === 'codex') === (to[i].agent === 'codex')) ? { pipeline: next, at } : null;
+  if (!now) return null;
+  if (now === 'prepare') return cannot('正在准备工作树，稍后再换');
+  if (now === 'merge' || now === 'open_pr') return cannot(`已经走到「${BLOCK_INFO[now].label}」，这一步换不了`);
+  return from.slice(0, at + 1).every((x, i) => same(x, to[i]) && (x.agent === 'codex') === (to[i].agent === 'codex'))
+    ? { pipeline: next, at, other } : cannot('做过的步骤和新的对不上。中断它以后，可以用「换流水线重做」');
+}
+
+/** Where the lane would go on in the pipeline as it is now; null when nothing changed for it, or it cannot go over. */
+export function aheadOf(e: FlowEngine, task: Task): Ahead | null {
+  const x = standingOf(e, task);
+  return x && !x.blocked ? { pipeline: x.pipeline, at: x.at } : null;
 }
 
 /** The same in words, for the home page. */
 export function newerOf(e: FlowEngine, task: Task): NewerPipeline | null {
-  const ahead = aheadOf(e, task);
+  const ahead = standingOf(e, task);
   if (!ahead) return null;
+  const { pipeline, at, other, blocked } = ahead;
+  const extra = other ? { other } : {};
+  if (blocked) return { id: pipeline.id, name: pipeline.name, next: [], waits: waits(task), unasked: [], ...extra, blocked };
   const project = e.project(task.project_id); const branch = project.default_base_branch || 'main';
-  const { pipeline, at } = ahead;
   const train = enabled(pipeline.train);
   const release = train.find((x) => x.kind === 'release');
   const releases = Boolean(release && (release.command?.trim() || project.config.releaseCmd?.trim()));
@@ -59,7 +80,7 @@ export function newerOf(e: FlowEngine, task: Task): NewerPipeline | null {
   const rest = train.map((x) => (x.kind === 'merge' ? `合进 ${branch}` : x.kind === 'release' && !releases ? '发布（没配命令，会跳过）' : x.kind === 'check' ? '整趟车检查' : blockLabel(x)));
   const alone = !has(train, 'confirm') && !e.store.listDepartures(project.id).some((x) => x.enabled);
   return { id: pipeline.id, name: pipeline.name, next: [...lane, ...rest], waits: waits(task),
-    unasked: alone ? [has(train, 'merge') && `合进 ${branch}`, releases && '运行发布命令'].filter((x): x is string => Boolean(x)) : [] };
+    unasked: alone ? [has(train, 'merge') && `合进 ${branch}`, releases && '运行发布命令'].filter((x): x is string => Boolean(x)) : [], ...extra };
 }
 
 // ---- Pull requests that carry a lane along ----
@@ -138,7 +159,7 @@ export async function goByNewer(e: FlowEngine, ids: string[]): Promise<{ lanes: 
       c.task(task.id, done ? { status: 'verifying', block_index: at, train_id: train } : {});
       for (const x of e.laneItems(task).filter(isOpen)) {
         c.item(x.id, done ? { status: 'doing', note: null, train_id: train } : {});
-        e.store.addItemLog(x, { action: 'pipeline', note: '', detail: `「${pipeline.name}」改过了，从「${BLOCK_INFO[enabled(pipeline.lane)[at].kind].label}」起按新的步骤走` });
+        e.store.addItemLog(x, { action: 'pipeline', note: '', detail: `换成现在的「${pipeline.name}」，从「${BLOCK_INFO[enabled(pipeline.lane)[at].kind].label}」起按新的步骤走` });
       }
     }
   });

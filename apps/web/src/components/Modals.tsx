@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { RemoteHost, RunnerMode, Session } from '@relay/shared';
 import { DeviceChip } from './DeviceChip';
 import { Icon } from './Icon';
+import { InUsePipeline } from './InUsePipeline';
 import { DiffBlock } from './DiffBlock';
 import { FilePreview } from './FilePreview';
 import {
@@ -439,6 +440,8 @@ function NewSessionModal({
               })}
             </select>
           </label>
+
+          {projects.find(p => p.id === projectId) && <InUsePipeline project={projects.find(p => p.id === projectId)!} onOpen={onClose} />}
 
           <div className="grid">
             <label className="field">

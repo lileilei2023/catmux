@@ -1,9 +1,9 @@
 // Requirements, lanes, trains, pull requests, runs and pipelines.
 import type {
+  BatchChoice,
   BatchPlan,
+  BatchView,
   CommandSuggestions,
-  Definition,
-  DefinitionDraft,
   MyBlock,
   PlanStep,
   Departure,
@@ -159,18 +159,11 @@ export const listTasks = (projectId: string) =>
 export const queueForSchedule = (project_id: string, title: string) =>
   send<unknown>('POST', '/api/tasks', { project_id, title, description: '', runner_mode: 'api_sdk', status: 'ready' });
 
-// ---- Pipelines in three parts, behind the server's test switch ----
+// ---- The user's own blocks ----
 
-export const getPipelinePreview = () => requestJson<{ open: boolean }>('/api/pipeline-preview').then(r => r.open);
-export const listDefinitions = (projectId: string) =>
-  requestJson<{ definitions: Definition[] }>(`/api/definitions?projectId=${id(projectId)}`).then(r => r.definitions);
 export const listMyBlocks = (projectId: string) =>
   requestJson<{ blocks: MyBlock[] }>(`/api/my-blocks?projectId=${id(projectId)}`).then(r => r.blocks);
 export const deleteMyBlock = (blockId: string) => requestJson<unknown>(`/api/my-blocks/${id(blockId)}`, { method: 'DELETE' });
-export const getProjectDefinition = (projectId: string) =>
-  requestJson<{ definition_id: string | null }>(`/api/projects/${id(projectId)}/definition`).then(r => r.definition_id);
-export const setProjectDefinition = (projectId: string, definition_id: string | null) =>
-  send<{ definition_id: string | null }>('PUT', `/api/projects/${id(projectId)}/definition`, { definition_id });
 
 /** Saved by name. With several of that name the server changes none, and says which there are. */
 export type SavedByName<T> = { saved: T; created: boolean; choices?: never } | { choices: T[]; saved?: never };
@@ -181,8 +174,16 @@ async function saveByName<T>(url: string, body: object): Promise<SavedByName<T>>
   if (!res.ok) throw new ApiError(data.problems?.join('；') || data.error || `${res.status} ${res.statusText}`, res.status);
   return { saved: data as T, created: res.status === 201 };
 }
-/** `project_id` null: for every project. `id` says which one is meant. */
-export const saveDefinition = (project_id: string | null, draft: DefinitionDraft, definitionId?: string) =>
-  saveByName<Definition>('/api/definitions', { ...draft, project_id, ...(definitionId ? { id: definitionId } : {}) });
 export const saveMyBlock = (name: string, block: PlanStep, blockId?: string, project_id: string | null = null) =>
   saveByName<MyBlock>('/api/my-blocks', { name, block, project_id, ...(blockId ? { id: blockId } : {}) });
+
+// ---- The steps before requirements are split ----
+
+export const listBatches = (match: { sessionId?: string; open?: boolean }) =>
+  requestJson<{ batches: BatchView[] }>(`/api/batches?${new URLSearchParams({ ...(match.sessionId ? { sessionId: match.sessionId } : {}), ...(match.open ? { open: '1' } : {}) })}`).then(r => r.batches);
+export const getBatch = (batchId: string) => requestJson<BatchView>(`/api/batches/${id(batchId)}`);
+export const cancelBatch = (batchId: string) => send<BatchView>('POST', `/api/batches/${id(batchId)}/cancel`);
+export const retryBatchStep = (batchId: string, stepId: string) => send<BatchView>('POST', `/api/batches/${id(batchId)}/retry`, { stepId });
+/** For the try it was picked for; picking the same again does nothing more. */
+export const chooseBatchStep = (batchId: string, stepId: string, attempt: number, choice: BatchChoice) =>
+  send<BatchView>('POST', `/api/batches/${id(batchId)}/choose`, { stepId, attempt, choice });

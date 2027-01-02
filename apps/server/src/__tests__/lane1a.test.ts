@@ -76,6 +76,7 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         .map((r) => r.name)
         .sort();
       expect(tables).toEqual([
+        'adopted_definitions',
         'agent_limits',
         'artifact_files',
         'artifacts',
@@ -86,6 +87,7 @@ describe('Lane 1A: SQLite WAL, Startup Reconciliation, & Insights', () => {
         'items',
         'needs_you',
         'outbox',
+        'pipeline_plans',
         'pipelines',
         'project_state',
         'projects',

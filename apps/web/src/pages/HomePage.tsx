@@ -7,6 +7,7 @@ import { ItemRow } from '../components/ItemRow';
 import { NewerPipelines } from '../components/NewerPipeline';
 import { NeedCard, StuckLane } from '../components/NeedCard';
 import { Pool } from '../components/Pool';
+import { BatchProgress, useBatches } from '../components/pipeline/BatchProgress';
 import { TrainCard } from '../components/TrainCard';
 import { useRelay } from '../store/RelayContext';
 import { formatAgo } from '../utils/format';
@@ -53,7 +54,7 @@ function NeedSection({ blocks, projectName, trainProject, chatName }: {
 /** Everything under way, by what it waits for. */
 export function HomePage() {
   const { home, homeState, homeError, reloadHome, needsYou, sessions, projects, activeProject, flowVersion,
-    setProjectModalOpen, openSettings, notifPermission, requestDesktopNotification } = useRelay();
+    setProjectModalOpen, openSettings, selectSession, notifPermission, requestDesktopNotification } = useRelay();
   const [{ all, view, query }, setShown] = useState(kept);
   const show = (patch: Partial<typeof kept>) => setShown(prev => (kept = { ...prev, ...patch }));
   const [open, setOpen] = useState<TrainView[]>([]);
@@ -84,8 +85,9 @@ export function HomePage() {
     return groupHome(home.filter(e => mine(e.item.project_id)), needsYou.filter(n => mine(projectOf(n))));
   }, [home, needsYou, sessionById, trains, all, projectId]);
 
+  const batches = useBatches({ open: true }).filter(b => all || b.project_id === projectId);
   const projectName = (id: string | null) => (all && projects.length > 1 ? projects.find(p => p.id === id)?.name : undefined);
-  const empty = !groups.needs.length && !groups.active.length && !groups.ready.length && !groups.done.length && !groups.todo.length;
+  const empty = !groups.needs.length && !groups.active.length && !groups.ready.length && !groups.done.length && !groups.todo.length && !batches.length;
   // A train that asks something stands under "needs you" already, with all it carries.
   const asking = new Set(groups.needs.map(b => b.need && needScope(b.need) === 'train' ? needTrain(b.need) : null));
   const underWay = open.filter(v => (all || v.train.project_id === projectId) && !asking.has(v.train.id));
@@ -118,6 +120,12 @@ export function HomePage() {
     {view === 'history' ? <HistoryList projectId={all ? null : activeProject.id} query={query} onQuery={text => show({ query: text })} projectName={projectName} /> : <>
     {groups.needs.length > 0 && <Section title="需要你" count={groups.needs.length}>
       <NeedSection blocks={groups.needs} projectName={projectName} trainProject={id => projectName(trains[id]?.project_id ?? null)} chatName={id => sessionById.get(id)?.title} />
+    </Section>}
+    {batches.length > 0 && <Section title="拆需求前" count={batches.length}>
+      <div className="batch-home">{batches.map(b => <BatchProgress key={b.id} batch={b} extra={<>
+        {projectName(b.project_id) && <span className="item-project">{projectName(b.project_id)}</span>}
+        {b.session_id && sessionById.has(b.session_id) && <button type="button" className="textbtn" onClick={() => selectSession(b.session_id!, true)}>打开对话</button>}
+      </>} />)}</div>
     </Section>}
     <Pool todo={groups.todo} projectName={projectName} />
 

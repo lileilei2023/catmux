@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { blockLabel, pipelineIdForTemplate, type Pipeline } from '@relay/shared';
+import { outline, type Pipeline } from '@relay/shared';
 import { listPipelines, switchLanePipeline } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
+import { pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
 import { Overlay } from './ItemDetail';
 
@@ -19,14 +20,14 @@ export function SwitchPipeline({ taskIds, projectId, currentId, primary, live, o
   </>;
 }
 
-const steps = (p: Pipeline) => [...p.lane, ...p.train].filter(b => b.on).map(blockLabel).join(' → ');
+const steps = (p: Pipeline) => outline(p).map(x => x.label).join(' → ');
 
 function Dialog({ taskIds, projectId, currentId, live, onClose, onDone }: { taskIds: string[]; projectId: string; currentId: string | null; live: boolean; onClose: () => void; onDone: () => void }) {
   const { projects, updateProject, showToast } = useRelay();
   const project = projects.find(p => p.id === projectId);
-  const inUse = project ? project.pipeline_id ?? pipelineIdForTemplate(project.workflow_template) : null;
-  const current = currentId ?? inUse;
   const [list, setList] = useState<Pipeline[] | null>(null);
+  const inUse = project && list ? pipelineInUse(list, project)?.id : undefined;
+  const current = currentId ?? inUse;
   const [chosen, setChosen] = useState('');
   const [always, setAlways] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -49,8 +50,9 @@ function Dialog({ taskIds, projectId, currentId, live, onClose, onDone }: { task
     <form onSubmit={e => { e.preventDefault(); void run(); }}>
       <p className="small">{live ? '正在做的不会停，只换后面的步骤。' : '从「开发」重新走，工作树里已有的改动会留着。以前在别的分支上写过这些需求，也会先拿来用。'}</p>
       {!list && !error && <p className="small row"><Icon name="LoaderCircle" size={14} className="spin" />正在读取…</p>}
+      {list && <p className="small">本项目在用「{list.find(p => p.id === inUse)?.name}」。</p>}
       <div className="pipeline-choices">{choices.map(p => <label key={p.id} className="option"><input type="radio" name="pipeline" checked={chosen === p.id} disabled={busy || sent.length > 0} onChange={() => setChosen(p.id)} />
-        <span title={steps(p)}>{p.name}<small>{p.description || steps(p)}</small><small>{[...p.lane, ...p.train].filter(b => b.on).length} 步</small></span></label>)}</div>
+        <span title={steps(p)}>{p.name}{p.id === inUse && '（本项目在用）'}<small>{p.description || steps(p)}</small><small>{outline(p).length} 步</small></span></label>)}</div>
       {list && !choices.length && <p className="small">没有别的流水线可选，先到设置里建一条。</p>}
       {chosen && chosen !== inUse && <label className="option"><input type="checkbox" checked={always} disabled={busy} onChange={e => setAlways(e.target.checked)} />
         <span>以后这个项目都用它<small>不勾就只换这一次</small></span></label>}

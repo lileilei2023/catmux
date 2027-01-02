@@ -2,8 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   type CreateProjectRequest,
   type ProjectsListResponse,
-  type UpdateProjectRequest,
-} from '@relay/shared';
+  type UpdateProjectRequest, validateDefinition } from '@relay/shared';
 import { removeProjectClaudeHooks } from '../runners/native/index.js';
 import { removeRemoteClaudeHooks } from '../runners/remote/index.js';
 import { autoBlocked } from '../scheduler/rules.js';
@@ -60,6 +59,9 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
       if (body.pipeline_id) {
         const chosen = ctx.db.flow.getPipeline(body.pipeline_id);
         if (!chosen || (chosen.project_id && chosen.project_id !== req.params.id)) return reply.code(400).send({ error: '这条流水线不存在或属于别的项目' });
+        // A template may leave a request open; a project cannot run that.
+        const problems = chosen.plan.length ? validateDefinition(chosen) : [];
+        if (problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
       }
       const blocked = body.config?.rules === 'auto' && ctx.db.getProject(req.params.id)?.config.rules !== 'auto' && ctx.db.getProject(req.params.id) && autoBlocked(ctx, ctx.db.getProject(req.params.id)!);
       if (blocked) return reply.code(409).send({ error: blocked });
@@ -69,6 +71,8 @@ export function registerProjectRoutes(app: FastifyInstance, ctx: RouteContext): 
         return reply.code(404).send({ error: 'Project not found' });
       }
       ctx.automation?.wake();
+      // Open chats show the pipeline in use: they read it again.
+      if (body.pipeline_id !== undefined || body.workflow_template) ctx.sse.broadcast({ type: 'pipelines', data: { projectId: updated.id } });
       return reply.code(200).send(updated);
     },
   );
