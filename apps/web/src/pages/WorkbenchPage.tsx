@@ -1,6 +1,6 @@
 import { useAttachments } from '../components/Attachments';
 import { useCommandMenu } from '../components/CommandMenu';
-import { pipelineInUse } from '../utils/pipeline-in-use';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 import { InUsePipeline } from '../components/InUsePipeline';
 import { createItem, listPipelines, listTasks, startPoolDraft } from '../api/flowApi';
 import { errorText } from '../api/request';
@@ -452,7 +452,7 @@ export function WorkbenchPage() {
             {poolDraft && pipelineId && <label className="row draft-pipeline small"><Icon name="Workflow" size={14} />流水线
               <select value={launchPipeline?.id ?? pipelineId} disabled={busy} onChange={e => setDraftPipeline({ key: poolDraft.key, id: e.target.value })}>
                 {!launchPipeline && <option value={pipelineId}>项目默认</option>}
-                {pipelines.filter(p => p.lane.some(b => b.on && b.kind === 'develop')).map(p => <option key={p.id} value={p.id}>{p.name}{p.id === inUse?.id ? '（在用）' : ''}</option>)}
+                {offeredPipelines(pipelines, inUse?.id).filter(p => p.lane.some(b => b.on && b.kind === 'develop')).map(p => <option key={p.id} value={p.id}>{p.name}{p.id === inUse?.id ? '（在用）' : ''}</option>)}
               </select>
               <span className="cut" title={launchPipeline?.description}>{launchPipeline?.description}</span></label>}
             {poolDraft && poolFailure?.key === poolDraft.key && <div className="notice err" role="alert">{poolFailure.message}</div>}

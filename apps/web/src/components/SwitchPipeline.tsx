@@ -3,7 +3,7 @@ import { outline, type Pipeline } from '@relay/shared';
 import { listPipelines, switchLanePipeline } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
-import { pipelineInUse } from '../utils/pipeline-in-use';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
 import { Overlay } from './ItemDetail';
 
@@ -34,7 +34,7 @@ function Dialog({ taskIds, projectId, currentId, live, onClose, onDone }: { task
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState<string[]>([]);
   useEffect(() => { listPipelines(projectId).then(setList, err => setError(errorText(err))); }, [projectId]);
-  const choices = list?.filter(p => p.id !== current && p.lane.some(b => b.on && b.kind === 'develop')) ?? [];
+  const choices = offeredPipelines(list ?? [], inUse).filter(p => p.id !== current && p.lane.some(b => b.on && b.kind === 'develop'));
 
   async function run() {
     setBusy(true); setError(null);

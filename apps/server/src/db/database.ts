@@ -514,6 +514,8 @@ export class RelayDatabase {
     this.repriceOldUsage();
     this.fillContextWindows();
     this.flow.adoptDefinitions(this.listProjects());
+    // After that: a choice kept apart is held against what the project had chosen before.
+    this.flow.replaceShipped();
   }
 
   /** Chats from before the window was kept: take it from the model of their newest request. */

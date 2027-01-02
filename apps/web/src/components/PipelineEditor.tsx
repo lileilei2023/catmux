@@ -5,7 +5,7 @@ import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
 import { PLAN_YAML_HELP, YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
-import { pipelineInUse } from '../utils/pipeline-in-use';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 import { Icon } from './Icon';
 import { CodexModelFields, LaneModelFields } from './LaneModel';
 import { PlanColumn } from './pipeline/PlanColumn';
@@ -279,7 +279,8 @@ export function PipelineEditor() {
     : <p className="small row home-wait"><Icon name="LoaderCircle" size={15} className="spin" />正在读取…</p>;
 
   const usedId = pipelineInUse(list, activeProject)?.id;
-  const current = list.find(p => p.id === selectedId) ?? list.find(p => p.id === usedId) ?? list[0];
+  const offered = offeredPipelines(list, usedId);
+  const current = offered.find(p => p.id === selectedId) ?? offered.find(p => p.id === usedId) ?? offered[0];
   if (!current) return <div className="empty-state"><h3>没有流水线</h3></div>;
   // The ones that ship with Relay stay as they are: what is changed there is saved as one's own.
   const shipped = isShipped(current);
@@ -401,7 +402,7 @@ export function PipelineEditor() {
   const card = (need: (typeof proposals)[number]) => <section key={need.id} className="card pipe-proposal"><b>{need.title}</b>
     <ProposalCard need={need} onDone={id => { keep(current, null); setBroken([]); setFresh(n => n + 1); void load().then(() => { if (id) setSelectedId(id); }); }} /></section>;
   const newOnes = proposals.filter(x => !(x.payload.proposal as PipelineProposal).base);
-  const offered = newOnes.length > 0 && newOnes.map(card);
+  const proposed = newOnes.length > 0 && newOnes.map(card);
   const make = extras?.asking.find(x => x.base === null);
   const changing = extras?.asking.find(x => x.base === current.id);
   const news = extras?.news[current.id];
@@ -421,15 +422,15 @@ export function PipelineEditor() {
     placeholder="只改这一步，例如：只在改了前端时跑" onSent={() => void look()} />;
 
   return <div className="pipelines">
-    {offered}
-    {make ? <Asking sessionId={make.session_id} /> : !offered && (making || !list.some(p => p.project_id === projectId))
+    {proposed}
+    {make ? <Asking sessionId={make.session_id} /> : !proposed && (making || !list.some(p => p.project_id === projectId))
       ? <section className="pipe-make"><b>为「{activeProject.name}」生成流水线</b>
         <p className="small">AI 会读一遍这个项目，认出安装和检查命令，给出几条轻重不同的流水线让你选。只花这一次 token，以后照着跑，不再花。</p>
         <AssistBar project={activeProject} request={{}} empty label="生成" placeholder="可以补一句要求，例如：改数据库时先问我" autoFocus={making} onSent={() => { setMaking(false); void look(); }} /></section>
       : null}
     <div className="pipe-groups">
       {GROUPS.map(([title, mine]) => {
-        const own = list.filter(mine);
+        const own = offered.filter(mine);
         return (own.length > 0 || title === '本项目') && <div key={title} className="pipe-group"><span className="small">{title}</span><div className="pipe-list" role="group" aria-label={`${title}的流水线`}>
           {own.map(p => <button key={p.id} type="button" aria-pressed={p.id === current.id} onClick={() => pick(p.id)}>
             <span className="cut">{p.name}</span>{p.id === usedId && <span className="tag green">在用</span>}{changed(p) && <span className="tag orange">未保存</span>}{extras?.news[p.id] && <span className="tag blue">模板有更新</span>}</button>)}

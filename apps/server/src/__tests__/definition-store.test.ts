@@ -149,3 +149,42 @@ describe('pipelines kept apart before', () => {
     expect(db.flow.getPipeline('def_x')).not.toBeNull();
   });
 });
+
+describe('shipped pipelines that were tidied away', () => {
+  const add = (name: string) => db.createProject({ name, cwd: join(dir, name) });
+  const reopen = () => { db.close(); db = new RelayDatabase(file); };
+
+  it('moves a project that chose a replaced one to the one in its place, also under an older choice kept apart', () => {
+    const projects = ['builtin:research', 'builtin:research_both', 'builtin:direct_pr'].map((old, i) => {
+      const p = add(`p${i}`);
+      // Written as the build before did; today's build would not write the first two any more.
+      db.db.prepare('UPDATE projects SET pipeline_id = ? WHERE id = ?').run(old, p.id);
+      return p;
+    });
+    reopen();
+    expect(projects.map((p) => db.getProject(p.id)!.pipeline_id)).toEqual(['builtin:research_split', 'builtin:research_split', 'builtin:direct_pr']);
+    expect(db.flow.pipelineFor(db.getProject(projects[0].id)!)).toMatchObject({ id: 'builtin:research_split', name: '先调研再拆解' });
+    // A page still open from before asks for the old id.
+    db.updateProject(projects[2].id, { pipeline_id: 'builtin:research' });
+    expect(db.getProject(projects[2].id)!.pipeline_id).toBe('builtin:research_split');
+    expect(db.flow.getPipeline('builtin:research_both')!.id).toBe('builtin:research_split');
+    expect(db.flow.listPipelines().filter((x) => /^builtin:research(_both)?$/.test(x.id))).toEqual([]);
+  });
+
+  it('leaves a project that never chose one on the steps it always had', () => {
+    const shipping = { lane: ['prepare', 'develop', 'check', 'open_pr', 'merge'], train: ['check', 'confirm', 'merge', 'release'] };
+    const before = [
+      ['train', 'builtin:train', shipping],
+      ['direct_pr', 'builtin:direct_pr', { lane: ['prepare', 'develop', 'check', 'open_pr'], train: [] }],
+      ['custom', 'builtin:changes_only', { lane: ['prepare', 'develop', 'check'], train: [] }],
+    ] as const;
+    const made = before.map(([template]) => db.createProject({ name: template, cwd: join(dir, template), workflow_template: template }));
+    reopen();
+    for (const [i, [, id, steps]] of before.entries()) {
+      const used = db.flow.pipelineFor(db.getProject(made[i].id)!);
+      expect(db.getProject(made[i].id)!.pipeline_id).toBeNull();
+      expect(used.id).toBe(id);
+      expect({ lane: used.lane.map((x) => x.kind), train: used.train.map((x) => x.kind) }).toEqual(steps);
+    }
+  });
+});

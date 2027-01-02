@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type TrainLane, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
+import { BUILTIN_PIPELINES, TEMPLATE_IDS, pipelineCautions, validatePipeline, type Train, type TrainLane, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
 import { formatAgo, formatDay, formatWan } from '../utils/format';
@@ -14,6 +14,7 @@ import { moveTo } from '../utils/batch';
 import { cronText, fromCron, toCron } from '../utils/clock';
 import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
   id: `i${number}`, number, project_id: 'p', title: `t${number}`, accept: [], session_id: 's', task_id: null, train_id: null, status: 'doing',
@@ -192,6 +193,13 @@ describe('going from a train to a requirement and back', () => {
 describe('what a pipeline does that may surprise', () => {
   const of = (id: string, project = {}) => pipelineCautions(BUILTIN_PIPELINES.find(p => p.id === id)!, { hasChecks: true, releaseCmd: 'ship', branch: 'main', ...project });
   it('has nothing to say about a train that checks, asks and publishes', () => expect(of('builtin:train')).toEqual([]));
+  it.each(TEMPLATE_IDS)('says that %s merges and publishes without asking', id =>
+    expect(of(id).map(c => [c.level, c.text])).toEqual([['warn', '没有「确认」，全部上车后会自动合进 main 并运行发布命令，不会先问你']]));
+  it.each(TEMPLATE_IDS)('has no review, whole test suite or confirmation in %s', id => {
+    const { lane, train } = BUILTIN_PIPELINES.find(p => p.id === id)!;
+    expect([...lane, ...train].filter(b => b.kind === 'review' || b.kind === 'confirm' || b.kind === 'custom' || b.command)).toEqual([]);
+    expect([lane, train].map(list => list.filter(b => b.kind === 'check').length)).toEqual([1, id === 'builtin:quick' ? 0 : 1]);
+  });
   it('warns when nobody is asked before the main branch changes', () => {
     const train = BUILTIN_PIPELINES.find(p => p.id === 'builtin:train')!;
     const silent = { ...train, train: train.train.map(b => (b.kind === 'confirm' ? { ...b, on: false } : b)) };
@@ -270,6 +278,23 @@ describe('arranging a batch', () => {
     expect(moveTo(groups, 'c', 'later')).toEqual([['a', 'b']]);
     expect(moveTo([['a', 'b']], 'x', 0)).toEqual([['a', 'b', 'x']]);
     expect(moveTo(groups, 'a', 0)).toBe(groups);
+  });
+});
+
+describe('pipelines there are to choose from', () => {
+  const own = { ...BUILTIN_PIPELINES[0], id: 'pip_1', project_id: 'p' };
+  const shared = { ...BUILTIN_PIPELINES[0], id: 'pip_2' };
+  const all = [...BUILTIN_PIPELINES, own, shared];
+  const ids = (inUse: string | undefined) => offeredPipelines(all, inUse).map(p => p.id);
+  it('offers of the shipped ones only the three, beside those users saved', () => {
+    for (const inUse of [undefined, 'pip_1', 'builtin:quick']) expect(ids(inUse)).toEqual([...TEMPLATE_IDS, 'pip_1', 'pip_2']);
+  });
+  it('keeps an older one listed only while the project uses it', () => {
+    for (const template of ['train', 'direct_pr', 'custom'] as const) {
+      const used = pipelineInUse(all, { pipeline_id: null, workflow_template: template })!.id;
+      expect(ids(used)).toEqual([used, ...TEMPLATE_IDS, 'pip_1', 'pip_2']);
+    }
+    expect(ids('builtin:discuss')).toEqual(['builtin:discuss', ...TEMPLATE_IDS, 'pip_1', 'pip_2']);
   });
 });
 

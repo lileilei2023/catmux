@@ -3,7 +3,7 @@ import { BUILTIN_PIPELINES, newPlanStep, validateDefinition, withIds, type Defin
 import { PLAN_YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
 
 const draft = (): DefinitionDraft => {
-  const { name, plan, lane, train } = structuredClone(BUILTIN_PIPELINES.find(p => p.id === 'builtin:research_both')!);
+  const { name, plan, lane, train } = structuredClone(BUILTIN_PIPELINES.find(p => p.id === 'builtin:research_split')!);
   return withIds({ name, plan, lane, train, description: '' });
 };
 

@@ -6,7 +6,7 @@
 // a chat or the project's own script has put together. Git knows: its commits
 // are in there.
 
-import { BLOCK_INFO, blockLabel, type CarriedBy, type NewerPipeline, type Pipeline, type PipelineBlock, type Project, type Task } from '@relay/shared';
+import { BLOCK_INFO, REPLACED_PIPELINES, blockLabel, type CarriedBy, type NewerPipeline, type Pipeline, type PipelineBlock, type Project, type Task } from '@relay/shared';
 import { isAncestor, listOpenPullRequests, revParse } from '../git/index.js';
 // First: the blocks need the engine to be loaded before them.
 import { enabled, errorText, type FlowEngine } from './engine.js';
@@ -32,8 +32,11 @@ export function standingOf(e: FlowEngine, task: Task): Standing | null {
   const old = e.store.pinnedPipeline('tasks', task.id);
   if (!old) return null;
   const chosen = e.store.pipelineFor(e.project(task.project_id));
+  // Begun with a shipped one that is gone: what stands in its place is not a newer version of it.
+  const replaced = REPLACED_PIPELINES[old.id];
+  if (replaced === chosen.id) return null;
   // Its own pipeline was edited; or it is as it was, and the project uses another by now.
-  const own = e.store.getPipeline(old.id);
+  const own = replaced ? null : e.store.getPipeline(old.id);
   const next = own && steps(own) !== steps(old) ? own : chosen;
   const other = next.id !== old.id;
   // A new name or a step nobody has to walk changes nothing; another pipeline is said even when its lanes are alike.
