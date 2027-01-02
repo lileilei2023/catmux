@@ -3,16 +3,10 @@
   "version": "1.0.0",
   "description": "Say what you want built. Saidone splits it up, has Claude Code, Codex or Antigravity build it in parallel, checks it and ships it.",
   "private": true,
-  "main": "src/web-server.js",
-  "bin": {
-    "catmux": "bin/catmux"
-  },
   "scripts": {
     "saidone": "npm run relay:build && npm run relay:start",
-    "start": "node src/web-server.js",
-    "test": "node --test test/*.test.js",
-    "test:web": "node test/web-browser.js",
-    "test:live": "node test/web-live-readonly.js",
+    "start": "npm run relay:start",
+    "test": "npm run relay:test",
     "relay:build": "tsc -b && npm --workspace=@relay/web run build",
     "relay:typecheck": "tsc -b",
     "relay:test": "npm --workspace=@relay/web run test && npm --workspace=@relay/server run test",
