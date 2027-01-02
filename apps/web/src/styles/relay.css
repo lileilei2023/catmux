@@ -3425,13 +3425,14 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .pb-kit h4 span { font-weight: 400; color: var(--muted); }
 .pb-kit ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .pb-kit li { display: flex; align-items: center; }
-.pb-piece { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 6px; border: 0; border-radius: var(--r-m); background: none; font-size: 13px; text-align: left; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.pb-piece { display: flex; justify-content: flex-start; flex: 1; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 6px; border: 0; border-radius: var(--r-m); background: none; font-size: 13px; text-align: left; cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .pb-piece:hover { background: var(--hover); }
 .pb-piece[aria-disabled="true"] { opacity: .45; cursor: default; }
 .pb-forget { flex: none; }
 .pb-ic { display: grid; flex: none; place-items: center; width: 22px; height: 22px; border-radius: var(--r-s); background: var(--hover); color: var(--ink-2); }
 .is-ai .pb-ic { background: var(--accent-soft); color: var(--accent-deep); }
 .is-you .pb-ic { background: var(--ink); color: var(--bg); }
+.pb-make { justify-content: flex-start; }
 .pb-desk { display: grid; gap: 4px; min-width: 0; }
 .pb-desk > .pipe-cols { margin-top: 12px; }
 .pb-stage { min-width: 0; padding-top: 10px; border-radius: var(--r-xl); background: var(--surface); }
