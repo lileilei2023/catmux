@@ -91,6 +91,8 @@ const REVIEW_GRACE_MS = 60_000;
 
 export type StopReason = 'confirm_departure' | 'lane_blocked' | 'release_failed' | 'release_unknown' | 'local_changes';
 
+type PinnedPipeline = Pick<Pipeline, 'id' | 'name' | 'lane' | 'train'>;
+
 export interface FlowEngineOptions {
   hostExec?: (host: RemoteHost | null) => HostExec;
   /** Stands in for Codex in tests. */
@@ -1254,7 +1256,7 @@ done`, { timeoutMs: 5_000 });
       (LIVE.has(x.status) || (paused && (x.status === 'interrupted' || x.status === 'frozen'))) && this.blockOf(x)?.kind === 'develop') : [];
   }
 
-  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string; agent?: LaneAgent; express?: boolean }): Task {
+  createLane(session: Session, input: { key: string; items: Item[]; files: string[]; batch: string; detail?: string; issueNumbers?: number[]; train?: Train; blocked?: string; agent?: LaneAgent; express?: boolean; pipeline?: PinnedPipeline }): Task {
     const { items } = input;
     const context: TaskContext = {
       sourceSessionId: session.id, remoteHostId: session.remote_host_id ?? null, cwd: session.cwd, agent: session.agent_cli ?? 'claude',
@@ -1269,7 +1271,7 @@ done`, { timeoutMs: 5_000 });
       status: input.blocked ? 'frozen' : 'ready',
     });
     const project = this.project(session.project_id);
-    this.store.pinPipeline('tasks', created.id, input.train ? this.trainPipeline(input.train) : this.store.pipelineFor(project));
+    this.store.pinPipeline('tasks', created.id, input.pipeline ?? (input.train ? this.trainPipeline(input.train) : this.store.pipelineFor(project)));
     const task = this.setTask(created.id, { session_id: session.id, batch_id: input.batch, lane_key: input.key, block_index: 0 });
     for (const x of items) this.setItem(x.id, { task_id: task.id, session_id: session.id, train_id: null, ...(input.blocked ? { status: 'blocked' as const } : { status: 'todo' as const, note: null }) });
     const linked = this.db.linkSessionTask(session.id, task.id);
@@ -1281,7 +1283,7 @@ done`, { timeoutMs: 5_000 });
    * Requirements split out of a message: record them, group them, start. What this chat has said before
    * and is not over is not recorded again: it is started when it still lies in the pool, else left alone.
    */
-  register(session: Session, planned: PlannedItem[]): { items: Item[]; tasks: Task[]; known: Item[] } {
+  register(session: Session, planned: PlannedItem[], from: { pipeline?: PinnedPipeline; detail?: string } = {}): { items: Item[]; tasks: Task[]; known: Item[] } {
     const { fresh, known } = splitKnown(planned, this.store.listItems({ sessionId: session.id }));
     const made = fresh.map((x) => {
       const item = this.store.createItem({ project_id: session.project_id, title: x.title, accept: x.accept, session_id: session.id, source: 'chat' });
@@ -1290,19 +1292,20 @@ done`, { timeoutMs: 5_000 });
     });
     const start = [...known.filter((x) => inPool(this, x.item)), ...made];
     return {
-      items: start.map((x) => x.item), tasks: start.length ? this.startItems(session, start) : [],
+      items: start.map((x) => x.item), tasks: start.length ? this.startItems(session, start, from) : [],
       known: known.filter((x) => !start.includes(x)).map((x) => x.item),
     };
   }
 
-  startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string; express?: boolean } = {}): Task[] {
+  startItems(session: Session, entries: Array<{ planned: PlannedItem; item: Item }>, more: { issueNumbers?: number[]; detail?: string; express?: boolean; pipeline?: PinnedPipeline } = {}): Task[] {
     const project = this.project(session.project_id);
     const max = Math.max(1, project.config.maxLanes ?? DEFAULT_MAX_LANES);
-    const current = this.developing(session.id);
+    // Lanes with a pipeline of their own are not mixed into lanes that walk another one.
+    const current = more.pipeline ? [] : this.developing(session.id);
     const room = max - current.length;
     const batch = randomUUID().slice(0, 8);
     const tasks: Task[] = [];
-    const usual: LaneAgent = this.store.pipelineFor(project).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
+    const usual: LaneAgent = (more.pipeline ?? this.store.pipelineFor(project)).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
     // Naming the usual builder says nothing new.
     const plans = entries.map(({ planned: { agent, ...x }, item }) => ({ item, planned: agent && agent !== usual ? { ...x, agent } : x }));
     for (const lane of planLanes(plans.map((x) => x.planned), Math.max(1, room))) {
@@ -1360,21 +1363,21 @@ done`, { timeoutMs: 5_000 });
   }
 
   /** Why this chat cannot be given a Claude step right now; null when it can. */
-  chatBlocker(session: Session): string | null {
+  chatBlocker(session: Session, claude = true): string | null {
     if (session.archived) return '源对话已归档，取消归档后接着做';
-    if ((session.agent_cli ?? 'claude') !== 'claude') return `源对话是 ${session.agent_cli === 'agy' ? 'Antigravity' : session.agent_cli === 'codex' ? 'Codex' : '自定义命令'}，开不了 Claude 的子代理`;
-    if (session.runner_mode !== 'native') return '只有终端里的 Claude 对话能开只读子代理';
+    if (claude && (session.agent_cli ?? 'claude') !== 'claude') return `源对话是 ${session.agent_cli === 'agy' ? 'Antigravity' : session.agent_cli === 'codex' ? 'Codex' : '自定义命令'}，开不了 Claude 的子代理`;
+    if (claude && session.runner_mode !== 'native') return '只有终端里的 Claude 对话能开只读子代理';
     if (['interrupted', 'error', 'done'].includes(session.status)) return '源对话中断了，在对话里继续它以后接着做';
     if (!this.idle(session)) return session.status === 'needs_you' ? '源对话在等你回答' : '源对话正在忙，等它空下来';
-    const held = quotaHold(this, this.project(session.project_id), 'claude');
+    const held = quotaHold(this, this.project(session.project_id), session.agent_cli ?? 'claude');
     return held ? held.text : null;
   }
 
   /** One message at a time per chat, and only into one that is free. */
-  async handOver(sessionId: string, send: (session: Session) => Promise<void>): Promise<void> {
+  async handOver(sessionId: string, send: (session: Session) => Promise<void>, claude = true): Promise<void> {
     await this.serial(`chat ${sessionId}`, async () => {
       const session = this.db.getSession(sessionId);
-      if (this.stopped || !session || this.chatBlocker(session)) return;
+      if (this.stopped || !session || this.chatBlocker(session, claude)) return;
       this.justSent.set(sessionId, Date.now());
       await send(session);
     });

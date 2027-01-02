@@ -39,6 +39,32 @@ const notes = (rules: string): Record<FlowMode, string> => ({
 });
 const NOTES = notes(planRules(HAND_OVER));
 const CODEX_NOTES = notes(planRules(HAND_OVER_CODEX));
+/** For a pipeline that looks into things before it splits them: the chat only says that a change is wanted. Constant, like the others. */
+const RESEARCH_NOTE = [
+  'Saidone 说明（固定文本，不是用户写的）：',
+  '只是提问、分析或闲聊就照常回答，忽略本说明。要动手改代码时（改动再小、你觉得能直接做，也一样）：这个项目要先调研，调研和拆需求由 Saidone 安排。你现在不要改文件，不要拆需求，不要输出 relay-plan，也不要自己去调研；之前的拆需求说明以本说明为准。只输出下面的代码块并结束本轮：',
+  '```relay-brief',
+  '{"task":"一段简短任务：目标、限制、提到过的相关文件"}',
+  '```',
+  '调研的人看不到本对话，task 要让他们单独读得懂；用户原话由 Saidone 附上，不用照抄。这是对话里的第一条消息时，task 写空字符串。',
+].join('\n');
+
+export function withResearchNote(text: string, agent: AgentCli = 'claude'): string {
+  return `${text}\n\n<relay-flow>\n${RESEARCH_NOTE}${agent === 'claude' || agent === 'codex' ? `\n${RELAY_OUT_NOTE}` : ''}\n</relay-flow>`;
+}
+
+/** The chat's sign that a change is wanted, with what it wrote down of the task; null when the reply has none. */
+export function parseBrief(text: string): { task: string } | null {
+  const body = [...text.matchAll(/^```relay-brief[ \t]*\r?\n([\s\S]*?)^```[ \t]*$/gm)].at(-1)?.[1];
+  const raw = body === undefined ? null : parseJson(body);
+  return raw && typeof raw.task === 'string' ? { task: raw.task.trim().slice(0, 4000) } : null;
+}
+
+/** Sent once the person has agreed to the plan. */
+export function splitText(file: string, agent: AgentCli = 'claude'): string {
+  return ['Saidone：计划已经由用户点头。现在按它拆需求。', `计划全文在这个文件里，先读它：${file}`, planRules(agent === 'codex' ? HAND_OVER_CODEX : HAND_OVER)].join('\n');
+}
+
 export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Saidone 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
 
 /** How a plan is talked over, as one chat is told. */

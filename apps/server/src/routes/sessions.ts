@@ -732,7 +732,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
+        payload: { text: body.prompt, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}), ...(out.research ? { research: true } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
       ctx.observeMediaPaths(session, userEvent.payload);
@@ -1428,7 +1428,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       const userEvent = ctx.db.appendEvent({
         session_id: session.id,
         kind: 'user',
-        payload: { text, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}) },
+        payload: { text, ...(out.flow ? { flow: out.flow } : {}), ...(out.discuss ? { discuss: out.discuss } : {}), ...(out.research ? { research: true } : {}) },
       });
       ctx.sse.broadcast({ type: 'event', data: userEvent });
 

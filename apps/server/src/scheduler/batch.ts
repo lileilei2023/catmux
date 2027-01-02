@@ -4,8 +4,9 @@
 // in the database: attempts, what they handed in, and receipts.
 
 import {
-  cellLabel,
+  cellLabel, splitText, parseFlowBlock,
   type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
+  type Item, type NeedsYouItem, type PlannedItem, type Task,
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
 import type { HostExec } from '../runners/detached.js';
@@ -29,10 +30,18 @@ interface Work {
 }
 
 const RETRY_MS = 30_000;
+/** The part of a plan a lane is given in its brief; the file has all of it. */
+const PLAN_IN_BRIEF = 12_000;
+
+/** The result of a step, as the ones after it are given it. */
+interface Earlier { step: string; attempt: string; text: string }
 /** A message that arrived shows in the chat's record within moments. */
 const CONFIRM_MS = 45_000;
-/** After its turn ends, how long a chat may take to show the call it made. */
-const GRACE_MS = 30_000;
+/**
+ * How long an idle chat must have shown nothing before it counts as done without doing what was asked. A turn
+ * that was already ending when the message went in reads as idle while the message is being worked on.
+ */
+const GRACE_MS = 2 * 60_000;
 
 export class Batches {
   constructor(private readonly e: FlowEngine) {}
@@ -63,16 +72,135 @@ export class Batches {
   }
 
   /** The definition is copied into the batch: a change to it later is for the next one. */
-  create(projectId: string, sessionId: string | null, definition: Definition, task: { request: string; brief?: string | null }): Batch {
+  create(projectId: string, sessionId: string | null, definition: Definition, task: { request: string; brief?: string | null; event?: number }): Batch {
     const batch = this.e.store.atomic(() => {
       const made = this.store.createBatch(projectId, sessionId, definition);
       const { attempt } = this.store.addAttempt({ batch_id: made.id, step_id: 'task', attempt: 1, status: 'passed' });
       this.store.addOutput(attempt.id, 'request', task.request);
       if (task.brief) this.store.addOutput(attempt.id, 'brief', task.brief);
+      if (task.event != null) this.store.addOutput(attempt.id, 'event', String(task.event));
       return made;
     });
     void this.kick(batch.id);
     return batch;
+  }
+
+  // ---- From the chat, and back to it ----
+
+  private said(sessionId: string) {
+    return this.e.db.listEvents(sessionId, { limit: 500 }).filter((x) => x.kind === 'user' && !x.payload.relay);
+  }
+
+  /**
+   * The chat answered that a change is wanted. Only a message that went out
+   * under such a pipeline counts; one batch for each message.
+   */
+  fromBrief(sessionId: string, written: string): void {
+    const session = this.e.db.getSession(sessionId);
+    if (!session) return;
+    const said = this.said(sessionId);
+    const last = said.at(-1);
+    if (last?.payload.research !== true) return;
+    const definition = this.store.chosen(this.e.project(session.project_id));
+    if (!definition?.plan.some((x) => x.on)) return;
+    const mine = this.store.listBatches({ sessionId });
+    if (mine.some((x) => this.output(this.row(x.id, 'task').last, 'event') === String(last.id))) return;
+    if (mine.some((x) => !batchOver(x))) {
+      this.e.note(sessionId, '上一批调研还没走完，这条没有另开一批。要换题目，先取消上一批再发。', 'warn');
+      return;
+    }
+    // A new conversation has nothing to sum up: the words themselves are the task.
+    const brief = said.length > 1 ? written || null : null;
+    this.create(session.project_id, sessionId, definition, { request: String(last.payload.text), brief, event: last.id });
+    this.e.note(sessionId, '开始调研。结果汇总好以后会出一张计划卡片，点头后才拆需求。', 'info', brief ?? undefined);
+  }
+
+  /** A list of requirements now would jump over the steps before it. */
+  skips(sessionId: string): boolean {
+    if (this.splitting(sessionId)) return false;
+    return this.said(sessionId).at(-1)?.payload.research === true || this.store.listBatches({ sessionId, open: true }).length > 0;
+  }
+
+  /** Nothing new from the chat since, for long enough. */
+  private quietSince(sessionId: string, since: number): boolean {
+    const last = this.e.db.listEvents(sessionId, { limit: 1 }).at(-1)?.created_at ?? 0;
+    return Date.now() - Math.max(since, last) > (this.e.graceMs ?? GRACE_MS);
+  }
+
+  /**
+   * The batch of this chat that has asked it to split, and has not had the answer. One that was given up on
+   * still takes it: the list that arrives late is the one the person nodded at.
+   */
+  private splitting(sessionId: string): { batch: Batch; attempt: Attempt; step: string } | null {
+    for (const batch of this.store.listBatches({ sessionId, open: true })) {
+      const step = this.cells(batch).find((x) => x.kind === 'split');
+      const attempt = step && this.row(batch.id, step.id).last;
+      const asked = attempt && (attempt.status === 'running' || attempt.status === 'failed') && this.store.listReceipts(attempt.id).some((x) => x.handoff === 'sending');
+      if (asked) return { batch, attempt, step: step.id };
+    }
+    return null;
+  }
+
+  /**
+   * Records the requirements and starts their lanes, together with the mark
+   * that this was done: a restart before or after finds one or the other, never
+   * half. null when no batch of this chat asked.
+   */
+  register(sessionId: string, planned: PlannedItem[]): { items: Item[]; tasks: Task[]; known: Item[] } | null {
+    const found = this.splitting(sessionId);
+    const session = this.e.db.getSession(sessionId);
+    if (!found || !session) return null;
+    const { batch, attempt } = found;
+    const plan = this.output(attempt, 'plan') ?? '';
+    const project = this.e.project(batch.project_id);
+    const own = this.e.store.pipelineFor(project);
+    const { content } = batch;
+    const detail = `计划（用户已经点头）：\n${plan.length > PLAN_IN_BRIEF ? `${plan.slice(0, PLAN_IN_BRIEF)}\n（后面省略，全文见 ${this.output(attempt, 'file')}）` : plan}`;
+    const done = this.e.store.atomic(() => {
+      const made = this.e.register(session, planned, {
+        pipeline: { id: batch.definition_id, name: this.store.get(batch.definition_id)?.name ?? own.name, lane: content.lane.length ? content.lane : own.lane, train: content.train.length ? content.train : own.train },
+        detail,
+      });
+      this.store.addReceipt(attempt.id, 'registered', sessionId);
+      this.store.endAttempt(attempt.id, 'passed');
+      this.store.setBatch(batch.id, 'done');
+      return made;
+    });
+    this.settleCards(batch.id);
+    return done;
+  }
+
+  /** The button on a plan's card. It stands for the plan it showed and no other. */
+  async approve(card: NeedsYouItem): Promise<void> {
+    const { batchId, stepId, attempt, version } = card.payload as { batchId: string; stepId: string; attempt: number; version: string };
+    await this.e.serial(`batch ${batchId}`, async () => {
+      const batch = this.open(batchId);
+      const tried = this.store.listAttempts(batchId).find((x) => x.step_id === stepId && x.attempt === attempt);
+      const row = this.row(batchId, stepId);
+      if (!tried || row.last?.id !== tried.id || tried.status !== 'waiting' || this.planBefore(batch, stepId) !== version) {
+        throw new Error('计划已经换了新版本，这张卡片不再有效');
+      }
+      this.e.store.atomic(() => {
+        this.store.addReceipt(tried.id, 'approved', batch.session_id);
+        this.store.endAttempt(tried.id, 'passed');
+        this.store.setBatch(batchId, 'running');
+        this.settleCards(batchId, stepId);
+      });
+    });
+    await this.kick(batchId);
+  }
+
+  /** The try whose result is the plan a wait stands before, as things are now. */
+  private planBefore(batch: Batch, stepId: string): string | null {
+    let version: string | null = null;
+    for (const cell of this.cells(batch)) {
+      if (cell.id === stepId) break;
+      if (cell.kind !== 'ask' && cell.kind !== 'group') continue;
+      const row = this.row(batch.id, cell.kind === 'group' ? cell.gather.id : cell.id);
+      if (row.state === 'skipped') continue;
+      version = row.state === 'passed' ? row.last!.id : 'pending';
+    }
+    return version ?? 'request';
   }
 
   /** Runs the gathering, or a step that failed, once more; the others keep what they have. */
@@ -81,11 +209,12 @@ export class Batches {
       const batch = this.open(batchId);
       const row = this.row(batchId, stepId);
       if (!row.last || row.state === 'running' || row.state === 'waiting') throw new Error('这一步还没有结束，不用重试');
-      // What came after it was made from the old result; only the gathering has nothing after it to redo yet.
+      // What came after it was made from the old result. A card to nod at is simply made anew.
       if (row.state === 'passed' && !this.isLastPassed(batch, stepId)) throw new Error('后面的步骤已经用过这份结果，不能只重做这一步');
       this.store.addAttempt({ batch_id: batchId, step_id: stepId, attempt: row.last.attempt + 1, agent: row.last.agent, status: 'waiting' });
       this.store.setBatch(batchId, 'running');
       this.settleCards(batchId, stepId);
+      for (const wait of this.cells(batch)) if (wait.kind === 'wait') this.settleCards(batchId, wait.id, 'dismissed');
     });
     await this.kick(batchId);
   }
@@ -93,7 +222,7 @@ export class Batches {
   cancel(batchId: string): void {
     this.open(batchId);
     this.store.setBatch(batchId, 'cancelled');
-    this.settleCards(batchId);
+    this.settleCards(batchId, undefined, 'dismissed');
   }
 
   /**
@@ -133,6 +262,8 @@ export class Batches {
     if (batchOver(batch)) return [];
     const row = this.row(batch.id, stepId);
     const stuck = row.state === 'waiting' && row.last !== null && row.last.agent !== 'codex' && this.waitingFor(batch, row.last) !== null;
+    if (this.cells(batch).find((c) => c.id === stepId)?.kind === 'split') return row.state === 'failed' ? ['retry'] : [];
+    if (this.cells(batch).find((c) => c.id === stepId)?.kind === 'wait') return [];
     if (row.state !== 'failed' && row.state !== 'interrupted' && !stuck) return [];
     const group = this.cells(batch).find((c): c is PlanGroup => c.kind === 'group' && c.steps.some((s) => s.id === stepId));
     // Going on without one needs another that has, or may still bring, a result.
@@ -142,6 +273,12 @@ export class Batches {
 
   /** Why a try that has not ended is not getting on; null when it is. */
   private waitingFor(batch: Batch, attempt: Attempt): string | null {
+    const kind = this.cells(batch).find((x) => x.id === attempt.step_id)?.kind;
+    if (kind === 'wait') return attempt.status === 'waiting' ? '等你在计划卡片上点头' : null;
+    if (kind === 'split' && attempt.status === 'waiting') {
+      const own = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
+      return own ? this.e.chatBlocker(own, false) : '源对话已经删除';
+    }
     if (attempt.agent === 'codex' || (attempt.status !== 'waiting' && attempt.status !== 'running')) return null;
     const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
     if (!chat) return '源对话已经删除';
@@ -155,16 +292,17 @@ export class Batches {
     return this.e.db.listNeedsYou({ status: 'pending' }).filter((x) => x.payload.batchId === batchId && (!stepId || x.payload.stepId === stepId));
   }
 
-  private settleCards(batchId: string, stepId?: string): void {
+  /** dismissed: overtaken by something newer, so that a click on it is refused. */
+  private settleCards(batchId: string, stepId?: string, status: 'resolved' | 'dismissed' = 'resolved'): void {
     for (const card of this.cards(batchId, stepId)) {
-      const data = this.e.db.resolveNeedsYou(card.id, { decision: 'accept' }, 'resolved');
+      const data = this.e.db.resolveNeedsYou(card.id, { decision: status === 'resolved' ? 'accept' : 'dismiss' }, status);
       if (data) this.e.ctx.sse.broadcast({ type: 'needs_you', data });
     }
   }
 
-  private card(batch: Batch, title: string, payload: Record<string, unknown>): void {
+  private card(batch: Batch, title: string, payload: Record<string, unknown>, kind: 'blocked' | 'review' = 'blocked'): void {
     if (!batch.session_id || !this.e.db.getSession(batch.session_id)) return;
-    const data = this.e.db.createNeedsYou({ session_id: batch.session_id, task_id: null, kind: 'blocked', title: title.slice(0, 200), payload: { batchId: batch.id, ...payload } });
+    const data = this.e.db.createNeedsYou({ session_id: batch.session_id, task_id: null, kind, title: title.slice(0, 200), payload: { batchId: batch.id, ...payload } });
     this.e.ctx.sse.broadcast({ type: 'needs_you', data });
   }
 
@@ -174,11 +312,12 @@ export class Batches {
     const choices = this.choices(batch, stepId);
     if (!row.last || !choices.length) return;
     const why = this.output(row.last, 'error') ?? this.waitingFor(batch, row.last)!;
+    const kind = this.cells(batch).find((x) => x.id === stepId)?.kind;
     // Only what does not pass by itself is worth a card.
     if (row.state === 'waiting' && !/归档|开不了|只有终端|删除/.test(why)) return;
     this.e.store.atomic(() => {
       if (!this.store.addReceipt(row.last!.id, 'asked').created) return;
-      this.card(batch, `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
+      this.card(batch, kind === 'split' ? '拆需求没有成功' : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
     });
   }
 
@@ -201,7 +340,8 @@ export class Batches {
   private isLastPassed(batch: Batch, stepId: string): boolean {
     const order = this.cells(batch).flatMap((c) => (c.kind === 'group' ? [...c.steps.map((s) => s.id), c.gather.id] : [c.id]));
     const tried = new Set(this.store.listAttempts(batch.id).map((x) => x.step_id));
-    return order.slice(order.indexOf(stepId) + 1).every((id) => !tried.has(id));
+    const waits = new Set(this.cells(batch).filter((c) => c.kind === 'wait').map((c) => c.id));
+    return order.slice(order.indexOf(stepId) + 1).every((id) => !tried.has(id) || waits.has(id));
   }
 
   private output(attempt: Attempt | null, kind: string): string | null {
@@ -221,26 +361,110 @@ export class Batches {
     const batch = this.store.getBatch(batchId);
     if (!batch || batchOver(batch)) return;
     /** The result of the last step that had one, which the next one is given. */
-    let earlier: { step: string; text: string } | null = null;
+    let earlier: Earlier | null = null;
     for (const cell of this.cells(batch)) {
       if (cell.kind === 'group') {
-        const out: { step: string; text: string } | null = await this.group(batch, cell, earlier);
+        const out: Earlier | null = await this.group(batch, cell, earlier);
         if (!out) return;
         earlier = out;
       } else if (cell.kind === 'ask') {
         const [row] = await this.advance(batch, [this.askWork(batch, cell, earlier)]);
         if (row.state !== 'passed' && row.state !== 'skipped') return this.rest(batch, [row]);
-        if (row.state === 'passed') earlier = { step: cell.id, text: this.output(row.last, 'result')! };
-      } else {
-        // Waiting for the person and splitting come after the results are in.
-        return this.store.setBatch(batchId, 'waiting');
-      }
+        if (row.state === 'passed') earlier = { step: cell.id, attempt: row.last!.id, text: this.output(row.last, 'result')! };
+      } else if (cell.kind === 'wait') {
+        if (!this.waited(batch, cell, earlier)) return this.store.setBatch(batchId, 'waiting');
+      } else return this.split(batch, cell, earlier);
     }
     this.store.setBatch(batchId, 'done');
   }
 
+  /** Whether the person has nodded at this version of the plan; shows it to them when they have not been asked. */
+  private waited(batch: Batch, cell: PlanStep, earlier: Earlier | null): boolean {
+    const version = earlier?.attempt ?? 'request';
+    let { last } = this.row(batch.id, cell.id);
+    if (!last || this.output(last, 'source') !== version) {
+      this.settleCards(batch.id, cell.id, 'dismissed');
+      const plan = earlier?.text ?? this.task(batch).request;
+      last = this.e.store.atomic(() => {
+        const { attempt } = this.store.addAttempt({ batch_id: batch.id, step_id: cell.id, attempt: (last?.attempt ?? 0) + 1, status: 'waiting' });
+        this.store.addOutput(attempt.id, 'source', version);
+        this.store.addOutput(attempt.id, 'plan', plan);
+        return attempt;
+      });
+    }
+    if (last.status === 'passed') return true;
+    const attempt = last;
+    if (batch.session_id && this.e.db.getSession(batch.session_id)) {
+      this.e.store.atomic(() => {
+        if (!this.store.addReceipt(attempt.id, 'asked').created) return;
+        const differences = differencesOf(this.output(attempt, 'plan')!);
+        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认」才拆需求`, {
+          reason: 'batch_approve', stepId: cell.id, attempt: attempt.attempt, version,
+          detail: [cell.prompt, this.output(attempt, 'plan'), differences ? `分歧：\n${differences}` : '', '忽略这张卡片＝这一批不做了。'].filter(Boolean).join('\n\n'),
+        }, 'review');
+      });
+    }
+    return false;
+  }
+
+  /** Has the chat split the plan into requirements. Its answer comes in through `register`. */
+  private async split(batch: Batch, cell: PlanStep, earlier: Earlier | null): Promise<void> {
+    if (this.row(batch.id, cell.id).state === 'todo') this.store.addAttempt({ batch_id: batch.id, step_id: cell.id, attempt: 1, status: 'waiting' });
+    const { last, state } = this.row(batch.id, cell.id);
+    const attempt = last!;
+    if (state === 'passed') return this.store.setBatch(batch.id, 'done');
+    if (state !== 'waiting' && state !== 'running') return this.rest(batch, [{ last, state }]);
+    const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
+    if (!chat) { this.fail(batch, attempt, '源对话已经删除，没法拆需求'); return this.store.setBatch(batch.id, 'waiting'); }
+    const claude = (chat.agent_cli ?? 'claude') === 'claude' && chat.runner_mode === 'native';
+    const sent = this.store.listReceipts(attempt.id).find((x) => x.handoff === 'sending');
+    if (!sent) {
+      const plan = earlier?.text ?? this.task(batch).request;
+      const file = await writeMaterial(this.exec(batch), batch.id, `plan-${attempt.attempt}.md`, plan);
+      await this.e.handOver(chat.id, async (session) => {
+        if (batchOver(this.store.getBatch(batch.id)!)) return;
+        this.e.store.atomic(() => {
+          this.store.addOutput(attempt.id, 'plan', plan);
+          this.store.addOutput(attempt.id, 'file', file);
+          this.store.addReceipt(attempt.id, 'sending', session.id, sendMark(attempt.id));
+          this.store.beginAttempt(attempt.id);
+        });
+        try {
+          await this.e.ctx.deliver(session, `${splitText(file, session.agent_cli)}\n${sendMark(attempt.id)}`, { batch: batch.id });
+        } catch (err) {
+          this.fail(batch, attempt, `消息没能送进对话：${errorText(err)}。到终端看一眼；确认没送到再点重试，不会自动重发`);
+        }
+      }, false);
+      this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
+      return this.rest(batch, [this.row(batch.id, cell.id)]);
+    }
+
+    const idle = !['running', 'needs_you'].includes(chat.status);
+    // The reply may have come while Saidone was away, so that nobody registered it.
+    const events = this.e.db.listEvents(chat.id, { limit: 500 });
+    const from = events.findIndex((x) => x.kind === 'user' && String(x.payload.text ?? '').includes(sent.detail!));
+    const replied = from >= 0 ? events.slice(from + 1).filter((x) => x.kind === 'assistant' && !x.parent_tool_use_id).map((x) => parseFlowBlock(String(x.payload.text ?? ''))).find((x) => x?.kind === 'plan') : undefined;
+    if (replied?.kind === 'plan' && idle) { this.e.ctx.flow.settle(chat.id, replied.items); return; }
+
+    let delivered = this.store.listReceipts(attempt.id).find((x) => x.handoff === 'delivered');
+    if (!delivered && claude && chat.claude_session_id && await arrived(this.exec(batch), chat.claude_session_id, sent.detail!)) {
+      delivered = this.store.addReceipt(attempt.id, 'delivered', chat.id).receipt;
+    }
+    const age = Date.now() - (delivered ?? sent).created_at;
+    if (claude && !delivered && age > (this.e.confirmMs ?? CONFIRM_MS)) {
+      this.fail(batch, attempt, '对话记录里没有这条消息，可能粘贴了没有回车。到终端看一眼；确认没送到再点重试，不会自动重发');
+    } else if ((delivered || !claude) && (chat.archived || ['interrupted', 'error', 'done'].includes(chat.status))) {
+      this.fail(batch, attempt, '对话中断了，没有给出需求清单');
+    } else if ((delivered || !claude) && chat.status === 'idle' && this.quietSince(chat.id, (delivered ?? sent).created_at)) {
+      this.fail(batch, attempt, '对话这一轮结束了，也没有给出需求清单');
+    } else {
+      this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
+    }
+    return this.rest(batch, [this.row(batch.id, cell.id)]);
+  }
+
   /** Side by side; gathered once, when every one of them is in. */
-  private async group(batch: Batch, cell: PlanGroup, earlier: { step: string; text: string } | null): Promise<{ step: string; text: string } | null> {
+  private async group(batch: Batch, cell: PlanGroup, earlier: Earlier | null): Promise<Earlier | null> {
     const steps = cell.steps.filter((x) => x.on);
     const rows = await this.advance(batch, steps.map((s) => this.askWork(batch, s, earlier)));
     if (!readyToGather(rows)) { this.rest(batch, rows); return null; }
@@ -255,10 +479,10 @@ export class Batches {
       },
     }]);
     if (row.state !== 'passed') { this.rest(batch, [row]); return null; }
-    return { step: cell.gather.id, text: this.output(row.last, 'result')! };
+    return { step: cell.gather.id, attempt: row.last!.id, text: this.output(row.last, 'result')! };
   }
 
-  private askWork(batch: Batch, step: PlanStep, earlier: { step: string; text: string } | null): Work {
+  private askWork(batch: Batch, step: PlanStep, earlier: Earlier | null): Work {
     return {
       id: step.id, label: labelOf(step), worker: workerOf(step), step,
       text: async () => askText({
@@ -385,7 +609,7 @@ export class Batches {
     if (chat.archived || ['interrupted', 'error', 'done'].includes(chat.status)) {
       return this.fail(batch, attempt, chat.archived ? '对话归档了，子代理没有做完' : '对话中断了，子代理没有做完');
     }
-    if (found.state === 'none' && delivered && chat.status === 'idle' && Date.now() - delivered.created_at > (this.e.graceMs ?? GRACE_MS)) {
+    if (found.state === 'none' && delivered && chat.status === 'idle' && this.quietSince(chat.id, delivered.created_at)) {
       return this.fail(batch, attempt, '对话这一轮结束了也没有开子代理');
     }
     this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));

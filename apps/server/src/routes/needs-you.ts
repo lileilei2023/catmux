@@ -55,6 +55,22 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
       // Settled in the terminal in the meantime: typing now would go into the next message.
       if (existing.status !== 'pending' && isAsked(existing)) return reply.code(200).send(existing);
 
+      // A plan's card. Only its button lets the batch go on, and an old card lets nothing through.
+      if (existing.payload.reason === 'batch_approve') {
+        const { decision } = body.resolution;
+        if (existing.status !== 'pending') {
+          return existing.status === 'resolved' && existing.resolution?.decision === decision ? reply.code(200).send(existing) : reply.code(409).send({ error: '这张卡片已经过期' });
+        }
+        if (decision === 'dismiss' || decision === 'deny') ctx.engine.batches.cancel(String(existing.payload.batchId));
+        else if (decision !== 'accept' && decision !== 'approve') return reply.code(400).send({ error: '只能确认或忽略' });
+        else {
+          try { await ctx.engine.batches.approve(existing); } catch (err) {
+            return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return reply.code(200).send(ctx.db.getNeedsYou(req.params.id));
+      }
+
       // A card of a step with no result: the button picks what happens, and the card is closed by that.
       if (existing.payload.reason === 'batch_step' && body.resolution.decision !== 'dismiss') {
         const { decision, answer } = body.resolution;
