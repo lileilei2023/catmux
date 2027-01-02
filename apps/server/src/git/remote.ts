@@ -12,7 +12,7 @@ export function sshRunner(host: RemoteHost, opts?: ExecRemoteCommandOptions): Co
     if (!options?.cwd) throw new Error('SSH 命令缺少工作目录');
     const script = [
       'cd ' + shellQuoteRemotePath(options.cwd) + ' || { echo "远端仓库路径不可用" >&2; exit 1; }',
-      'export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 GIT_PAGER=cat',
+      'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1 GIT_PAGER=cat',
       'exec ' + [cmd, ...args].map(shellQuote).join(' '),
     ].join('; ');
     return execRemoteCommand(host, loginCommand(without255(script)), {
