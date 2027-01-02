@@ -4,6 +4,7 @@ import { listOpenTrains, listTrains } from '../api/flowApi';
 import { HistoryList } from '../components/HistoryList';
 import { Icon } from '../components/Icon';
 import { ItemRow } from '../components/ItemRow';
+import { NewerPipelines } from '../components/NewerPipeline';
 import { NeedCard, StuckLane } from '../components/NeedCard';
 import { Pool } from '../components/Pool';
 import { TrainCard } from '../components/TrainCard';
@@ -92,6 +93,7 @@ export function HomePage() {
   const active = groups.active.filter(e => !underWay.some(v => v.train.id === e.item.train_id));
   const byItem = new Map(home.map(e => [e.item.id, e]));
   const loose = groups.ready.filter(e => !e.item.train_id || (!asking.has(e.item.train_id) && !underWay.some(v => v.train.id === e.item.train_id)));
+  const carried = loose.filter(e => e.carried); const own = loose.filter(e => !e.carried);
 
   if (!activeProject) return <section className="page"><div className="pageinner narrow"><div className="empty-state">
     <h3>先添加一个项目</h3>
@@ -134,14 +136,18 @@ export function HomePage() {
       <button type="button" className="btn primary" onClick={() => void reloadHome()}>重试</button>
     </div>}
 
+    <NewerPipelines entries={[...groups.active, ...loose]} projectName={projectName} />
     {active.length > 0 && <Section title="进行中" count={active.length}>
       {active.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
     </Section>}
     {underWay.length > 0 && <Section title="班车" count={underWay.length}>
       {underWay.map(v => <TrainCard key={v.train.id} view={v} entries={byItem} project={projectName(v.train.project_id)} />)}
     </Section>}
-    {loose.length > 0 && <Section title="改好了，等你合并" count={loose.length}>
-      {loose.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
+    {carried.length > 0 && <Section title="已并进别的 PR，等它合并" count={carried.length}>
+      {carried.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
+    </Section>}
+    {own.length > 0 && <Section title="改好了，等你合并" count={own.length}>
+      {own.map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}
     </Section>}
     {groups.done.length > 0 && <Section title="已完成" count={groups.done.length}>
       {groups.done.slice(0, DONE_SHOWN).map(e => <ItemRow key={e.item.id} entry={e} project={projectName(e.item.project_id)} />)}

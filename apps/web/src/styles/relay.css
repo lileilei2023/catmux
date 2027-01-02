@@ -3408,3 +3408,4 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .draft-pipeline select { flex: none; width: auto; max-width: 200px; }
 .card .need, .need-block .need { background: none; }
 .pipeline-choices .option small, .pipeline-choices + .option small { display: block; margin-top: 2px; }
+.notice .grow > span { display: block; }

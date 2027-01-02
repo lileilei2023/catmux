@@ -8,6 +8,7 @@ import {
   BLOCK_INFO,
   blockLabel,
   laneSteps,
+  type CarriedBy,
   MAX_STRIKE_RETRIES,
   buildLaneContinuePrompt,
   buildLanesPrompt,
@@ -63,6 +64,7 @@ import { finishTrain, pollPullRequests } from './finish.js';
 import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
 import { prepareLaneAgents } from './lane-agents.js';
+import { pollCarriers } from './newer-pipeline.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
 import { kickAfterQuota, quotaHold, waiveQuota } from './quota.js';
 import { aboutLane } from './lane-name.js';
@@ -137,6 +139,8 @@ export class FlowEngine {
   public readonly codex: CodexRunner;
   public stopped = false;
 
+  /** Finished lanes that are on their way in somebody else's pull request; found again after a restart. */
+  readonly carried = new Map<string, CarriedBy>();
   private readonly hostExecFor: (host: RemoteHost | null) => HostExec;
   private readonly walking = new Map<string, { done: Promise<void>; again: boolean }>();
   private readonly locks = new Map<string, Promise<unknown>>();
@@ -198,6 +202,7 @@ export class FlowEngine {
     this.recovering = this.recover(branches).catch(() => {});
     this.every(this.options.pollPullRequestsMs ?? 45_000, async () => {
       await pollPullRequests(this);
+      await pollCarriers(this);
       await noticeMerged(this, branches);
     });
     void this.reconcileExecutions().catch((err) => console.warn('[relay-server] execution reconciliation:', err));

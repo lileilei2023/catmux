@@ -75,6 +75,7 @@ export {
   type TrustedPrComment,
   type FailedCiCheck,
   type PrSignalsResult,
+  listOpenPullRequests,
 } from './pr.js';
 
 export { listOpenIssues, readIssue, type OpenIssue } from './issues.js';

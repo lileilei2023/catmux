@@ -6,6 +6,7 @@ import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
 import { DepartError, depart, departure, fixLanePullRequest, resyncPullRequest, skipTrainStep } from '../scheduler/finish.js';
+import { goByNewer } from '../scheduler/newer-pipeline.js';
 import { backToPool, completeItem, handOver, switchPipeline } from '../scheduler/manual.js';
 import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
@@ -244,6 +245,12 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const wanted = req.body?.pipeline_id;
     if (typeof wanted !== 'string' || !wanted) return reply.code(400).send({ error: '请选择一条流水线' });
     try { return await switchPipeline(ctx, req.params.id, wanted); } catch (err) { return failed(reply, err); }
+  });
+
+  app.post<{ Body: { task_ids?: unknown } }>('/api/tasks/newer-pipeline', async (req, reply) => {
+    const ids = req.body?.task_ids;
+    if (!strings(ids) || !ids.length) return reply.code(400).send({ error: '没有选择 lane' });
+    try { return await goByNewer(engine, [...new Set(ids)]); } catch (err) { return failed(reply, err); }
   });
 
   /** skip-review is what pages from before call it. */

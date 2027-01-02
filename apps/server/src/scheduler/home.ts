@@ -2,6 +2,8 @@
 
 import { blockLabel, type Stage, type HomeEntry, type HomeGroup, type Item, type ItemDetail, type NeedsYouItem, type PullRequest, type QuotaHold, type Run, type Task, type Train } from '@relay/shared';
 import type { FlowEngine } from './engine.js';
+import { aheadOf, newerOf } from './newer-pipeline.js';
+import { enabled } from './engine.js';
 import { itemActions } from './manual.js';
 import { stagesOf } from './record.js';
 import { quotaHold } from './quota.js';
@@ -40,6 +42,10 @@ function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | 
       if (block?.kind === 'custom') return `正在跑「${blockLabel(block)}」`;
       return (block?.kind === 'confirm' && train.merged_sha ? '已合进主干，等你确认发布' : block && TRAIN_STEP[block.kind]) || (e.waitsForTime(train) ? '已上车，等发车时间' : '已上车');
     }
+    const carried = task && e.carried.get(task.id);
+    if (carried) return `已并进 PR #${carried.number}，等它合并`;
+    const newer = task && !train ? newerOf(e, task) : null;
+    if (newer) return `流水线改过了，下一步：${newer.next[0]}`;
     const pr = r.prs.find((x) => x.task_id === item.task_id && x.kind === 'lane');
     return pr?.remote_number ? `等你合并 PR #${pr.remote_number}` : item.note ?? '改好了，等你看';
   }
@@ -63,9 +69,11 @@ function wayOf(e: FlowEngine, task: Task | null | undefined, train: Train | null
   const known = ways?.get(key);
   if (known) return known;
   const on = train && (task.status === 'boarded' || task.status === 'pr_ready' || task.status === 'done') ? train : null;
-  const blocks = on ? e.trainBlocks(on) : e.pipelineOf(task).train.filter((x) => x.on);
+  // Finished by the old version: what the new one still has in store belongs to its way.
+  const ahead = task.status === 'pr_ready' && !on ? aheadOf(e, task) : null;
+  const blocks = ahead ? enabled(ahead.pipeline.train) : on ? e.trainBlocks(on) : e.pipelineOf(task).train.filter((x) => x.on);
   const way = [
-    ...stagesOf(e.blocksOf(task), e.store.listRuns({ taskId: task.id }), task.block_index),
+    ...stagesOf(ahead ? enabled(ahead.pipeline.lane) : e.blocksOf(task), e.store.listRuns({ taskId: task.id }), ahead ? ahead.at : task.block_index),
     ...stagesOf(blocks, on ? e.store.listRuns({ trainId: on.id }).filter((x) => !x.task_id) : [], on ? (e.trainOver(on) && on.status !== 'aborted' ? blocks.length : on.block_index ?? null) : null)
       .map((x) => ({ ...x, train: true })),
   ];
@@ -86,8 +94,11 @@ function entry(e: FlowEngine, item: Item, r: Records): HomeEntry {
   });
   const group: HomeGroup = needs_you.length || item.status === 'blocked' ? 'needs_you' : closed ? 'done' : item.status === 'ready' ? 'ready' : 'active';
   const hold = holdOf(e, item, task);
+  const newer = task && !closed ? newerOf(e, task) : null;
+  const carried = task && !closed ? e.carried.get(task.id) : undefined;
   return { item, group, step: hold?.text ?? step(e, item, task, train, r), ...(hold ? { hold } : {}), unseen: item.updated_at > item.seen_at, needs_you,
     ...(!closed && task?.block_index != null ? { pipeline: (({ id, name }) => ({ id, name }))(e.pipelineOf(task)) } : {}),
+    ...(newer ? { newer } : {}), ...(carried ? { carried } : {}),
     builder: task?.block_index != null ? e.builderOf(task) : null, ...(closed ? {} : { stages: wayOf(e, task, train, r.ways) }) };
 }
 

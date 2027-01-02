@@ -82,6 +82,7 @@ export const skipLaneStep = (taskId: string) => send<unknown>('POST', `/api/task
 export const skipTrainStep = (trainId: string) => send<unknown>('POST', `/api/trains/${id(trainId)}/skip-step`);
 export const retryLane = (taskId: string) => send<unknown>('POST', `/api/tasks/${id(taskId)}/retry`);
 /** A stopped lane goes on by another pipeline. `earlier`: branches where the work was found already written. */
+export const goByNewerPipeline = (task_ids: string[]) => send<{ lanes: number }>('POST', '/api/tasks/newer-pipeline', { task_ids });
 export const switchLanePipeline = (taskId: string, pipeline_id: string) => send<{ task: Task; earlier: string[] }>('POST', `/api/tasks/${id(taskId)}/pipeline`, { pipeline_id });
 export const listTrains = () => requestJson<{ items: Train[] }>('/api/trains').then(r => r.items ?? []);
 /** Trains under way, with where they are. */

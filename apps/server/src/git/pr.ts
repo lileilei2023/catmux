@@ -139,6 +139,13 @@ export async function viewPullRequest(cwd: string, number: number, opts: GitHubO
   return remotePr(await ghJson(cwd, ['pr', 'view', String(number), '--json', PR_FIELDS], opts) as Record<string, unknown>);
 }
 
+export async function listOpenPullRequests(cwd: string, opts: GitHubOpts = {}): Promise<Array<{ number: number; url: string; title: string; head: string; base: string }>> {
+  const list = await ghJson(cwd, ['pr', 'list', '--state', 'open', '--limit', '50', '--json', 'number,url,title,headRefName,baseRefName'], opts);
+  return (Array.isArray(list) ? list as Array<Record<string, unknown>> : []).map((x) => ({
+    number: Number(x.number), url: String(x.url ?? ''), title: String(x.title ?? ''), head: String(x.headRefName ?? ''), base: String(x.baseRefName ?? ''),
+  }));
+}
+
 export interface PullRequestDraft {
   head: string;
   base: string;

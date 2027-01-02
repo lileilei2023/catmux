@@ -174,6 +174,22 @@ export interface HomeEntry {
   hold?: QuotaHold | null;
   /** Name of the pipeline its lane goes through; it may have been chosen for this lane alone. */
   pipeline?: { id: string; name: string };
+  /** That pipeline was edited since, and the lane could go on by the new version. */
+  newer?: NewerPipeline;
+  /** An open pull request that is not Relay's own has its commits already. */
+  carried?: CarriedBy;
+}
+
+export interface CarriedBy { number: number; url: string; title: string }
+export interface NewerPipeline {
+  id: string;
+  name: string;
+  /** The steps still ahead, by name. */
+  next: string[];
+  /** What it does without asking anybody first. */
+  unasked: string[];
+  /** It is finished by the old version and goes nowhere by itself. */
+  waits: boolean;
 }
 
 export interface QuotaHold {

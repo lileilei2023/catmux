@@ -77,7 +77,7 @@ export class GitHub {
   }
 
   private json(pr: FakePr) {
-    return { number: pr.number, url: `https://github.com/o/r/pull/${pr.number}`, title: pr.title, state: pr.state, isDraft: pr.draft, mergeCommit: pr.sha ? { oid: pr.sha } : null, headRefOid: null,
+    return { number: pr.number, url: `https://github.com/o/r/pull/${pr.number}`, title: pr.title, state: pr.state, isDraft: pr.draft, mergeCommit: pr.sha ? { oid: pr.sha } : null, headRefOid: null, headRefName: pr.head, baseRefName: pr.base,
       statusCheckRollup: pr.ci ? [{ name: 'ci/test', status: 'COMPLETED', conclusion: pr.ci }] : [], comments: this.comments, reviews: [] };
   }
 
