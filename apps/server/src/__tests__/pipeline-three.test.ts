@@ -1,12 +1,12 @@
 // Pipelines with steps before requirements are split: saved and chosen like any other, written by a model.
 
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { BUILTIN_PIPELINES, newPlanStep, putCell, takeCell, validateDefinition, whyNot, type Pipeline, type PipelineProposal, type PlanCell, type PlanGroup } from '@relay/shared';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { BUILTIN_PIPELINES, TEMPLATE_IDS, newPlanStep, putCell, takeCell, validateDefinition, whyNot, type Pipeline, type PipelineProposal, type PlanCell, type PlanGroup } from '@relay/shared';
 import { world, type World } from './flow-world.js';
 
 let w: World;
 beforeEach(async () => { w = await world(); });
-afterEach(async () => { await w.close(); });
+afterEach(async () => { vi.unstubAllEnvs(); await w.close(); });
 const url = (rest: string) => `/api/projects/${w.projectId}/${rest}`;
 const { lane, train } = BUILTIN_PIPELINES[0];
 const draft = (plan: PlanCell[] = structuredClone(BUILTIN_PIPELINES.find((p) => p.id === 'builtin:research_both')!.plan), name = '调研') => ({ name, plan, lane, train });
@@ -19,13 +19,33 @@ const answer = (x: object) => '看完了。\n\n```relay-pipeline\n' + JSON.strin
 const proposal = () => w.cards('pipeline_ready').at(-1)?.payload.proposal as PipelineProposal | undefined;
 const apply = () => w.post(url('pipelines/apply'), { need_id: w.cards('pipeline_ready').at(-1)?.id });
 
-it('is chosen for a project and deleted like any other pipeline', async () => {
+it('shows and saves all of it: the switch that closed it is gone', async () => {
+  vi.stubEnv('SAIDONE_PIPELINE_PREVIEW', '0');
+  expect((await w.handle.app.inject({ url: '/api/pipeline-preview' })).statusCode).toBe(404);
+  const saved = await save();
+  expect(saved.statusCode).toBe(201);
+  expect(saved.json().plan.map((x: PlanCell) => x.kind)).toEqual(['group', 'wait', 'split']);
+  expect((await w.post('/api/my-blocks', { name: '查', project_id: null, block: { kind: 'ask', prompt: '查' } })).statusCode).toBe(201);
+  expect((await choose('x')).statusCode).toBe(400);
+  expect((await w.post(url('pipelines/assist'), { text: '加调研', definition: { draft: draft([newPlanStep('split')]) } })).statusCode).toBe(202);
+  expect(await own()).toEqual([saved.json()]);
+});
+
+it('is chosen for a project, given up again and deleted like any other pipeline', async () => {
+  for (const id of TEMPLATE_IDS) expect(validateDefinition(BUILTIN_PIPELINES.find((p) => p.id === id)!)).toEqual([]);
+  const other = (await save({ name: '别的', plan: [] })).json();
   const made: Pipeline = (await save()).json();
+  const before = w.db.getProject(w.projectId)!;
   expect((await choose(made.id)).statusCode).toBe(200);
   expect(chosen()).toBe(made.id);
+  expect(w.db.getProject(w.projectId)).toMatchObject({ pipeline_id: made.id, workflow_template: before.workflow_template });
+  expect((await own())[0]).toEqual(other);
+  await choose(null);
+  expect(chosen()).toBeNull();
   // A template may leave a request open; a project cannot run that.
   const open = (await save({ project_id: null, plan: [newPlanStep('ask'), newPlanStep('split')] })).json();
   expect((await choose(open.id)).statusCode).toBe(400);
+  await choose(made.id);
   await w.handle.app.inject({ method: 'DELETE', url: `/api/pipelines/${made.id}` });
   expect(chosen()).toBeNull();
 });
@@ -81,6 +101,8 @@ it('takes a plan with things side by side from a model, and saves it only once a
   await put(made.id, { name: '先调研', plan: [] });
   expect((await apply()).statusCode).toBe(409);
   expect((await own())[0]).toMatchObject({ id: made.id, plan: [] });
+  expect(await own()).toHaveLength(1);
+  expect((await own())[0].updated_at).toBeGreaterThan(made.updated_at);
 }, 30_000);
 
 it('says what keeps an answer from being used', async () => {

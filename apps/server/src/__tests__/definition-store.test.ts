@@ -44,11 +44,22 @@ describe('new tables', () => {
     const made = () => db.db.prepare(`SELECT name FROM sqlite_master WHERE name IN (${NEW_TABLES.map(() => '?').join()})`).all(...NEW_TABLES);
     expect(made()).toEqual([]);
 
-    db.flow.definitions.createBatch(p.id, null, pipeline(p.id));
+    const def = pipeline(p.id);
+    db.flow.definitions.createBatch(p.id, null, def);
     expect(made()).toHaveLength(NEW_TABLES.length);
+    db.flow.updatePipeline(def.id, { name: '新的', ...content, train: [] });
     expect(db.getProject(p.id)!.pipeline_id).toBe(own.id);
     expect(db.flow.getPipeline(own.id)).toEqual(own);
     expect(db.flow.pinnedPipeline('tasks', task.id)).toEqual({ id: own.id, name: own.name, lane: own.lane, train: own.train });
+  });
+
+  it('keeps a choice only until another pipeline is chosen', () => {
+    const p = project();
+    const def = pipeline(p.id);
+    db.updateProject(p.id, { pipeline_id: def.id });
+    expect(db.flow.pipelineFor(db.getProject(p.id)!).id).toBe(def.id);
+    db.updateProject(p.id, { pipeline_id: 'builtin:direct_pr' });
+    expect(db.flow.pipelineFor(db.getProject(p.id)!).id).toBe('builtin:direct_pr');
   });
 
   it('keeps one row for a try, its result and its handoff, however often they are written', () => {
@@ -74,8 +85,11 @@ describe('new tables', () => {
     const batch = store.createBatch(p.id, null, made);
     const att = store.addAttempt({ batch_id: batch.id, step_id: 's', attempt: 1 }).attempt;
     store.addOutput(att.id, 'report', 'x');
-    db.flow.updatePipeline(made.id, { name: '新的', ...content, train: [] });
+    const next = db.flow.updatePipeline(made.id, { name: '新的', ...content, train: [] })!;
+    expect(next.train).toEqual([]);
     expect(store.getBatch(batch.id)!.content).toEqual(content);
+    // Which save it began with is kept with it.
+    expect(store.getBatch(batch.id)).toMatchObject({ definition_id: made.id, definition_version: made.updated_at });
     db.deleteProjectCascade(p.id);
     for (const table of [...NEW_TABLES, 'pipeline_plans']) expect(db.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
   });

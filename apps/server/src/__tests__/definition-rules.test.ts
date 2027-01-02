@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  BUILTIN_PIPELINES, PLAN_INFO, definitionProblems, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
+  ALL_SETTINGS, BUILTIN_PIPELINES, PLAN_INFO, definitionProblems, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
   type DefinitionDraft, type PipelineBlock, type PlanCell, type PlanStep,
 } from '@relay/shared';
 import { definitionOf } from '../scheduler/pipeline-draft.js';
@@ -69,7 +69,9 @@ describe('what can be saved', () => {
     for (const p of BUILTIN_PIPELINES) expect(definitionOf(p).problems).toBeUndefined();
   });
 
-  it('refuses unknown settings instead of dropping them', () => {
+  it('takes the blocks and groups before the split, and refuses unknown settings instead of dropping them', () => {
+    for (const kind of ['ask', 'wait', 'split', 'group', 'gather']) expect(ALL_SETTINGS[kind]).toBeDefined();
+    expect(definitionOf(research()).problems).toBeUndefined();
     const lane = train.lane.map((x) => (x.kind === 'check' ? { ...x, criteria: ['要过'], labels: ['a'] } : x));
     expect(definitionOf({ name: 'x', lane, train: train.train }).problems).toEqual(['「检查」的设置「criteria」不认识', '「检查」的设置「labels」不认识']);
     const bad = train.lane.map((x) => (x.kind === 'develop' ? { ...x, model: 'gpt-nothing' } : x));
@@ -88,11 +90,14 @@ describe('what can be saved', () => {
       expect(res.statusCode).toBe(400);
       expect(res.json().error).toContain(why);
     }
-    const made = (await w.post('/api/pipelines', { ...body, plan: research().plan })).json();
-    expect(made.plan.map((x: PlanCell) => x.kind)).toEqual(['group', 'wait', 'split']);
+    const made = (await w.post('/api/pipelines', body)).json();
     const put = (payload: object) => w.handle.app.inject({ method: 'PUT', url: `/api/pipelines/${made.id}`, payload });
+    const added = await put({ ...made, plan: research().plan });
+    expect(added.statusCode).toBe(200);
+    expect((await w.get(`/api/pipelines?projectId=${w.projectId}`)).pipelines.at(-1)).toEqual(added.json());
+    expect(added.json().plan.map((x: PlanCell) => x.kind)).toEqual(['group', 'wait', 'split']);
     // Saved without a word about them, they stay; an empty list takes them away.
-    expect((await put({ ...body, name: '改名' })).json()).toMatchObject({ name: '改名', plan: made.plan });
+    expect((await put({ ...body, name: '改名' })).json()).toMatchObject({ name: '改名', plan: added.json().plan });
     expect((await put({ ...body, plan: [] })).json().plan).toEqual([]);
     // A setting of another kind of block is left out, as it always was.
     const more = await put({ ...body, lane: train.lane.map((x) => ({ ...x, rounds: 2 })) });
