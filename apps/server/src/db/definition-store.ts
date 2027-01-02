@@ -201,6 +201,10 @@ export class DefinitionStore {
       }));
   }
 
+  deleteBlock(id: string): boolean {
+    return Number(this.prepare('DELETE FROM my_blocks WHERE id = ?').run(id).changes) > 0;
+  }
+
   // ---- A project's choice ----
 
   /** The old choice stays as it is, and is what an older build goes by. */

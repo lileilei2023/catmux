@@ -9,6 +9,7 @@ import {
   type NewArtifactNotice,
   type NewNeedsYouRequest,
   type NormalizedEvent,
+  type RemoteHost,
   type RunnerCallbacks,
   type SessionStatus,
   type UsageDelta,
@@ -25,6 +26,7 @@ import {
   resolvePtyHelperInvocation,
   removeProjectClaudeHooks,
 } from '../runners/native/index.js';
+import { RemoteJsonlObserver } from '../runners/remote/remote-jsonl-observer.js';
 
 const tempDirs: string[] = [];
 
@@ -401,6 +403,51 @@ describe('Lane 1B — Test 2: Read-Only JSONL Incremental Observer (0-Token)', (
       pathOrRef: `${cwd}/src/routes.ts`,
     });
 
+    observer.stop();
+  });
+});
+
+describe('Lane 1B — a poll asked for while one is under way', () => {
+  // The last look before a chat's observer is stopped is such a poll: what it does not wait for is lost.
+  it.each(['local', 'remote'])('returns only once what was there to read has been read (%s)', async (kind) => {
+    const file = path.join(makeTempDir('relay-claude-poll-'), 'chat.jsonl');
+    const line = (text: string) => `${JSON.stringify({ type: 'assistant', isSidechain: false, message: { id: text, role: 'assistant', content: [{ type: 'text', text }] } })}\n`;
+    const seen: unknown[] = [];
+    const callbacks = { onEvent: (e: NormalizedEvent) => { if (e.kind === 'assistant') seen.push(e.payload.text); } };
+    const options = { sessionId: 's', cwd: '/w', claudeSessionId: 'c' };
+    const observer = kind === 'local'
+      ? new JsonlSessionObserver({ ...options, transcriptPath: file }, callbacks)
+      : new RemoteJsonlObserver({
+        ...options, host: {} as RemoteHost, remoteTranscriptPath: file,
+        execRemoteFn: async (_host, _command, at) => {
+          const chunk = fs.readFileSync(file).subarray(at!.byteOffset);
+          await new Promise((r) => setTimeout(r, 20));
+          return { exitCode: 0, stdout: chunk, stderr: '' };
+        },
+      }, callbacks);
+    fs.writeFileSync(file, line('一'));
+    const first = observer.pollNow();
+    fs.appendFileSync(file, line('二'));
+    await observer.pollNow();
+    observer.stop();
+    expect(seen).toEqual(['一', '二']);
+    await first;
+  });
+
+  it('does not wait for the polls that come after it, however slow the reading', async () => {
+    let reads = 0;
+    const observer: RemoteJsonlObserver = new RemoteJsonlObserver({
+      sessionId: 's', cwd: '/w', claudeSessionId: 'c', host: {} as RemoteHost,
+      // Every read is overtaken by the next tick of the polling, as over a slow line.
+      execRemoteFn: async () => {
+        await new Promise((r) => setTimeout(r, 1));
+        if ((reads += 1) < 50) void observer.pollNow();
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    }, { onEvent: () => {} });
+    void observer.pollNow();
+    await observer.pollNow();
+    expect(reads).toBeLessThan(5);
     observer.stop();
   });
 });

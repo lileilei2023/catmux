@@ -492,6 +492,7 @@ export class RemoteNativeCliRunner implements RunnerAdapter {
         knownId,
         sent: () => managed.sent,
         catchUp: again || Boolean(knownId),
+        newCli: !again && agentCli === 'codex',
         pollIntervalMs: this.options.jsonlPollIntervalMs ?? 1000,
       }, codexStatusCallbacks(cb, () => !managed.link.closed && this.sessions.get(input.sessionId) === managed, again, agentCli === 'agy' ? 'Antigravity' : 'Codex'))
       : null;

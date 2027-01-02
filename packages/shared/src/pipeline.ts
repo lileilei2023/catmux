@@ -294,6 +294,8 @@ export interface PlanStep extends PlanWorker {
 /** Brings the results of a group together; a step of its own, so that it can be run again alone. */
 export interface PlanGather extends PlanWorker {
   id: string;
+  /** What the gathered result is called. */
+  name?: string;
 }
 
 /** Steps done side by side. It holds steps only: there are no groups in groups. */
@@ -356,7 +358,7 @@ const WORKER = ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'prompt
 export const ALL_SETTINGS: Opened = {
   ...OPENED,
   ask: ['name', ...WORKER], wait: ['name', 'prompt'], split: ['name', 'prompt'],
-  group: [], gather: WORKER,
+  group: [], gather: ['name', ...WORKER],
 };
 
 const SHAPE = new Set(['kind', 'on', 'id', 'steps', 'gather']);

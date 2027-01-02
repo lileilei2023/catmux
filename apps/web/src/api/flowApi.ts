@@ -2,6 +2,10 @@
 import type {
   BatchPlan,
   CommandSuggestions,
+  Definition,
+  DefinitionDraft,
+  MyBlock,
+  PlanStep,
   Departure,
   HistoryResponse,
   HomeEntry,
@@ -31,7 +35,7 @@ import type {
   TrainDetail,
   TrainView,
 } from '@relay/shared';
-import { requestJson } from './request';
+import { ApiError, requestJson } from './request';
 
 const id = encodeURIComponent;
 const send = <T,>(method: string, url: string, body: unknown = {}) =>
@@ -154,3 +158,31 @@ export const listTasks = (projectId: string) =>
 /** Only an API key may work unattended, so what a schedule picks up is marked for it. */
 export const queueForSchedule = (project_id: string, title: string) =>
   send<unknown>('POST', '/api/tasks', { project_id, title, description: '', runner_mode: 'api_sdk', status: 'ready' });
+
+// ---- Pipelines in three parts, behind the server's test switch ----
+
+export const getPipelinePreview = () => requestJson<{ open: boolean }>('/api/pipeline-preview').then(r => r.open);
+export const listDefinitions = (projectId: string) =>
+  requestJson<{ definitions: Definition[] }>(`/api/definitions?projectId=${id(projectId)}`).then(r => r.definitions);
+export const listMyBlocks = (projectId: string) =>
+  requestJson<{ blocks: MyBlock[] }>(`/api/my-blocks?projectId=${id(projectId)}`).then(r => r.blocks);
+export const deleteMyBlock = (blockId: string) => requestJson<unknown>(`/api/my-blocks/${id(blockId)}`, { method: 'DELETE' });
+export const getProjectDefinition = (projectId: string) =>
+  requestJson<{ definition_id: string | null }>(`/api/projects/${id(projectId)}/definition`).then(r => r.definition_id);
+export const setProjectDefinition = (projectId: string, definition_id: string | null) =>
+  send<{ definition_id: string | null }>('PUT', `/api/projects/${id(projectId)}/definition`, { definition_id });
+
+/** Saved by name. With several of that name the server changes none, and says which there are. */
+export type SavedByName<T> = { saved: T; created: boolean; choices?: never } | { choices: T[]; saved?: never };
+async function saveByName<T>(url: string, body: object): Promise<SavedByName<T>> {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({})) as { choices?: T[]; problems?: string[]; error?: string };
+  if (res.status === 409 && data.choices) return { choices: data.choices };
+  if (!res.ok) throw new ApiError(data.problems?.join('；') || data.error || `${res.status} ${res.statusText}`, res.status);
+  return { saved: data as T, created: res.status === 201 };
+}
+/** `project_id` null: for every project. `id` says which one is meant. */
+export const saveDefinition = (project_id: string | null, draft: DefinitionDraft, definitionId?: string) =>
+  saveByName<Definition>('/api/definitions', { ...draft, project_id, ...(definitionId ? { id: definitionId } : {}) });
+export const saveMyBlock = (name: string, block: PlanStep, blockId?: string, project_id: string | null = null) =>
+  saveByName<MyBlock>('/api/my-blocks', { name, block, project_id, ...(blockId ? { id: blockId } : {}) });
