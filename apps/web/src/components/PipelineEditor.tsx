@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, definitionProblems, type MyBlock, type PlanStep, type Problem, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
+import { BLOCK_INFO, DEFAULT_ROUNDS, DEFAULT_TIMEOUT_MIN, PIPELINE_LIMITS, mayContinue, blockLabel, pipelineCautions, pipelineIdForTemplate, isShipped, isTemplate, definitionProblems, TEMPLATE_IDS, outlineText, type MyBlock, type PlanStep, type Problem, type Pipeline, type PipelineProposal, type PipelineBlock, type PipelineDraft, type PipelineUsage } from '@relay/shared';
 import { createPipeline, deleteMyBlock, deletePipeline, listMyBlocks, saveMyBlock, getPipelineExtras, getPipelineUsage, listPipelines, savePipeline, sharePipeline, templateSeen, useTemplateHere, type PipelineExtras } from '../api/flowApi';
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
@@ -249,6 +249,8 @@ export function PipelineEditor() {
   const [myBlocks, setMyBlocks] = useState<MyBlock[]>([]);
   const [extras, setExtras] = useState<PipelineExtras | null>(null);
   const [making, setMaking] = useState(false);
+  /** Choosing what a new one starts from. */
+  const [starting, setStarting] = useState(false);
 
   const load = useCallback(async () => {
     if (!projectId) return;
@@ -260,7 +262,7 @@ export function PipelineEditor() {
   const live = Boolean(extras?.trial?.running);
   // A chat that starts, answers or stops changes who is being asked.
   const moods = sessions.filter(s => s.project_id === projectId).map(s => s.status[0]).join('');
-  useEffect(() => { setExtras(null); setMaking(false); }, [projectId]);
+  useEffect(() => { setExtras(null); setMaking(false); setStarting(false); }, [projectId]);
   useEffect(() => { void look(); }, [look, pipelinesVersion, moods, needsYou.length]);
   useEffect(() => {
     if (!live) return;
@@ -376,6 +378,13 @@ export function PipelineEditor() {
     await load();
     pick(made.id);
   });
+  const create = (from: Pipeline) => run(async () => {
+    const made = await createPipeline(activeProject!.id, { ...draftOf(from), name: freeName(from.name) });
+    await load();
+    setStarting(false);
+    setBroken([]);
+    setSelectedId(made.id);
+  });
   const share = () => openPromptDialog({
     mode: 'confirm', title: `把「${current!.name}」存为公共模板？`, confirmLabel: '存为模板',
     description: '所有项目都能看到和使用。只存步骤和顺序，不带本项目的命令；别的项目用的时候会换成它自己的。',
@@ -423,10 +432,13 @@ export function PipelineEditor() {
         return (own.length > 0 || title === '本项目') && <div key={title} className="pipe-group"><span className="small">{title}</span><div className="pipe-list" role="group" aria-label={`${title}的流水线`}>
           {own.map(p => <button key={p.id} type="button" aria-pressed={p.id === current.id} onClick={() => pick(p.id)}>
             <span className="cut">{p.name}</span>{p.id === usedId && <span className="tag green">在用</span>}{changed(p) && <span className="tag orange">未保存</span>}{extras?.news[p.id] && <span className="tag blue">模板有更新</span>}</button>)}
+          {title === '本项目' && <button type="button" className="is-make" aria-expanded={starting} onClick={() => setStarting(!starting)}><Icon name="Plus" size={13} />新建</button>}
           {title === '本项目' && !make && !making && own.length > 0 && <button type="button" className="is-make" onClick={() => setMaking(true)}><Icon name="WandSparkles" size={13} />AI 生成</button>}
         </div></div>;
       })}
     </div>
+    {starting && <ul className="plainlist pipe-templates" aria-label="从模板新建">{TEMPLATE_IDS.map(id => list.find(p => p.id === id)!).map(p => <li key={p.id}>
+      <button type="button" disabled={busy} onClick={() => void create(p)}><b>{p.name}</b><span className="small">{outlineText(p)}</span></button></li>)}</ul>}
     {error && <div className="notice err">没能刷新：{error}</div>}
     <div className="row wrap pipe-head">
       <input type="text" value={shown.name} aria-label="流水线名称" disabled={broken.length > 0} onChange={e => change({ name: e.target.value })} />
@@ -447,6 +459,7 @@ export function PipelineEditor() {
       <button type="button" className="btn tiny primary" disabled={busy} onClick={() => void use()}>{dirty ? '保存并用在本项目' : '用在本项目'}</button></div>}
     {template && <p className="small">公共模板，所有项目都能用。用的时候会复制一份并填上那个项目的命令；在这里改，不影响已经在用的。</p>}
     {shipped && <p className="small">{current.description}。这是自带的，改了会另存成你自己的一份，原来的不变。</p>}
+    {shipped && <p className="small">{outlineText(current)}</p>}
     {proposals.filter(x => (x.payload.proposal as PipelineProposal).base === current.id).map(card)}
     {changing ? <Asking sessionId={changing.session_id} />
       : <AssistBar key={`ask ${current.id}`} project={activeProject} request={{ definition: { id: current.id, draft: { ...shown, plan: shown.plan ?? [] } } }} disabled={broken.length ? '先改好代码里的问题' : null} placeholder="说一句要改什么，例如：开工前让 Claude 和 Codex 同时调研" onSent={() => void look()} />}

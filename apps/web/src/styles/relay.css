@@ -3426,6 +3426,9 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .pipe-acts p { flex-basis: 100%; margin: 0; }
 .pipe-mine { display: inline-flex; align-items: center; }
 .pipe-unused { margin: 8px 0; gap: 10px; }
+.pipe-templates { display: grid; gap: 6px; margin: 10px 0 0; }
+.pipe-templates button { display: grid; justify-items: start; gap: 2px; width: 100%; height: auto; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: var(--r-l); background: var(--bg); text-align: left; white-space: normal; }
+.pipe-templates button:hover { background: var(--hover); }
 .pb-plan-changes { grid-column: 1 / -1; }
 @media (max-width: 900px) { .pipe-par { grid-template-columns: minmax(0, 1fr); } }
 

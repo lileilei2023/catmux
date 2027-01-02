@@ -23,7 +23,7 @@ it('follows a train from boarding to history, with what went wrong on the way', 
   await w.wait(() => w.flow.listRuns({ taskId: w.lane('B').id }).some((x) => x.block === 'merge' && x.status === 'passed'));
 
   let [view] = await open();
-  expect(view).toMatchObject({ phase: 'boarding', step: '还有 1 条 lane 没做完', pipeline: '班车', cautions: [], waiting_since: null });
+  expect(view).toMatchObject({ phase: 'boarding', step: '还有 1 条 lane 没做完', pipeline: '直接做', cautions: [], waiting_since: null });
   expect(view.lanes.map((x) => [x.key, x.state])).toEqual([['A', 'building'], ['B', 'aboard']]);
   expect(view.stages.map((x) => x.state)).toEqual(['todo', 'todo', 'todo', 'todo']);
   expect(view.lanes[1].stages.every((x) => x.state === 'passed')).toBe(true);

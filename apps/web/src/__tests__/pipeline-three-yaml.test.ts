@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { newPlanStep, startDefinition, validateDefinition, withIds, type DefinitionDraft, type PlanGroup, type PlanStep } from '@relay/shared';
+import { BUILTIN_PIPELINES, newPlanStep, validateDefinition, withIds, type DefinitionDraft, type PlanGroup, type PlanStep } from '@relay/shared';
 import { PLAN_YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
 
-const draft = (): DefinitionDraft => ({ ...startDefinition('research'), description: '' });
+const draft = (): DefinitionDraft => {
+  const { name, plan, lane, train } = structuredClone(BUILTIN_PIPELINES.find(p => p.id === 'builtin:research_both')!);
+  return withIds({ name, plan, lane, train, description: '' });
+};
 
 describe('a pipeline in three parts as text', () => {
   it('comes back as it was: side by side, gathering, waiting and splitting', () => {

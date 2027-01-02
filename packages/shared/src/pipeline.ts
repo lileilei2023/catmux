@@ -129,14 +129,25 @@ const b = (kind: BlockKind, extra: Partial<PipelineBlock> = {}): PipelineBlock =
   ...extra,
 });
 
+const SHIPPING = () => ({ lane: [b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')], train: [b('check'), b('confirm'), b('merge'), b('release')] });
+const look = (id: string, agent: 'claude' | 'codex', name: string, prompt: string): PlanStep => ({ id, kind: 'ask', on: true, name, agent, prompt });
+const CODE = () => look('code', 'claude', '代码现状', '调研现有代码是怎么做的，哪些地方会受影响');
+const READ_AND_SPLIT = (): PlanCell[] => [{ id: 'look', kind: 'wait', on: true, name: '看计划', prompt: '方案和要花的时间' }, { id: 'split', kind: 'split', on: true }];
+
 export const BUILTIN_PIPELINES: Pipeline[] = [
+  { id: 'builtin:train', name: '直接做', description: '不调研，一句话直接拆需求开工', ...SHIPPING() },
+  { id: 'builtin:research', name: '先调研再做', description: '开工前先看一遍代码，写出计划给你看', plan: [CODE(), ...READ_AND_SPLIT()], ...SHIPPING() },
   {
-    id: 'builtin:train', name: '班车', description: '每条 lane 一个 PR，攒成一趟车，确认后合进主干并发布',
-    lane: [b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
-    train: [b('check'), b('confirm'), b('merge'), b('release')],
+    id: 'builtin:research_both', name: '两家同时调研再做', description: 'Claude 和 Codex 同时调研，汇总成计划给你看',
+    plan: [{ id: 'both', kind: 'group' as const, on: true, steps: [CODE(), look('options', 'codex', '可选方案', '调研可选方案和别人的做法，写出各自的代价')], gather: { id: 'sum', name: '计划' } }, ...READ_AND_SPLIT()],
+    ...SHIPPING(),
   },
   {
-    id: 'builtin:discuss', name: '先讨论再做', description: '独立的 Claude 和 Codex 先讨论出一份计划，你点头后再拆需求，之后和班车一样',
+    id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
+    lane: [b('prepare'), b('develop'), b('check')], train: [],
+  },
+  {
+    id: 'builtin:discuss', name: '先讨论再做', description: '独立的 Claude 和 Codex 先讨论出一份计划，你点头后再拆需求，之后和「直接做」一样',
     lane: [b('discuss'), b('prepare'), b('develop'), b('check'), b('open_pr'), b('merge')],
     train: [b('check'), b('confirm'), b('merge'), b('release')],
   },
@@ -149,11 +160,10 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
     lane: [b('prepare'), b('develop'), b('check'), b('open_pr', { labels: ['train'] })],
     train: [b('confirm'), b('release')],
   },
-  {
-    id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
-    lane: [b('prepare'), b('develop'), b('check')], train: [],
-  },
 ].map((p) => ({ plan: [] as PlanCell[], ...p, project_id: null, created_at: 0, updated_at: 0 }));
+
+/** The ones offered when a new pipeline is made. */
+export const TEMPLATE_IDS = ['builtin:train', 'builtin:research', 'builtin:research_both', 'builtin:changes_only'];
 
 export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;
@@ -293,6 +303,27 @@ export function pipelineCautions(
     out.push({ level: 'info', text: has(lane, 'open_pr') ? 'PR 开好后由你合并' : `改完留在工作树里，由你合并；合进 ${project.branch} 后 Saidone 会认出来并收尾` });
   }
   return out;
+}
+
+/** The steps of a pipeline in the order they are walked, by the names the page shows them under. */
+export function outline(p: { plan?: PlanCell[]; lane: PipelineBlock[]; train: PipelineBlock[] }, /** false: the chat cannot lead a discussion. */ talks = true): Array<{ label: string; train?: boolean }> {
+  const plan = (p.plan ?? []).filter((x) => x.on).flatMap((x) => (x.kind === 'group'
+    ? [{ label: x.steps.filter((s) => s.on).map(cellLabel).join('＋') }, { label: x.gather.name?.trim() || '汇总' }]
+    : [{ label: cellLabel(x) }]));
+  return [...plan, ...p.lane.filter((x) => x.on && (talks || x.kind !== 'discuss')).map((x) => ({ label: blockLabel(x) })),
+    ...p.train.filter((x) => x.on).map((x) => ({ label: blockLabel(x), train: true }))];
+}
+
+/** One line: the order of the steps, which are done side by side, and where it stops to ask. */
+export function outlineText(p: { plan?: PlanCell[]; lane: PipelineBlock[]; train: PipelineBlock[] }): string {
+  const beside = new Set((p.plan ?? []).flatMap((x) => (x.on && x.kind === 'group' ? [x.steps.filter((s) => s.on).map(cellLabel).join('＋')] : [])));
+  const order = outline(p).map((x) => (beside.has(x.label) ? `${x.label}（同时做）` : x.label)).join(' → ');
+  const stops = [
+    ...(p.plan ?? []).filter((x) => x.on && x.kind === 'wait').map(cellLabel),
+    ...p.lane.filter((x) => x.on && x.kind === 'discuss' && x.ask !== false).map(() => '看计划'),
+    ...p.train.filter((x) => x.on && x.kind === 'confirm').map(() => '上线前确认'),
+  ];
+  return `${order}。${stops.length ? `会停下来问你：${stops.join('、')}` : '不会停下来问你'}`;
 }
 
 // ============================================================================
