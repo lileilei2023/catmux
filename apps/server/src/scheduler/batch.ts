@@ -317,7 +317,7 @@ export class Batches {
     if (row.state === 'waiting' && !/归档|开不了|只有终端|删除/.test(why)) return;
     this.e.store.atomic(() => {
       if (!this.store.addReceipt(row.last!.id, 'asked').created) return;
-      this.card(batch, kind === 'split' ? '拆需求没有成功' : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
+      this.card(batch, kind === 'split' ? `「${label}」没有成功` : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
     });
   }
 
@@ -430,7 +430,7 @@ export class Batches {
           this.store.beginAttempt(attempt.id);
         });
         try {
-          await this.e.ctx.deliver(session, `${splitText(file, session.agent_cli)}\n${sendMark(attempt.id)}`, { batch: batch.id });
+          await this.e.ctx.deliver(session, `${splitText(file, session.agent_cli, cell.prompt)}\n${sendMark(attempt.id)}`, { batch: batch.id });
         } catch (err) {
           this.fail(batch, attempt, `消息没能送进对话：${errorText(err)}。到终端看一眼；确认没送到再点重试，不会自动重发`);
         }

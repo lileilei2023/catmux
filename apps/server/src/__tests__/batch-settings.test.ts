@@ -85,3 +85,19 @@ it('names the step and passes on what it asks for', async () => {
   expect(readFileSync(sent.task, 'utf8')).toMatch(/你在做「查调用方」[\s\S]*重点看导出/);
 }, 30_000);
 
+it('shows the name and words of a wait on its card, and those of the split in what the chat is told', async () => {
+  const { chat, cc } = await run([ask('甲'), { id: 'nod', kind: 'wait', on: true, name: '先给我过目', prompt: '看看有没有漏' }, { id: 'split', kind: 'split', on: true, name: '分活', prompt: '界面和接口分开' }]);
+  await job();
+  codex.finish('请做', '结论');
+  const card = await w.wait(() => w.cards('batch_approve')[0]);
+  expect(card.title).toContain('先给我过目');
+  expect(card.payload.detail).toContain('看看有没有漏');
+  w.chat.say(chat, '好');
+  await w.post(`/api/needs-you/${card.id}/resolve`, { resolution: { decision: 'accept' } });
+  const sent = await w.wait(() => w.chat.to(chat).find((x) => x.includes('计划已经由用户点头')));
+  expect(sent).toContain('拆的时候注意（用户在流水线里写的）：界面和接口分开');
+  // The chat is lost before it answers: the card says which step it was.
+  cc.took(sent);
+  w.db.updateSession(chat, { status: 'interrupted' });
+  expect((await w.wait(() => w.cards('batch_step')[0])).title).toContain('分活');
+}, 30_000);

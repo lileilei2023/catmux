@@ -61,8 +61,9 @@ export function parseBrief(text: string): { task: string } | null {
 }
 
 /** Sent once the person has agreed to the plan. */
-export function splitText(file: string, agent: AgentCli = 'claude'): string {
-  return ['Saidone：计划已经由用户点头。现在按它拆需求。', `计划全文在这个文件里，先读它：${file}`, planRules(agent === 'codex' ? HAND_OVER_CODEX : HAND_OVER)].join('\n');
+export function splitText(file: string, agent: AgentCli = 'claude', mind?: string): string {
+  return ['Saidone：计划已经由用户点头。现在按它拆需求。', `计划全文在这个文件里，先读它：${file}`,
+    ...(mind?.trim() ? [`拆的时候注意（用户在流水线里写的）：${mind.trim()}`] : []), planRules(agent === 'codex' ? HAND_OVER_CODEX : HAND_OVER)].join('\n');
 }
 
 export const RELAY_OUT_NOTE = '要交给人看的结果请写到环境变量 RELAY_OUT 指向的目录；Saidone 会自动把里面的文件显示在「产物」。代码仍写在工作区。';
