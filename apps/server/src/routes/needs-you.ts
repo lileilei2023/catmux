@@ -10,6 +10,7 @@ import type {
 import { isAsked, MenuError } from '../runners/menu-watcher.js';
 import { depart } from '../scheduler/finish.js';
 import type { RouteContext } from './context.js';
+import { isChoice } from './batches.js';
 
 async function answerInTerminal(ctx: RouteContext, item: NeedsYouItem, session: Session, choice: { index: number } | { allow: boolean }): Promise<void> {
   // After a restart an idle chat is not attached until someone needs it.
@@ -53,6 +54,19 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
 
       // Settled in the terminal in the meantime: typing now would go into the next message.
       if (existing.status !== 'pending' && isAsked(existing)) return reply.code(200).send(existing);
+
+      // A card of a step with no result: the button picks what happens, and the card is closed by that.
+      if (existing.payload.reason === 'batch_step' && body.resolution.decision !== 'dismiss') {
+        const { decision, answer } = body.resolution;
+        const choice = decision === 'retry' ? 'retry' : answer;
+        if (!isChoice(choice)) return reply.code(400).send({ error: '要选：重试、换一方做，或只用现有的' });
+        try {
+          await ctx.engine.batches.choose(String(existing.payload.batchId), String(existing.payload.stepId), Number(existing.payload.attempt), choice);
+        } catch (err) {
+          return reply.code(409).send({ error: err instanceof Error ? err.message : String(err) });
+        }
+        return reply.code(200).send(ctx.db.getNeedsYou(req.params.id));
+      }
 
       let wroteNativeTerminal = false;
       const asking = isAsked(existing) ? ctx.db.getSession(existing.session_id) : null;

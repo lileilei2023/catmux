@@ -2,7 +2,10 @@
 // is doing, and what a person can do about it.
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { BatchChoice } from '@relay/shared';
 import type { RouteContext } from './context.js';
+
+export const isChoice = (x: unknown): x is BatchChoice => x === 'retry' || x === 'switch' || x === 'skip';
 
 export function registerBatchRoutes(app: FastifyInstance, ctx: RouteContext): void {
   const batches = () => ctx.engine.batches;
@@ -36,6 +39,12 @@ export function registerBatchRoutes(app: FastifyInstance, ctx: RouteContext): vo
 
   app.post<{ Params: { id: string }; Body: { stepId?: unknown } }>('/api/batches/:id/retry', async (req, reply) =>
     after(reply, req.params.id, () => batches().retry(req.params.id, String(req.body?.stepId ?? ''))));
+
+  app.post<{ Params: { id: string }; Body: { stepId?: unknown; attempt?: unknown; choice?: unknown } }>('/api/batches/:id/choose', async (req, reply) => {
+    const { stepId, attempt, choice } = req.body ?? {};
+    if (typeof stepId !== 'string' || typeof attempt !== 'number' || !isChoice(choice)) return reply.code(400).send({ error: '要写明哪一步、第几次、选什么' });
+    return after(reply, req.params.id, () => batches().choose(req.params.id, stepId, attempt, choice));
+  });
 
   app.post<{ Params: { id: string } }>('/api/batches/:id/cancel', async (req, reply) =>
     after(reply, req.params.id, () => batches().cancel(req.params.id)));

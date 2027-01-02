@@ -5,7 +5,7 @@
 
 import {
   cellLabel,
-  type Attempt, type Batch, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
+  type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
 import type { HostExec } from '../runners/detached.js';
@@ -85,6 +85,7 @@ export class Batches {
       if (row.state === 'passed' && !this.isLastPassed(batch, stepId)) throw new Error('后面的步骤已经用过这份结果，不能只重做这一步');
       this.store.addAttempt({ batch_id: batchId, step_id: stepId, attempt: row.last.attempt + 1, agent: row.last.agent, status: 'waiting' });
       this.store.setBatch(batchId, 'running');
+      this.settleCards(batchId, stepId);
     });
     await this.kick(batchId);
   }
@@ -92,6 +93,93 @@ export class Batches {
   cancel(batchId: string): void {
     this.open(batchId);
     this.store.setBatch(batchId, 'cancelled');
+    this.settleCards(batchId);
+  }
+
+  /**
+   * What a person picked for a step that has no result. Bound to the try it was
+   * picked for, so that a second click, or an old card, does nothing more.
+   */
+  async choose(batchId: string, stepId: string, attempt: number, choice: BatchChoice): Promise<void> {
+    await this.e.serial(`batch ${batchId}`, async () => {
+      const batch = this.store.getBatch(batchId);
+      const tried = this.store.listAttempts(batchId).find((x) => x.step_id === stepId && x.attempt === attempt);
+      if (!batch || !tried) throw new Error('这一步没有这次尝试');
+      const before = this.store.listReceipts(tried.id).find((x) => x.handoff === 'choice')?.detail;
+      if (before === choice) return;
+      if (before) throw new Error('这一次已经选过别的了');
+      this.open(batchId);
+      const row = this.row(batchId, stepId);
+      if (row.last!.id !== tried.id) throw new Error('这一步后来又试过一次，看最新的那次');
+      if (!this.choices(batch, stepId).includes(choice)) throw new Error('现在不能这样选');
+      this.e.store.atomic(() => {
+        this.store.addReceipt(tried.id, 'choice', null, choice);
+        if (row.state === 'waiting') {
+          this.store.addOutput(tried.id, 'error', this.waitingFor(batch, tried) ?? '没有做');
+          this.store.endAttempt(tried.id, choice === 'skip' ? 'skipped' : 'interrupted');
+        } else if (choice === 'skip') this.store.endAttempt(tried.id, 'skipped');
+        if (choice !== 'skip') {
+          const agent = choice === 'retry' ? tried.agent : tried.agent === 'codex' ? 'claude' : 'codex';
+          this.store.addAttempt({ batch_id: batchId, step_id: stepId, attempt: tried.attempt + 1, agent, status: 'waiting' });
+        }
+        this.store.setBatch(batchId, 'running');
+        this.settleCards(batchId, stepId);
+      });
+    });
+    await this.kick(batchId);
+  }
+
+  private choices(batch: Batch, stepId: string): BatchChoice[] {
+    if (batchOver(batch)) return [];
+    const row = this.row(batch.id, stepId);
+    const stuck = row.state === 'waiting' && row.last !== null && row.last.agent !== 'codex' && this.waitingFor(batch, row.last) !== null;
+    if (row.state !== 'failed' && row.state !== 'interrupted' && !stuck) return [];
+    const group = this.cells(batch).find((c): c is PlanGroup => c.kind === 'group' && c.steps.some((s) => s.id === stepId));
+    // Going on without one needs another that has, or may still bring, a result.
+    const others = group?.steps.filter((s) => s.on && s.id !== stepId).some((s) => ['passed', 'running', 'waiting'].includes(this.row(batch.id, s.id).state));
+    return [...(stuck ? [] : ['retry' as const]), 'switch', ...(others ? ['skip' as const] : [])];
+  }
+
+  /** Why a try that has not ended is not getting on; null when it is. */
+  private waitingFor(batch: Batch, attempt: Attempt): string | null {
+    if (attempt.agent === 'codex' || (attempt.status !== 'waiting' && attempt.status !== 'running')) return null;
+    const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
+    if (!chat) return '源对话已经删除';
+    if (attempt.status === 'waiting') return this.e.chatBlocker(chat);
+    return chat.status === 'needs_you' ? '源对话在等你回答' : null;
+  }
+
+  // ---- Cards ----
+
+  private cards(batchId: string, stepId?: string) {
+    return this.e.db.listNeedsYou({ status: 'pending' }).filter((x) => x.payload.batchId === batchId && (!stepId || x.payload.stepId === stepId));
+  }
+
+  private settleCards(batchId: string, stepId?: string): void {
+    for (const card of this.cards(batchId, stepId)) {
+      const data = this.e.db.resolveNeedsYou(card.id, { decision: 'accept' }, 'resolved');
+      if (data) this.e.ctx.sse.broadcast({ type: 'needs_you', data });
+    }
+  }
+
+  private card(batch: Batch, title: string, payload: Record<string, unknown>): void {
+    if (!batch.session_id || !this.e.db.getSession(batch.session_id)) return;
+    const data = this.e.db.createNeedsYou({ session_id: batch.session_id, task_id: null, kind: 'blocked', title: title.slice(0, 200), payload: { batchId: batch.id, ...payload } });
+    this.e.ctx.sse.broadcast({ type: 'needs_you', data });
+  }
+
+  /** Asks about a step that has no result, once for each try. */
+  private askAbout(batch: Batch, stepId: string, label: string): void {
+    const row = this.row(batch.id, stepId);
+    const choices = this.choices(batch, stepId);
+    if (!row.last || !choices.length) return;
+    const why = this.output(row.last, 'error') ?? this.waitingFor(batch, row.last)!;
+    // Only what does not pass by itself is worth a card.
+    if (row.state === 'waiting' && !/归档|开不了|只有终端|删除/.test(why)) return;
+    this.e.store.atomic(() => {
+      if (!this.store.addReceipt(row.last!.id, 'asked').created) return;
+      this.card(batch, `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
+    });
   }
 
   private open(batchId: string): Batch {
@@ -182,6 +270,10 @@ export class Batches {
 
   /** waiting while something is on its way or needs a person, running otherwise. */
   private rest(batch: Batch, rows: Row[]): void {
+    for (const { last } of rows) {
+      const work = last && this.cells(batch).flatMap((c) => (c.kind === 'group' ? [...c.steps, c.gather] : [c])).find((x) => x.id === last.step_id);
+      if (work) this.askAbout(batch, work.id, 'kind' in work ? cellLabel(work) : '汇总');
+    }
     const now = this.store.getBatch(batch.id)!;
     if (batchOver(now)) return;
     const status = rows.some((x) => x.state === 'running') ? 'running' : 'waiting';
@@ -329,6 +421,7 @@ export class Batches {
       const row = settleRow(attempts, id, (x) => this.store.listReceipts(x));
       return {
         id, kind, group, label, state: row.state,
+        waiting: row.last && !batchOver(batch) ? this.waitingFor(batch, row.last) : null, choices: this.choices(batch, id),
         differences: kind === 'gather' ? differencesOf(this.output(row.last, 'result') ?? '') : null,
         attempts: mine.map((a) => ({
           id: a.id, attempt: a.attempt, agent: a.agent, status: a.status, started_at: a.started_at, ended_at: a.ended_at,

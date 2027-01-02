@@ -501,6 +501,9 @@ export interface Receipt {
   created_at: number;
 }
 
+/** retry: the same again. switch: the other of Claude and Codex does it. skip: go on with what there is. */
+export type BatchChoice = 'retry' | 'switch' | 'skip';
+
 export interface BatchAttemptView {
   id: string;
   attempt: number;
@@ -526,6 +529,10 @@ export interface BatchStepView {
   attempts: BatchAttemptView[];
   /** What the gathering found the results to differ on. */
   differences: string | null;
+  /** What it is waiting for, when it is not at work; nobody else takes it over meanwhile. */
+  waiting: string | null;
+  /** What a person can do about the newest try. */
+  choices: BatchChoice[];
 }
 
 export interface BatchView {
