@@ -3,8 +3,11 @@
 // touched, and an older build does not see any of it.
 
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import type { Attempt, Batch, Definition, DefinitionContent, Project, Receipt, RunStatus, StepOutput } from '@relay/shared';
+import type {
+  Attempt, Batch, Definition, DefinitionContent, DefinitionDraft, MyBlock, Project, Receipt, RunStatus, SaveResult, StepOutput,
+} from '@relay/shared';
 import type { FlowStore } from './flow-store.js';
 
 type Row = Record<string, unknown>;
@@ -138,8 +141,9 @@ export class DefinitionStore {
       if (!old) return null;
       const now = Date.now();
       const json = JSON.stringify(content);
-      const before = JSON.stringify({ plan: old.plan, lane: old.lane, train: old.train });
-      const version = json === before ? old.version : old.version + 1;
+      // The same content written in another order of keys is the same content.
+      const same = isDeepStrictEqual({ plan: old.plan, lane: old.lane, train: old.train }, JSON.parse(json));
+      const version = same ? old.version : old.version + 1;
       if (version !== old.version) this.run('INSERT INTO definition_versions VALUES (?, ?, ?, ?)', id, version, json, now);
       this.run('UPDATE definitions SET name = ?, description = ?, version = ?, updated_at = ? WHERE id = ?', name, description, version, now, id);
       return this.get(id);
@@ -149,6 +153,52 @@ export class DefinitionStore {
   versionContent(id: string, version: number): DefinitionContent | null {
     const row = this.rows<{ content_json: string }>('SELECT content_json FROM definition_versions WHERE definition_id = ? AND version = ?', [id, version])[0];
     return row ? JSON.parse(row.content_json) : null;
+  }
+
+  /**
+   * Saves by name within one owner, a project or the templates: the same name
+   * again changes that one. `id` says which one is meant, whatever it is called.
+   */
+  save(projectId: string | null, draft: DefinitionDraft, id?: string): SaveResult<Definition> {
+    const name = draft.name.trim();
+    const content = { plan: draft.plan, lane: draft.lane, train: draft.train };
+    return this.flow.atomic(() => this.byName(this.read('WHERE d.project_id IS ?', [projectId]), name, id,
+      (old) => this.update(old.id, name, draft.description ?? '', content)!,
+      () => this.create(projectId, name, draft.description ?? '', content)));
+  }
+
+  private byName<T extends { id: string; name: string }>(owned: T[], name: string, id: string | undefined, update: (old: T) => T, create: () => T): SaveResult<T> {
+    const found = owned.filter((x) => (id ? x.id === id : x.name === name));
+    if (id && !found.length) return { status: 'gone' };
+    if (found.length > 1) return { status: 'choose', choices: found };
+    return found.length ? { status: 'updated', saved: update(found[0]) } : { status: 'created', saved: create() };
+  }
+
+  // ---- The user's own blocks ----
+
+  private readBlocks(where: string, args: SQLInputValue[]): MyBlock[] {
+    return this.rows<Row>(`SELECT * FROM my_blocks ${where} ORDER BY created_at, rowid`, args)
+      .map(({ block_json, ...rest }) => ({ ...rest, block: JSON.parse(String(block_json)) }) as unknown as MyBlock);
+  }
+
+  /** A project's own ones and those of every project. */
+  listBlocks(projectId?: string): MyBlock[] {
+    return projectId ? this.readBlocks('WHERE project_id = ? OR project_id IS NULL', [projectId]) : this.readBlocks('', []);
+  }
+
+  saveBlock(projectId: string | null, name: string, block: MyBlock['block'], id?: string): SaveResult<MyBlock> {
+    const json = JSON.stringify(block);
+    const one = (blockId: string) => this.readBlocks('WHERE id = ?', [blockId])[0];
+    return this.flow.atomic(() => this.byName(this.readBlocks('WHERE project_id IS ?', [projectId]), name.trim(), id,
+      (old) => {
+        this.run('UPDATE my_blocks SET name = ?, block_json = ?, updated_at = ? WHERE id = ?', name.trim(), json, Date.now(), old.id);
+        return one(old.id);
+      },
+      () => {
+        const made = newId('blk'); const now = Date.now();
+        this.run('INSERT INTO my_blocks VALUES (?, ?, ?, ?, ?, ?)', made, projectId, name.trim(), json, now, now);
+        return one(made);
+      }));
   }
 
   // ---- A project's choice ----

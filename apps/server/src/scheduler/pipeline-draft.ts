@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   ALL_SETTINGS, BLOCK_INFO, OPENED, PIPELINE_LIMITS, PLAN_INFO, PLAN_LIMITS, cellLabel, closedProblems, isCodexModel, isLaneEffort, isLaneModel, validateDefinition, withIds,
-  type DefinitionDraft, type Opened, type PipelineBlock, type PipelineDraft,
+  type DefinitionDraft, type Opened, type PipelineBlock, type PipelineDraft, type PlanStep,
 } from '@relay/shared';
 
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
@@ -118,6 +118,24 @@ export function definitionOf(body: unknown, options: { opened?: Opened; template
   const draft = withIds(parsed, () => randomUUID().slice(0, 8));
   const wrong = validateDefinition(draft, options.template);
   return wrong.length ? { problems: wrong } : { draft };
+}
+
+/** A step of the user's own, to be saved by its name and placed again. */
+export function myBlockOf(body: unknown, options: { opened?: Opened } = {}): Parsed<{ name: string; block: PipelineBlock | PlanStep }> {
+  const raw = isObject(body) && isObject(body.block) ? body.block : null;
+  const name = isObject(body) && typeof body.name === 'string' ? body.name.trim() : '';
+  if (!raw) return { problems: ['积木的内容不完整'] };
+  if (!name || name.length > 40) return { problems: ['给积木起个 40 字以内的名字'] };
+  const closed = closedProblems({ lane: [{ ...raw, name }] }, options.opened ?? OPENED);
+  if (closed.length) return { problems: closed };
+  if (raw.kind !== 'custom' && raw.kind !== 'ask' && raw.kind !== 'wait') return { problems: [`「${cellLabel(raw)}」不用存成我的积木`] };
+  const problems: string[] = [];
+  const block = cellOf({ on: true, ...raw, name }, problems);
+  if (!problems.length && block.kind === 'custom' && !block.command) problems.push(`「${name}」还没有写命令`);
+  if (!problems.length && block.kind === 'ask' && !block.prompt) problems.push(`「${name}」还没有写要它做什么`);
+  // It gets a number where it is placed, each time its own.
+  delete block.id;
+  return problems.length ? { problems } : { draft: { name, block: block as unknown as PipelineBlock | PlanStep } };
 }
 
 /** What the old pipelines cannot hold, and would be lost by saving it there. */

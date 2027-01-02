@@ -500,3 +500,6 @@ export interface Receipt {
   detail: string | null;
   created_at: number;
 }
+
+/** Saving by a name: kept once per owner. `choose`: several have the name already, and the user says which. */
+export type SaveResult<T> = { status: 'created' | 'updated'; saved: T } | { status: 'choose'; choices: T[] } | { status: 'gone' };

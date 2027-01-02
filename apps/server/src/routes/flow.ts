@@ -1,7 +1,7 @@
 // The home page, requirements, pipelines, pull requests and departures.
 
 import type { FastifyInstance, FastifyReply } from 'fastify';
-import { EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type Task } from '@relay/shared';
+import { EFFORT_ORDER, FLOW_AGENTS, PRIORITIES, getPermissionOptionsForAgent, isShipped, isTemplate, validatePipeline, type AgentCli, type Item, type PipelineAssistRequest, type PoolLaunchChoice, type PoolLaunchRequest, type PoolLaunchResponse, type PoolState, type Priority, type SaveResult, type Task } from '@relay/shared';
 import { execGit, revParse } from '../git/index.js';
 import { RunnerComplianceError } from '../runners/registry.js';
 import { suggestCommands } from '../scheduler/commands.js';
@@ -12,7 +12,7 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { applyProposal, askingNow, assist, seenTemplate, shareTemplate, templateNews, useTemplate } from '../scheduler/pipeline-ai.js';
-import { beyondPipelines, draftOf } from '../scheduler/pipeline-draft.js';
+import { beyondPipelines, definitionOf, draftOf, myBlockOf } from '../scheduler/pipeline-draft.js';
 import { startTrial, trialOf } from '../scheduler/trial.js';
 import { poolState } from '../scheduler/rules.js';
 import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
@@ -306,6 +306,41 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     store.deletePipeline(old.id);
     announce(old.project_id);
     return { ok: true, id: old.id };
+  });
+
+  // ---- Definitions and the user's own blocks: saved by name, in tables of their own ----
+
+  /** Whose it is: a project's, or with none, every project's. */
+  const owner = (body: unknown): { projectId: string | null; id?: string } | null => {
+    const b = (body ?? {}) as { project_id?: unknown; id?: unknown };
+    const projectId = b.project_id ?? null;
+    if (projectId !== null && (typeof projectId !== 'string' || !db.getProject(projectId))) return null;
+    return { projectId, id: typeof b.id === 'string' && b.id ? b.id : undefined };
+  };
+  const answer = <T>(reply: FastifyReply, result: SaveResult<T>, what: string) => {
+    if (result.status === 'gone') return missing(reply, what);
+    if (result.status === 'choose') return reply.code(409).send({ error: `已经有 ${result.choices.length} 个同名的${what}，选一个来更新，或换个名字`, choices: result.choices });
+    return reply.code(result.status === 'created' ? 201 : 200).send(result.saved);
+  };
+
+  app.get<{ Querystring: { projectId?: string } }>('/api/definitions', async (req) => ({ definitions: store.definitions.list(req.query.projectId) }));
+
+  app.post('/api/definitions', async (req, reply) => {
+    const to = owner(req.body);
+    if (!to) return missing(reply, '项目');
+    const { draft, problems } = definitionOf(req.body, { template: to.projectId === null });
+    if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
+    return answer(reply, store.definitions.save(to.projectId, draft, to.id), '流水线');
+  });
+
+  app.get<{ Querystring: { projectId?: string } }>('/api/my-blocks', async (req) => ({ blocks: store.definitions.listBlocks(req.query.projectId) }));
+
+  app.post('/api/my-blocks', async (req, reply) => {
+    const to = owner(req.body);
+    if (!to) return missing(reply, '项目');
+    const { draft, problems } = myBlockOf(req.body);
+    if (!draft) return reply.code(400).send({ error: problems.join('；'), problems });
+    return answer(reply, store.definitions.saveBlock(to.projectId, draft.name, draft.block, to.id), '积木');
   });
 
   app.get<{ Params: { id: string } }>('/api/projects/:id/suggested-commands', async (req, reply) => {
