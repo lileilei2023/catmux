@@ -69,6 +69,10 @@ async function setup(config = {}) {
     done: async () => { await handle.close(); rmSync(cwd, { recursive: true, force: true }); } };
 }
 
+// The message comes once the lane's worktree is made, with several git processes. vi.waitFor gives 1 s by
+// default; with the whole suite running this wait alone measured 0.6 s, and more on a busier machine.
+const LANE_MADE = { timeout: 10_000 };
+
 it('splits a dictated message, builds in the same chat and boards once every item is verified', async () => {
   const t = await setup();
   try {
@@ -79,7 +83,7 @@ it('splits a dictated message, builds in the same chat and boards once every ite
     expect(users()[0].payload).toEqual({ text: '改颜色，再加个文件栏', flow: 'auto' });
 
     t.runner.say(plan('改颜色', '加文件栏'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
     const running = t.task();
     expect(running).toMatchObject({ status: 'running', session_id: session.id, title: '改颜色 等 2 项' });
     expect(t.handle.db.listSessions({ projectId: t.project.id })).toHaveLength(1);
@@ -136,7 +140,7 @@ it('sends one gate failure back to the chat, then freezes', async () => {
   try {
     const session = await t.chat('改一下', 'train');
     t.runner.say(plan('改一下'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
     writeFileSync(join(t.task().worktree_path!, 'x.txt'), 'x\n');
     const finished = report({ id: 1, status: 'done', verify: '跑过' });
     t.runner.say(finished);
@@ -156,7 +160,7 @@ it('refuses a hand check of an empty worktree, and takes work of one lane into a
   try {
     const session = await t.chat('一');
     t.runner.say(plan('一'));
-    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2));
+    await vi.waitFor(() => expect(t.runner.sent).toHaveLength(2), LANE_MADE);
     t.runner.say('还在看');
     expect((await t.post(`/api/tasks/${t.task().id}/verify`)).json().code).toBe('EMPTY_CANDIDATE');
     expect(t.task().status).toBe('running');
