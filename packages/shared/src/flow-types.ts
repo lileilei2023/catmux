@@ -1,7 +1,7 @@
 // Records behind the home page: requirements, pull requests and executions.
 // A `Task` is one lane. Field names follow the database columns.
 
-import type { BlockKind, Caution } from './pipeline.js';
+import type { BlockKind, Caution, DefinitionContent, PipelineBlock, PlanStep } from './pipeline.js';
 import type { ItemSource, Priority } from './pool.js';
 import type { AgentCli, Artifact, MissedPolicy, NeedsYouItem, Task, Train } from './types.js';
 
@@ -436,3 +436,70 @@ export interface CommandSuggestions {
   testCmd?: string;
   releaseCmd?: string;
 }
+
+/** A saved definition, as its newest version has it. null project_id: a template for every project. */
+export interface Definition extends DefinitionContent {
+  id: string;
+  project_id: string | null;
+  name: string;
+  description: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** A block the user set up once and can place again. */
+export interface MyBlock {
+  id: string;
+  project_id: string | null;
+  name: string;
+  block: PlanStep | PipelineBlock;
+  created_at: number;
+  updated_at: number;
+}
+
+/** One go at a definition. Its content does not change when the definition does. */
+export interface Batch {
+  id: string;
+  project_id: string;
+  session_id: string | null;
+  definition_id: string;
+  definition_version: number;
+  content: DefinitionContent;
+  status: 'running' | 'waiting' | 'done' | 'cancelled';
+  created_at: number;
+  updated_at: number;
+}
+
+/** One try at a step of a batch. */
+export interface Attempt {
+  id: string;
+  batch_id: string;
+  step_id: string;
+  attempt: number;
+  agent: AgentCli | null;
+  status: RunStatus;
+  started_at: number;
+  ended_at: number | null;
+}
+
+export interface StepOutput {
+  id: string;
+  attempt_id: string;
+  kind: string;
+  content: string;
+  created_at: number;
+}
+
+/** A handoff that was seen to arrive. */
+export interface Receipt {
+  id: string;
+  attempt_id: string;
+  handoff: string;
+  session_id: string | null;
+  detail: string | null;
+  created_at: number;
+}
+
+/** Saving by a name: kept once per owner. `choose`: several have the name already, and the user says which. */
+export type SaveResult<T> = { status: 'created' | 'updated'; saved: T } | { status: 'choose'; choices: T[] } | { status: 'gone' };
