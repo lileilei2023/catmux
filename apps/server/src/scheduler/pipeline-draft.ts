@@ -1,7 +1,10 @@
 // What may be stored of a pipeline, whoever wrote it: only known fields, within their limits.
 
 import { randomUUID } from 'node:crypto';
-import { BLOCK_INFO, isCodexModel, PIPELINE_LIMITS, isLaneEffort, isLaneModel, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import {
+  ALL_SETTINGS, BLOCK_INFO, OPENED, PIPELINE_LIMITS, PLAN_INFO, PLAN_LIMITS, cellLabel, closedProblems, isCodexModel, isLaneEffort, isLaneModel, validateDefinition, withIds,
+  type DefinitionDraft, type Opened, type PipelineBlock, type PipelineDraft,
+} from '@relay/shared';
 
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
 
@@ -41,4 +44,89 @@ export function draftOf(body: unknown): PipelineDraft | null {
     ...(strings(x.labels) && x.labels.length ? { labels: x.labels.map((l) => l.trim()).filter(Boolean) } : {}),
   });
   return { name: b.name.slice(0, 80), description: typeof b.description === 'string' ? b.description.slice(0, 400) : '', lane: b.lane.map(pick), train: b.train.map(pick) };
+}
+
+// ---- Definitions: nothing is dropped. What cannot be stored as sent is refused. ----
+
+type Loose = Record<string, unknown>;
+export type Parsed<T> = { draft: T; problems?: never } | { draft?: never; problems: string[] };
+
+const isObject = (x: unknown): x is Loose => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
+const INCOMPLETE = '流水线的内容不完整';
+const text = (max: number) => (x: unknown) => typeof x === 'string' && x.trim().length <= max;
+const count = (key: 'rounds' | 'fixes' | 'retry' | 'timeoutMin') => (x: unknown) => Number.isInteger(x) && (x as number) >= 1 && (x as number) <= PIPELINE_LIMITS[key];
+const list = (max: number, length: number) => (x: unknown) => strings(x) && x.length <= max && x.every((v) => v.trim().length <= length);
+
+const FITS: Record<string, (x: unknown) => boolean> = {
+  name: text(40), command: text(4000), prompt: text(PIPELINE_LIMITS.prompt),
+  agent: (x) => x === 'same' || x === 'claude' || x === 'codex',
+  model: isLaneModel, effort: isLaneEffort, codexModel: isCodexModel, codexEffort: isLaneEffort,
+  rounds: count('rounds'), fixes: count('fixes'), retry: count('retry'), timeoutMin: count('timeoutMin'),
+  ask: (x) => typeof x === 'boolean',
+  onFail: (x) => x === 'stop' || x === 'fix_once' || x === 'continue',
+  paths: list(PIPELINE_LIMITS.paths, 200), labels: list(20, 100),
+};
+
+/** One block, group or gathering with its settings checked; empty ones are left out. */
+function settingsOf(x: Loose, kind: string, problems: string[]): Loose {
+  const out: Loose = {};
+  const label = cellLabel({ kind, name: x.name });
+  if (x.id !== undefined && x.id !== '') {
+    if (typeof x.id === 'string' && /^[\w-]{1,40}$/.test(x.id)) out.id = x.id;
+    else problems.push(`「${label}」的编号不对`);
+  }
+  for (const key of ALL_SETTINGS[kind] ?? []) {
+    const value = x[key];
+    if (value === undefined || value === null || value === '') continue;
+    if (!FITS[key](value)) { problems.push(`「${label}」的设置「${key}」填得不对`); continue; }
+    const kept = typeof value === 'string' ? value.trim() : Array.isArray(value) ? value.map((v: string) => v.trim()).filter(Boolean) : value;
+    // Saying no more than the default is saying nothing.
+    if (kept === '' || (Array.isArray(kept) && !kept.length) || (key === 'ask' && kept === true) || (key === 'fixes' && kept === 1)) continue;
+    out[key] = kept;
+  }
+  return out;
+}
+
+function cellOf(x: unknown, problems: string[], inGroup = false): Loose {
+  if (!isObject(x) || typeof x.kind !== 'string' || typeof x.on !== 'boolean') { problems.push(INCOMPLETE); return {}; }
+  const known = x.kind === 'group' || Object.hasOwn(BLOCK_INFO, x.kind) || Object.hasOwn(PLAN_INFO, x.kind);
+  if (!known) problems.push(`不认识的积木「${x.kind}」`);
+  const out: Loose = { ...settingsOf(x, x.kind, problems), kind: x.kind, on: x.on };
+  // A group in a group is left as it is: the rules say why it cannot be.
+  if (x.kind === 'group' && !inGroup) {
+    if (!Array.isArray(x.steps) || x.steps.length > PLAN_LIMITS.cells) problems.push(INCOMPLETE);
+    else out.steps = x.steps.map((s) => cellOf(s, problems, true));
+    if (isObject(x.gather)) out.gather = settingsOf(x.gather, 'gather', problems);
+    else if (x.gather !== undefined) problems.push(INCOMPLETE);
+  }
+  return out;
+}
+
+export function definitionOf(body: unknown, options: { opened?: Opened; template?: boolean } = {}): Parsed<DefinitionDraft> {
+  if (!isObject(body) || typeof body.name !== 'string') return { problems: [INCOMPLETE] };
+  const raw = { plan: body.plan ?? [], lane: body.lane, train: body.train };
+  if (![raw.plan, raw.lane, raw.train].every((l) => Array.isArray(l) && l.length <= PLAN_LIMITS.cells)) return { problems: [INCOMPLETE] };
+  const closed = closedProblems(raw, options.opened ?? OPENED);
+  if (closed.length) return { problems: closed };
+  const problems: string[] = [];
+  const cells = (l: unknown) => (l as unknown[]).map((x) => cellOf(x, problems));
+  const parsed = {
+    name: body.name.trim().slice(0, 80), description: typeof body.description === 'string' ? body.description.slice(0, 400) : '',
+    plan: cells(raw.plan), lane: cells(raw.lane), train: cells(raw.train),
+  } as unknown as DefinitionDraft;
+  if (problems.length) return { problems: [...new Set(problems)] };
+  const draft = withIds(parsed, () => randomUUID().slice(0, 8));
+  const wrong = validateDefinition(draft, options.template);
+  return wrong.length ? { problems: wrong } : { draft };
+}
+
+/** What the old pipelines cannot hold, and would be lost by saving it there. */
+export function beyondPipelines(body: unknown): string[] {
+  if (!isObject(body)) return [];
+  const problems: string[] = [];
+  if (Array.isArray(body.plan) && body.plan.length) problems.push('拆需求前的步骤还没有开放');
+  // Settings of the old blocks that do not fit their kind have always been left out; only foreign ones count.
+  const every = [...new Set(Object.values(OPENED).flatMap((x) => x ?? []))];
+  const opened = Object.fromEntries(Object.keys(OPENED).map((k) => [k, every]));
+  return [...problems, ...closedProblems({ lane: body.lane, train: body.train }, opened)];
 }

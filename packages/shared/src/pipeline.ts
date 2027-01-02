@@ -264,3 +264,187 @@ export function pipelineCautions(
   }
   return out;
 }
+
+// ============================================================================
+// Definitions: a pipeline in three parts, before the split, every lane, the
+// whole train. Only the first part can do things side by side, one level deep.
+// The rules here are the only copy; the editor and the server both use them.
+// ============================================================================
+
+/** The blocks of the part before requirements are split. */
+export type PlanKind = 'ask' | 'wait' | 'split';
+
+export const PLAN_INFO: Record<PlanKind, { label: string; hint: string; tokens: 'no' | 'yes' }> = {
+  ask: { label: '让 AI 做一件事', hint: '按你写的要求做一件事，交一份结果', tokens: 'yes' },
+  wait: { label: '停下来等我', hint: '停下来等你点一次', tokens: 'no' },
+  split: { label: '拆成需求', hint: '按前面的结果拆成需求，交给每条 lane', tokens: 'yes' },
+};
+
+/** Who does a step of the plan, and how. */
+export type PlanWorker = Pick<PipelineBlock, 'agent' | 'model' | 'effort' | 'codexModel' | 'codexEffort' | 'prompt'>;
+
+export interface PlanStep extends PlanWorker {
+  /** Stays the same when the step is moved or renamed. */
+  id: string;
+  kind: PlanKind;
+  on: boolean;
+  name?: string;
+}
+
+/** Brings the results of a group together; a step of its own, so that it can be run again alone. */
+export interface PlanGather extends PlanWorker {
+  id: string;
+}
+
+/** Steps done side by side. It holds steps only: there are no groups in groups. */
+export interface PlanGroup {
+  id: string;
+  kind: 'group';
+  on: boolean;
+  steps: PlanStep[];
+  gather: PlanGather;
+}
+
+/** One place in the order before the split. */
+export type PlanCell = PlanStep | PlanGroup;
+
+export interface DefinitionContent {
+  plan: PlanCell[];
+  lane: PipelineBlock[];
+  train: PipelineBlock[];
+}
+
+export type DefinitionDraft = DefinitionContent & { name: string; description?: string };
+
+export const PLAN_LIMITS = { cells: 30, parallel: 4 } as const;
+/** What may stand in a group. The others wait for a person or change what comes after. */
+export const PARALLEL_KINDS: readonly PlanKind[] = ['ask'];
+
+export const isPlanKind = (x: unknown): x is PlanKind => typeof x === 'string' && Object.hasOwn(PLAN_INFO, x);
+const isBlockKind = (x: unknown): x is BlockKind => typeof x === 'string' && Object.hasOwn(BLOCK_INFO, x);
+
+/** What any block or group is called, also one that stands where it must not. */
+export function cellLabel(x: { kind?: unknown; name?: unknown }): string {
+  if (x.kind === 'group') return '同时做';
+  if (x.kind === 'gather') return '汇总';
+  if (isPlanKind(x.kind)) return (typeof x.name === 'string' && x.name.trim()) || PLAN_INFO[x.kind].label;
+  if (isBlockKind(x.kind)) return blockLabel({ kind: x.kind, name: typeof x.name === 'string' ? x.name : undefined });
+  return String(x.kind);
+}
+
+/**
+ * What users may save today: a block that is not listed, or a setting that is not
+ * listed for it, is refused, never dropped. The plan's blocks, groups and their
+ * gathering are not open yet.
+ */
+export type Opened = Readonly<Record<string, readonly string[] | undefined>>;
+export const OPENED: Opened = {
+  discuss: ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'rounds', 'ask', 'prompt', 'onFail', 'fixes'],
+  prepare: ['command', 'onFail', 'fixes'],
+  develop: ['agent', 'model', 'effort', 'prompt', 'onFail', 'fixes'],
+  check: ['command', 'retry', 'onFail', 'fixes'],
+  review: ['agent', 'paths', 'prompt', 'onFail', 'fixes'],
+  open_pr: ['labels', 'onFail', 'fixes'],
+  merge: ['onFail', 'fixes'],
+  confirm: ['onFail'],
+  release: ['command', 'onFail', 'fixes'],
+  custom: ['name', 'command', 'retry', 'timeoutMin', 'paths', 'onFail', 'fixes'],
+};
+
+const WORKER = ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'prompt'];
+/** Everything there is, open or not. */
+export const ALL_SETTINGS: Opened = {
+  ...OPENED,
+  ask: ['name', ...WORKER], wait: ['name', 'prompt'], split: ['name', 'prompt'],
+  group: [], gather: WORKER,
+};
+
+const SHAPE = new Set(['kind', 'on', 'id', 'steps', 'gather']);
+type Loose = Record<string, unknown>;
+const isObject = (x: unknown): x is Loose => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
+const filled = (x: unknown) => x !== undefined && x !== null && x !== '';
+
+/** Blocks and settings that are not open. Takes anything, as it arrived, so that nothing gets lost unnoticed. */
+export function closedProblems(content: { plan?: unknown; lane?: unknown; train?: unknown }, opened: Opened = OPENED): string[] {
+  const problems: string[] = [];
+  const one = (x: unknown, kind?: string, depth = 0): void => {
+    if (!isObject(x)) return;
+    const k = kind ?? String(x.kind);
+    const label = cellLabel({ kind: k, name: x.name });
+    const settings = Object.hasOwn(opened, k) ? opened[k] : undefined;
+    if (!settings) problems.push(`「${label}」还没有开放`);
+    else for (const key of Object.keys(x)) {
+      if (!SHAPE.has(key) && filled(x[key]) && !settings.includes(key)) problems.push(`「${label}」的设置「${key}」还没有开放`);
+    }
+    // Groups do not nest; one level further is enough to say what is in there.
+    if (depth > 1) return;
+    if (x.steps !== undefined) {
+      if (k !== 'group') problems.push(`「${label}」的设置「steps」还没有开放`);
+      else if (Array.isArray(x.steps)) x.steps.forEach((s) => one(s, undefined, depth + 1));
+    }
+    if (x.gather !== undefined) {
+      if (k !== 'group') problems.push(`「${label}」的设置「gather」还没有开放`);
+      else one(x.gather, 'gather', depth + 1);
+    }
+  };
+  for (const list of [content.plan, content.lane, content.train]) if (Array.isArray(list)) list.forEach((x) => one(x));
+  return [...new Set(problems)];
+}
+
+/** Reasons a definition cannot be saved, in plain words. Takes blocks in any place, to say why they are wrong there. */
+export function validateDefinition(d: DefinitionDraft, /** A template may leave commands and requests open. */ template = false): string[] {
+  const problems: string[] = [];
+  type Cell = { id?: string; kind: string; on: boolean; name?: string; prompt?: string; steps?: Cell[]; gather?: { id?: string } };
+  const plan = d.plan as unknown as Cell[];
+  const ids: string[] = [];
+  const seen = (x: { id?: string }) => { if (x.id) ids.push(x.id); };
+  const asks: Cell[] = [];
+
+  for (const cell of plan) {
+    seen(cell);
+    if (cell.kind === 'group') {
+      const steps = cell.steps ?? [];
+      for (const s of steps) {
+        seen(s);
+        if (s.kind === 'group') problems.push('「同时做」的组里不能再套组');
+        else if (!(PARALLEL_KINDS as readonly string[]).includes(s.kind)) problems.push(`「${cellLabel(s)}」不能放进「同时做」的组里`);
+      }
+      if (cell.gather) seen(cell.gather);
+      if (!cell.on) continue;
+      const on = steps.filter((s) => s.on);
+      if (on.length < 2) problems.push('「同时做」的组里至少要放两件事');
+      if (on.length > PLAN_LIMITS.parallel) problems.push(`「同时做」的组里最多放 ${PLAN_LIMITS.parallel} 件事`);
+      if (!cell.gather) problems.push('「同时做」的组要有「汇总」');
+      const names = on.map((s) => s.name?.trim()).filter(Boolean);
+      if (new Set(names).size < names.length) problems.push('「同时做」的组里名字不能重复，不然分不清是谁的结果');
+      asks.push(...on.filter((s) => s.kind === 'ask'));
+    } else if (!isPlanKind(cell.kind)) {
+      problems.push(`「${cellLabel(cell)}」不能放在拆需求前`);
+    } else if (cell.on && cell.kind === 'ask') asks.push(cell);
+  }
+  if (!template) for (const x of asks) if (!x.prompt?.trim()) problems.push(`「${cellLabel(x)}」还没有写要它做什么`);
+
+  const on = plan.filter((x) => x.on);
+  if (on.length) {
+    const splits = on.flatMap((x, i) => (x.kind === 'split' ? [i] : []));
+    if (!splits.length) problems.push('拆需求前的最后一步要是「拆成需求」');
+    if (splits.length > 1) problems.push('「拆成需求」只能有一个');
+    if (splits.length === 1 && splits[0] !== on.length - 1) problems.push('「拆成需求」要放在拆需求前的最后');
+    if (d.lane.some((x) => x.on && x.kind === 'discuss')) problems.push('用了拆需求前的步骤，就不能再放「讨论计划」');
+  }
+
+  const rest = (list: PipelineBlock[]) => list.filter((x) => {
+    seen(x);
+    if (isBlockKind(x.kind)) return true;
+    const kind = (x as { kind: string }).kind;
+    if (kind === 'group') problems.push('「同时做」现在只能放在拆需求前');
+    else if (isPlanKind(kind)) problems.push(`「${cellLabel(x)}」只能放在拆需求前`);
+    else problems.push(`不认识的积木「${kind}」`);
+    return false;
+  });
+  const lane = rest(d.lane);
+  const train = rest(d.train);
+  if (new Set(ids).size < ids.length) problems.push('有两块用了同一个编号');
+  problems.push(...validatePipeline({ name: d.name, lane, train }, template));
+  return [...new Set(problems)];
+}

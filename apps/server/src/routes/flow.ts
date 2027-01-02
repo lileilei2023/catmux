@@ -12,7 +12,7 @@ import { homeEntries, itemDetail } from '../scheduler/home.js';
 import { history, openTrains, pipelineUsage, trainDetail } from '../scheduler/record.js';
 import { inPool, syncIssues } from '../scheduler/issues.js';
 import { applyProposal, askingNow, assist, seenTemplate, shareTemplate, templateNews, useTemplate } from '../scheduler/pipeline-ai.js';
-import { draftOf } from '../scheduler/pipeline-draft.js';
+import { beyondPipelines, draftOf } from '../scheduler/pipeline-draft.js';
 import { startTrial, trialOf } from '../scheduler/trial.js';
 import { poolState } from '../scheduler/rules.js';
 import { launchPoolGroup, planBatch, startItems, takeable } from '../scheduler/start.js';
@@ -274,6 +274,8 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     (store.getPipeline(req.params.id) ? pipelineUsage(engine, req.params.id) : missing(reply, '流水线')));
 
   app.post<{ Body: { project_id?: string | null } }>('/api/pipelines', async (req, reply) => {
+    const closed = beyondPipelines(req.body);
+    if (closed.length) return reply.code(400).send({ error: closed.join('；'), problems: closed });
     const draft = draftOf(req.body); const projectId = req.body?.project_id ?? null;
     if (projectId && !db.getProject(projectId)) return missing(reply, '项目');
     const problems = draft ? validatePipeline(draft, projectId === null) : ['流水线的内容不完整'];
@@ -287,6 +289,8 @@ export function registerFlowRoutes(app: FastifyInstance, ctx: RouteContext): voi
     const old = store.getPipeline(req.params.id);
     if (!old) return missing(reply, '流水线');
     if (isShipped(old)) return reply.code(409).send({ error: '自带的流水线不能改，请复制一份', problems: ['自带的流水线不能改，请复制一份'] });
+    const closed = beyondPipelines(req.body);
+    if (closed.length) return reply.code(400).send({ error: closed.join('；'), problems: closed });
     const draft = draftOf(req.body);
     const problems = draft ? validatePipeline(draft, isTemplate(old)) : ['流水线的内容不完整'];
     if (!draft || problems.length) return reply.code(400).send({ error: problems.join('；'), problems });
