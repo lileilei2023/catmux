@@ -48,6 +48,13 @@ export function draftOf(body: unknown): PipelineDraft | null {
 
 // ---- Definitions: nothing is dropped. What cannot be stored as sent is refused. ----
 
+/**
+ * The test switch for pipelines in three parts. Off, which is the default, nothing of them is shown, and saving what only
+ * they have is refused with the reason.
+ */
+export const previewOpen = (): boolean => process.env.SAIDONE_PIPELINE_PREVIEW === '1';
+export const openedNow = (): Opened => (previewOpen() ? ALL_SETTINGS : OPENED);
+
 type Loose = Record<string, unknown>;
 export type Parsed<T> = { draft: T; problems?: never } | { draft?: never; problems: string[] };
 
