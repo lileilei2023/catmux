@@ -44,7 +44,9 @@ const CONFIRM_MS = 45_000;
 const GRACE_MS = 2 * 60_000;
 
 export class Batches {
-  constructor(private readonly e: FlowEngine) {}
+  constructor(private readonly e: FlowEngine) {
+    e.store.definitions.changed = (id) => { if (!e.ctx.isClosed) e.ctx.sse.broadcast({ type: 'batch', data: { id } }); };
+  }
 
   private get store(): DefinitionStore { return this.e.store.definitions; }
 
@@ -312,12 +314,13 @@ export class Batches {
     const choices = this.choices(batch, stepId);
     if (!row.last || !choices.length) return;
     const why = this.output(row.last, 'error') ?? this.waitingFor(batch, row.last)!;
-    const kind = this.cells(batch).find((x) => x.id === stepId)?.kind;
+    // A gathering stands inside its group and has no kind of its own.
+    const kind = this.cells(batch).some((x) => x.kind === 'group' && x.gather.id === stepId) ? 'gather' : this.cells(batch).find((x) => x.id === stepId)?.kind;
     // Only what does not pass by itself is worth a card.
     if (row.state === 'waiting' && !/归档|开不了|只有终端|删除/.test(why)) return;
     this.e.store.atomic(() => {
       if (!this.store.addReceipt(row.last!.id, 'asked').created) return;
-      this.card(batch, kind === 'split' ? `「${label}」没有成功` : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
+      this.card(batch, kind === 'split' || kind === 'gather' ? `「${label}」没有成功` : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
     });
   }
 
@@ -397,9 +400,13 @@ export class Batches {
     if (batch.session_id && this.e.db.getSession(batch.session_id)) {
       this.e.store.atomic(() => {
         if (!this.store.addReceipt(attempt.id, 'asked').created) return;
-        const differences = differencesOf(this.output(attempt, 'plan')!);
-        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认」才拆需求`, {
+        const shown = this.output(attempt, 'plan')!;
+        const differences = differencesOf(shown);
+        // Written in front by the program when a result was left out.
+        const missing = shown.startsWith('> 缺少：') ? shown.slice(2, shown.indexOf('\n')) : null;
+        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认计划」才拆需求`, {
           reason: 'batch_approve', stepId: cell.id, attempt: attempt.attempt, version,
+          plan: shown, differences, missing, prompt: cell.prompt?.trim() || null,
           detail: [cell.prompt, this.output(attempt, 'plan'), differences ? `分歧：\n${differences}` : '', '忽略这张卡片＝这一批不做了。'].filter(Boolean).join('\n\n'),
         }, 'review');
       });

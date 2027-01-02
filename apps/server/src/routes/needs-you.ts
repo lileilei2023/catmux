@@ -59,7 +59,10 @@ export function registerNeedsYouRoutes(app: FastifyInstance, ctx: RouteContext):
       if (existing.payload.reason === 'batch_approve') {
         const { decision } = body.resolution;
         if (existing.status !== 'pending') {
-          return existing.status === 'resolved' && existing.resolution?.decision === decision ? reply.code(200).send(existing) : reply.code(409).send({ error: '这张卡片已经过期' });
+          if (existing.status === 'resolved' && existing.resolution?.decision === decision) return reply.code(200).send(existing);
+          const now = ctx.engine.batches.view(String(existing.payload.batchId))?.status;
+          const why = now === 'cancelled' ? '这一批已经取消' : existing.status === 'dismissed' ? '计划已经换了新版本' : '这份计划已经处理过了';
+          return reply.code(409).send({ error: `${why}，这张卡片不再有效` });
         }
         if (decision === 'dismiss' || decision === 'deny') ctx.engine.batches.cancel(String(existing.payload.batchId));
         else if (decision !== 'accept' && decision !== 'approve') return reply.code(400).send({ error: '只能确认或忽略' });

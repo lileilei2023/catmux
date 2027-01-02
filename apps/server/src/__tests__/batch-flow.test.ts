@@ -92,7 +92,10 @@ it('lets only the button of the current plan through', async () => {
   codex.finish('你在汇总', '定稿2：改用轮询');
   const second = await w.wait(() => cards()[0]);
   expect(second.id).not.toBe(first.id);
-  expect((await click(first)).statusCode).toBe(409);
+  expect(second.payload).toMatchObject({ plan: expect.stringContaining('定稿2'), missing: null });
+  const old = await click(first);
+  expect(old.statusCode).toBe(409);
+  expect(old.json().error).toContain('计划已经换了新版本');
   await settle();
   expect(w.chat.to(chat)).toHaveLength(2);
   expect((await click(second)).statusCode).toBe(200);

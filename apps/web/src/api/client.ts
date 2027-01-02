@@ -394,6 +394,7 @@ export class RelayApiClient {
       'run',
       'pull_request',
       'pipelines',
+      'batch',
       'limits',
       'git',
       'needs_you',

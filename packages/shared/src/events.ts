@@ -122,6 +122,7 @@ export type SseEventType =
   | 'run'
   | 'pull_request'
   | 'pipelines'
+  | 'batch'
   | 'needs_you'
   | 'artifact'
   | 'artifact_deleted'
@@ -146,6 +147,8 @@ export type SseEnvelope =
   | { type: 'run'; data: Run }
   | { type: 'pull_request'; data: PullRequest }
   | { type: 'pipelines'; data: { projectId: string | null } }
+  /** Something about the steps before requirements are split; read it again. */
+  | { type: 'batch'; data: { id: string } }
   | { type: 'needs_you'; data: NeedsYouItem }
   | { type: 'artifact'; data: Artifact }
   | { type: 'artifact_deleted'; data: { id: number; sessionId: string } }

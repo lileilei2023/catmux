@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS my_blocks (
 const newId = (prefix: string) => `${prefix}_${randomUUID().slice(0, 8)}`;
 
 export class DefinitionStore {
+  /** Told about every change to a batch, so that open pages can read it again. */
+  changed: ((batchId: string) => void) | null = null;
+
   constructor(private readonly db: DatabaseSync, private readonly flow: FlowStore) {}
 
   private prepare(sql: string) {
@@ -227,6 +230,7 @@ export class DefinitionStore {
     const id = newId('bat'); const now = Date.now();
     const content = { plan: definition.plan, lane: definition.lane, train: definition.train };
     this.run('INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', id, projectId, sessionId, definition.id, definition.version, JSON.stringify(content), 'running', now, now);
+    this.changed?.(id);
     return this.getBatch(id)!;
   }
 
@@ -249,11 +253,18 @@ export class DefinitionStore {
 
   setBatch(id: string, status: Batch['status']): void {
     this.run('UPDATE batches SET status = ?, updated_at = ? WHERE id = ?', status, Date.now(), id);
+    this.changed?.(id);
   }
 
   /** On its way: sent to a chat, or a job that was started. */
   beginAttempt(id: string): void {
     this.run("UPDATE attempts SET status = 'running', started_at = ?, ended_at = NULL WHERE id = ?", Date.now(), id);
+    this.touched(id);
+  }
+
+  private touched(attemptId: string): void {
+    const row = this.rows<{ batch_id: string }>('SELECT batch_id FROM attempts WHERE id = ?', [attemptId])[0];
+    if (row) this.changed?.(row.batch_id);
   }
 
   listOutputs(attemptId: string): StepOutput[] {
@@ -273,6 +284,7 @@ export class DefinitionStore {
     const added = this.prepare(`INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(batch_id, step_id, attempt) DO NOTHING`).run(newId('att'), a.batch_id, a.step_id, a.attempt, a.agent ?? null, a.status ?? 'running', Date.now());
     const attempt = this.rows<Attempt>('SELECT * FROM attempts WHERE batch_id = ? AND step_id = ? AND attempt = ?', [a.batch_id, a.step_id, a.attempt])[0];
+    if (Number(added.changes) > 0) this.changed?.(a.batch_id);
     return { attempt, created: Number(added.changes) > 0 };
   }
 
@@ -282,6 +294,7 @@ export class DefinitionStore {
 
   endAttempt(id: string, status: RunStatus): void {
     this.run('UPDATE attempts SET status = ?, ended_at = ? WHERE id = ?', status, Date.now(), id);
+    this.touched(id);
   }
 
   addOutput(attemptId: string, kind: string, content: string): { output: StepOutput; created: boolean } {

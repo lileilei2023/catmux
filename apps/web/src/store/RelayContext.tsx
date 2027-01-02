@@ -856,6 +856,8 @@ export function RelayProvider({ children }: { children: ReactNode }) {
           case 'task':
           case 'item':
           case 'pull_request':
+          // What shows a batch reads it again whenever this counts up.
+          case 'batch':
             invalidateHome();
             break;
           case 'tab': {

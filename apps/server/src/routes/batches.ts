@@ -17,8 +17,9 @@ export function registerBatchRoutes(app: FastifyInstance, ctx: RouteContext): vo
     return batches().view(id);
   };
 
-  app.get<{ Querystring: { projectId?: string; sessionId?: string } }>('/api/batches', async (req) => ({
-    batches: ctx.db.flow.definitions.listBatches(req.query).map((x) => batches().view(x.id)),
+  app.get<{ Querystring: { projectId?: string; sessionId?: string; open?: string } }>('/api/batches', async (req) => ({
+    batches: ctx.db.flow.definitions.listBatches({ projectId: req.query.projectId, sessionId: req.query.sessionId, open: req.query.open === '1' })
+      .map((x) => batches().view(x.id)),
   }));
 
   app.get<{ Params: { id: string } }>('/api/batches/:id', async (req, reply) => batches().view(req.params.id) ?? missing(reply, '这一批'));
