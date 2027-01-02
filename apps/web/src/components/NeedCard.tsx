@@ -11,6 +11,7 @@ import { ProposalCard } from './PipelineAssist';
 import { SwitchPipeline, wantsOtherPipeline } from './SwitchPipeline';
 import { PermissionCard } from './PermissionCard';
 import { PlanCard } from './pipeline/PlanCard';
+import { StuckStep } from './pipeline/StuckStep';
 import { Icon } from './Icon';
 
 const REASON: Record<string, string> = {
@@ -59,6 +60,7 @@ export function NeedCard({ need, inChat = false }: { need: NeedsYouItem; inChat?
   if (reason === 'tidy_ready') return <TidyResult need={need} onIgnore={later} />;
 
   if (reason === 'batch_approve') return <PlanCard need={need} inChat={inChat} />;
+  if (reason === 'batch_step') return <StuckStep need={need} inChat={inChat} />;
   if (reason === 'pipeline_ready') return <ProposalCard need={need} />;
   if (reason === 'terminal_menu') return <TerminalMenu need={need} inChat={inChat} />;
 

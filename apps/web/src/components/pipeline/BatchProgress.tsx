@@ -3,8 +3,8 @@
 
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentCli, BatchStepView, BatchView, RunStatus } from '@relay/shared';
-import { cancelBatch, getBatch, listBatches, retryBatchStep } from '../../api/flowApi';
+import type { AgentCli, BatchChoice, BatchStepView, BatchView, RunStatus } from '@relay/shared';
+import { cancelBatch, chooseBatchStep, getBatch, listBatches, retryBatchStep } from '../../api/flowApi';
 import { errorText } from '../../api/request';
 import { useRelay } from '../../store/RelayContext';
 import { formatDuration } from '../../utils/format';
@@ -45,6 +45,10 @@ export function batchesOfChat(list: BatchView[]): BatchView[] {
 }
 
 export const agentName = (agent: AgentCli | null | undefined) => (agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent === 'agy' ? 'Antigravity' : null);
+
+export const choiceLabel = (choice: BatchChoice, agent: AgentCli | null | undefined) =>
+  choice === 'retry' ? '重试' : choice === 'switch' ? `换 ${agent === 'codex' ? 'Claude' : 'Codex'} 做` : '只用现有的继续';
+export const CHOICE_DONE: Record<BatchChoice, string> = { retry: '正在重试', switch: '已换一方做', skip: '只用现有的继续' };
 
 const BATCH_STATUS: Record<BatchView['status'], string> = { running: '进行中', waiting: '在等', done: '已完成', cancelled: '已取消' };
 
@@ -126,6 +130,8 @@ function Step({ step, batch, onRead }: { step: BatchStepView; batch: BatchView; 
       {results.length > 1 ? `第 ${a.attempt} 次原文` : '看原文'}</button>)}
     {differs && <button type="button" className="textbtn" onClick={() => onRead('分歧', differs)}>看分歧</button>}
     {redo && <button type="button" className="textbtn" disabled={busy} title="重新汇总一次，原来的计划卡片随之作废" onClick={() => void act(() => retryBatchStep(batch.id, step.id), '正在重新汇总')}>重做汇总</button>}
+    {batchOpen(batch) && last && step.choices.map(choice => <button key={choice} type="button" className="btn tiny" disabled={busy}
+      onClick={() => void act(() => chooseBatchStep(batch.id, step.id, last.attempt, choice), CHOICE_DONE[choice])}>{choiceLabel(choice, last.agent)}</button>)}
     {error && <p className="batch-error">{error}</p>}
   </li>;
 }

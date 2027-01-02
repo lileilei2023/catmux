@@ -314,12 +314,13 @@ export class Batches {
     const choices = this.choices(batch, stepId);
     if (!row.last || !choices.length) return;
     const why = this.output(row.last, 'error') ?? this.waitingFor(batch, row.last)!;
-    const kind = this.cells(batch).find((x) => x.id === stepId)?.kind;
+    // A gathering stands inside its group and has no kind of its own.
+    const kind = this.cells(batch).some((x) => x.kind === 'group' && x.gather.id === stepId) ? 'gather' : this.cells(batch).find((x) => x.id === stepId)?.kind;
     // Only what does not pass by itself is worth a card.
     if (row.state === 'waiting' && !/归档|开不了|只有终端|删除/.test(why)) return;
     this.e.store.atomic(() => {
       if (!this.store.addReceipt(row.last!.id, 'asked').created) return;
-      this.card(batch, kind === 'split' ? `「${label}」没有成功` : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
+      this.card(batch, kind === 'split' || kind === 'gather' ? `「${label}」没有成功` : `调研缺一份：${label}`, { reason: 'batch_step', stepId, attempt: row.last!.attempt, choices, detail: why });
     });
   }
 

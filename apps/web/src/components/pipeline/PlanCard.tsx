@@ -18,7 +18,8 @@ export function PlanCard({ need, inChat }: { need: NeedsYouItem; inChat: boolean
   const plan = str(payload.plan) ?? str(payload.detail);
   const prompt = str(payload.prompt);
   const missing = str(payload.missing);
-  const differences = str(payload.differences);
+  const listed = str(payload.differences);
+  const differences = listed && !/^(无|没有)[。.]?$/.test(listed) ? listed : null;
   const answer = (decision: 'accept' | 'dismiss', done: string) => void act(async () => {
     setSent(true);
     try { await apiClient.resolveNeedsYou(need.id, { resolution: { decision }, status: decision === 'accept' ? 'resolved' : 'dismissed' }); }
@@ -28,7 +29,7 @@ export function PlanCard({ need, inChat }: { need: NeedsYouItem; inChat: boolean
     {inChat && <b>{need.title}</b>}
     {prompt && <p>{prompt}</p>}
     {missing && <p className="notice err">{missing}</p>}
-    {plan && <div className="plan-text" tabIndex={0} role="region" aria-label="完整计划"><MarkdownBlock text={plan} onCopy={showToast} /></div>}
+    {plan && <div className="plan-text" tabIndex={0} role="region" aria-label="完整计划"><MarkdownBlock text={missing ? plan.replace(/^> 缺少：.*\n+/, '') : plan} onCopy={showToast} /></div>}
     {differences && <div className="plan-differs"><b>两边的分歧</b><MarkdownBlock text={differences} onCopy={showToast} /></div>}
     <p className="small">确认后，对话按这份计划登记需求并开始做。忽略会取消这一批，不拆需求。</p>
     <div className="row wrap">
