@@ -19,6 +19,7 @@ import {
   type Task,
   type Train,
 } from '@relay/shared';
+import { DefinitionStore } from './definition-store.js';
 
 type Row = Record<string, unknown>;
 type New<T, Required extends keyof T> = Pick<T, Required> & Partial<T>;
@@ -54,7 +55,12 @@ function pipeline(row: Row): Pipeline {
 export class FlowStore {
   private inside = false;
 
-  constructor(private readonly db: DatabaseSync) {}
+  /** Definitions and what running them leaves behind, in tables of their own. */
+  readonly definitions: DefinitionStore;
+
+  constructor(private readonly db: DatabaseSync) {
+    this.definitions = new DefinitionStore(db, this);
+  }
 
   private rows<T>(sql: string, args: SQLInputValue[] = []): T[] {
     return (this.db.prepare(sql).all(...args) as Row[]).map((r) => ({ ...r }) as T);
@@ -344,6 +350,7 @@ export class FlowStore {
   }
 
   deleteProject(projectId: string): void {
+    this.definitions.deleteProject(projectId);
     for (const table of ['items', 'item_log', 'pull_requests', 'runs', 'pipelines', 'project_state', 'departures', 'departure_runs']) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
     }
