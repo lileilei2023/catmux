@@ -2,7 +2,10 @@
 // blocks when somebody looks, and read back into blocks when it is saved.
 
 import { isScalar, LineCounter, parseDocument, stringify, type Document } from 'yaml';
-import { isCodexModel, LANE_EFFORTS, LANE_MODELS, PIPELINE_LIMITS, blockLabel, isLaneEffort, isLaneModel, mayContinue, type BlockKind, type PipelineBlock, type PipelineDraft } from '@relay/shared';
+import {
+  isCodexModel, LANE_EFFORTS, LANE_MODELS, PIPELINE_LIMITS, PLAN_INFO, blockLabel, cellLabel, isLaneEffort, isLaneModel, isPlanKind, mayContinue,
+  type BlockKind, type PipelineBlock, type PipelineDraft, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
+} from '@relay/shared';
 import { COLUMN_KINDS, newBlock, type Column } from './pipeline';
 
 const WORD = (kind: BlockKind) => (kind === 'custom' ? 'run' : kind);
@@ -36,8 +39,28 @@ function write(b: PipelineBlock): string | Record<string, Value> {
 
 const canFail = (kind: BlockKind) => kind === 'check' || kind === 'review' || kind === 'merge' || kind === 'custom';
 
-export function toYaml(p: PipelineDraft): string {
-  return stringify({ name: p.name, lane: p.lane.map(write), train: p.train.map(write) }, { lineWidth: 0, nullStr: '' });
+/** A pipeline in three parts has a part before the split; the old ones have no `plan` at all. */
+export type TextDraft = PipelineDraft & { plan?: PlanCell[] };
+
+// Who does a step of the plan, under the names the text gives them.
+const WORKER_KEYS = { agent: 'agent', model: 'model', effort: 'effort', codex_model: 'codexModel', codex_effort: 'codexEffort' } as const;
+const worker = (x: PlanStep | PlanGather): Record<string, Value> =>
+  Object.fromEntries(Object.entries(WORKER_KEYS).flatMap(([key, field]) => (x[field] ? [[key, x[field] as string]] : [])));
+
+function writeStep(x: PlanStep): string | Record<string, Value> {
+  const more: Record<string, Value> = { ...(x.name ? { name: x.name } : {}), ...worker(x), ...(x.on ? {} : { off: true }) };
+  if (!x.prompt && !Object.keys(more).length) return x.kind;
+  return { [x.kind]: x.prompt ?? null, ...more };
+}
+
+function writeCell(x: PlanCell): unknown {
+  if (x.kind !== 'group') return writeStep(x);
+  const gather = { ...(x.gather.name ? { name: x.gather.name } : {}), ...worker(x.gather), ...(x.gather.prompt ? { prompt: x.gather.prompt } : {}) };
+  return { parallel: x.steps.map(writeStep), ...(Object.keys(gather).length ? { gather } : {}), ...(x.on ? {} : { off: true }) };
+}
+
+export function toYaml(p: TextDraft): string {
+  return stringify({ name: p.name, ...(p.plan ? { plan: p.plan.map(writeCell) } : {}), lane: p.lane.map(write), train: p.train.map(write) }, { lineWidth: 0, nullStr: '' });
 }
 
 const EXTRA: Record<string, (kind: BlockKind) => boolean> = {
@@ -56,10 +79,11 @@ const EXTRA: Record<string, (kind: BlockKind) => boolean> = {
   off: () => true,
 };
 
-export interface YamlResult { draft: PipelineDraft | null; problems: string[] }
+export interface YamlResult { draft: TextDraft | null; problems: string[] }
 
 /** `known` keeps the ids of steps that are still there, so that their earlier runs stay theirs. */
-export function fromYaml(text: string, known: PipelineDraft): YamlResult {
+export function fromYaml(text: string, known: TextDraft): YamlResult {
+  const parts = known.plan !== undefined;
   const lines = new LineCounter();
   const doc = parseDocument(text, { lineCounter: lines, prettyErrors: false });
   const problems = doc.errors.map(e => `第 ${lines.linePos(e.pos[0]).line} 行写法不对：${e.message}`);
@@ -68,24 +92,102 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
   try { root = doc.toJS({ maxAliasCount: 20 }); } catch { return { draft: null, problems: ['引用太多，展开不了'] }; }
   if (!root || typeof root !== 'object' || Array.isArray(root)) return { draft: null, problems: ['最外层要有 name、lane 和 train'] };
   const top = root as Record<string, unknown>;
-  for (const key of Object.keys(top)) if (!['name', 'lane', 'train'].includes(key)) problems.push(`不认识「${key}」，最外层只有 name、lane 和 train`);
+  const keys = parts ? ['name', 'plan', 'lane', 'train'] : ['name', 'lane', 'train'];
+  for (const key of Object.keys(top)) if (!keys.includes(key)) problems.push(`不认识「${key}」，最外层只有 ${parts ? 'name、plan、lane 和 train' : 'name、lane 和 train'}`);
   const ids = new Map([...known.lane, ...known.train].flatMap(b => (b.kind === 'custom' && b.id && b.name ? [[b.name.trim(), b.id] as const] : [])));
+  // In three parts every block and group has a number; one that is still there keeps it.
+  const oldIds = new Map<string, string[]>();
+  const keyOf = (kind: string, name?: string) => `${kind} ${name?.trim() ?? ''}`;
+  const remember = (key: string, id?: string) => { if (id) oldIds.set(key, [...(oldIds.get(key) ?? []), id]); };
+  if (parts) {
+    for (const x of known.plan!) {
+      if (x.kind !== 'group') { remember(keyOf(x.kind, x.name), x.id); continue; }
+      remember('group ', x.id); remember('gather ', x.gather.id);
+      for (const s of x.steps) remember(keyOf(s.kind, s.name), s.id);
+    }
+    for (const b of [...known.lane, ...known.train]) if (b.kind !== 'custom') remember(keyOf(b.kind), b.id);
+  }
+  const oldId = (kind: string, name?: string): { id?: string } => { const id = oldIds.get(keyOf(kind, name))?.shift(); return id ? { id } : {}; };
+
+  /** One step of the plan. `where` says which block it is, for what is wrong with it. */
+  const readStep = (raw: unknown, path: Array<string | number>, where: string, inGroup: boolean): PlanCell[] => {
+    const line = lineOf(doc, lines, path);
+    let label = '';
+    const say = (what: string) => { problems.push(`第 ${line} 行（${where}${label}）：${what}`); };
+    const step: Record<string, unknown> | null = typeof raw === 'string' ? { [raw]: null } : raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+    if (!step) { say('这里要写一个步骤'); return []; }
+    if ('parallel' in step) {
+      label = '「同时做」';
+      if (inGroup) { say('「同时做」的组里不能再套组'); return []; }
+      const strange = Object.keys(step).filter(key => !['parallel', 'gather', 'off'].includes(key));
+      if (strange.length) say(`不认识「${strange.join('、')}」，同时做只能写 parallel、gather 和 off`);
+      if (!Array.isArray(step.parallel)) { say('parallel 下面要写成一列步骤，每行用「- 」开头'); return []; }
+      if (step.off !== undefined && step.off !== null && typeof step.off !== 'boolean') say('off 只能写 true 或 false');
+      const steps = step.parallel.flatMap((x, k) => readStep(x, [...path, 'parallel', k], `${where}「同时做」的第 ${k + 1} 件`, true)) as PlanStep[];
+      const gather = { ...oldId('gather') } as PlanGather;
+      if (step.gather !== undefined && step.gather !== null) {
+        const g = step.gather as Record<string, unknown>;
+        if (typeof g !== 'object' || Array.isArray(g)) say('gather 下面写汇总的设置，例如 name: 计划');
+        else for (const [key, value] of Object.entries(g)) {
+          if (value === null) continue;
+          if (key === 'name') gather.name = String(value).trim().slice(0, 40);
+          else if (key === 'prompt') gather.prompt = String(value).trim().slice(0, PIPELINE_LIMITS.prompt);
+          else if (key in WORKER_KEYS) setWorker(gather, key as keyof typeof WORKER_KEYS, value, say);
+          else say(`汇总不能设 ${key}`);
+        }
+      }
+      return [{ ...oldId('group'), kind: 'group', on: step.off !== true, steps, gather } as PlanGroup];
+    }
+    const words = Object.keys(PLAN_INFO);
+    const named = Object.keys(step).filter(key => isPlanKind(key) || WORDS.includes(key));
+    if (named.length !== 1) { say(named.length ? `一个步骤只能有一种，这里写了 ${named.join('、')}` : `不认识「${Object.keys(step).join('、')}」，这里可以写 parallel、${words.join('、')}`); return []; }
+    const kind = named[0];
+    if (!isPlanKind(kind)) { say(`「${cellLabel({ kind: kind === 'run' ? 'custom' : kind })}」不能放在拆需求前`); return []; }
+    const out = { kind, on: true } as PlanStep;
+    const name = typeof step.name === 'string' || typeof step.name === 'number' ? String(step.name).trim().slice(0, 40) : '';
+    if (name) out.name = name;
+    label = `「${cellLabel(out)}」`;
+    const main = step[kind];
+    if (main !== null && main !== undefined && main !== '') {
+      if (typeof main === 'object') say(`${kind} 后面写要它做什么，是一段话`);
+      else out.prompt = String(main).trim().slice(0, PIPELINE_LIMITS.prompt);
+    }
+    for (const [key, value] of Object.entries(step)) {
+      if (key === kind || key === 'name' || value === null) continue;
+      if (key === 'off') { if (typeof value === 'boolean') out.on = !value; else say('off 只能写 true 或 false'); }
+      else if (kind === 'ask' && key in WORKER_KEYS) setWorker(out, key as keyof typeof WORKER_KEYS, value, say);
+      else say(`「${PLAN_INFO[kind].label}」不能设 ${key}`);
+    }
+    return [{ ...oldId(kind, name), ...out }];
+  };
+  const readPlan = (): PlanCell[] => {
+    const list = top.plan ?? [];
+    if (!Array.isArray(list)) { problems.push('plan 要写成一列步骤，每行用「- 」开头'); return []; }
+    return list.flatMap((x, i) => readStep(x, ['plan', i], `拆需求前第 ${i + 1} 块`, false));
+  };
 
   const read = (column: Column): PipelineBlock[] => {
     const list = top[column] ?? [];
     if (!Array.isArray(list)) { problems.push(`${column} 要写成一列步骤，每行用「- 」开头`); return []; }
     return list.flatMap((raw, i): PipelineBlock[] => {
       const line = lineOf(doc, lines, [column, i]);
-      const say = (what: string) => { problems.push(`第 ${line} 行：${what}`); };
+      let where = parts ? `（${column === 'lane' ? '每条 lane' : '整趟班车'}第 ${i + 1} 块）` : '';
+      const say = (what: string) => { problems.push(`第 ${line} 行${where}：${what}`); };
       const step: Record<string, unknown> | null = typeof raw === 'string' ? { [raw]: null } : raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
       if (!step) { say('这里要写一个步骤'); return []; }
       const words: string[] = COLUMN_KINDS[column].map(WORD);
+      if (parts) {
+        if ('parallel' in step) { say('「同时做」现在只能放在拆需求前'); return []; }
+        const early = Object.keys(step).find(isPlanKind);
+        if (early) { say(`「${PLAN_INFO[early].label}」只能放在拆需求前`); return []; }
+      }
       const named = Object.keys(step).filter(key => words.includes(key));
       const strange = Object.keys(step).filter(key => !words.includes(key) && !(key in EXTRA));
       if (strange.length) { say(`不认识「${strange.join('、')}」，这里可以写 ${words.join('、')}`); return []; }
       if (named.length !== 1) { say(named.length ? `一个步骤只能有一种，这里写了 ${named.join('、')}` : `没写是哪种步骤：${words.join('、')}`); return []; }
       const kind: BlockKind = named[0] === 'run' ? 'custom' : named[0] as BlockKind;
       const block = newBlock(kind);
+      if (parts) where = `（${column === 'lane' ? '每条 lane' : '整趟班车'}第 ${i + 1} 块「${(kind === 'custom' && typeof step.name === 'string' && step.name.trim()) || blockLabel({ kind })}」）`;
       const main = step[named[0]];
       const list1 = (v: unknown) => (Array.isArray(v) ? v : [v]).filter(x => x !== null && x !== undefined && x !== '').map(String);
       if (main !== null && main !== undefined && main !== '') {
@@ -126,12 +228,26 @@ export function fromYaml(text: string, known: PipelineDraft): YamlResult {
       if (kind === 'custom' && !block.name) block.name = (block.command ?? '').split('\n')[0].slice(0, 40);
       const id = kind === 'custom' && block.name ? ids.get(block.name) : undefined;
       if (id) { block.id = id; ids.delete(block.name!); }
+      if (parts && kind !== 'custom') Object.assign(block, oldId(kind));
       return [block];
     });
   };
+  const plan = parts ? readPlan() : undefined;
   const lane = read('lane'); const train = read('train');
   if (problems.length) return { draft: null, problems };
-  return { draft: { ...known, name: typeof top.name === 'string' || typeof top.name === 'number' ? String(top.name) : known.name, lane, train }, problems };
+  return { draft: { ...known, name: typeof top.name === 'string' || typeof top.name === 'number' ? String(top.name) : known.name, ...(plan ? { plan } : {}), lane, train }, problems };
+}
+
+/** The words of the steps of a lane and a train, to say that one stands in the wrong part. */
+const WORDS: string[] = [...new Set([...COLUMN_KINDS.lane, ...COLUMN_KINDS.train].map(WORD))];
+
+function setWorker(x: PlanStep | PlanGather, key: keyof typeof WORKER_KEYS, value: unknown, say: (what: string) => void): void {
+  if (key === 'agent') { if (AGENTS.includes(String(value))) x.agent = value as PlanStep['agent']; else say(`agent 写 ${AGENTS.join('、')} 之一`); }
+  else if (key === 'model') { if (isLaneModel(value)) x.model = value; else say(`model 写 same、${LANE_MODELS.join('、')} 之一，或完整的模型名`); }
+  else if (key === 'effort') { if (isLaneEffort(value)) x.effort = value; else say(`effort 写 ${LANE_EFFORTS.join('、')} 之一`); }
+  else if (key === 'codex_model') { if (isCodexModel(value)) x.codexModel = value; else say('codex_model 写 Codex 的模型名，例如 gpt-6.3-astra'); }
+  else if (isLaneEffort(value)) x.codexEffort = value;
+  else say(`codex_effort 写 ${LANE_EFFORTS.join('、')} 之一`);
 }
 
 function lineOf(doc: Document, lines: LineCounter, path: Array<string | number>): number {
@@ -165,3 +281,26 @@ train:                # 全部上车后走一遍
   - confirm           # 停下来等你点一次
   - merge
   - release`;
+
+
+export const PLAN_YAML_HELP = `plan:                 # 拆需求前：每批走一次
+  - parallel:         # 同时做，做完汇总
+      - ask: 调研现有代码是怎么做的
+        name: 代码现状
+        agent: claude
+      - ask: 调研可选方案，写出代价
+        name: 可选方案
+        agent: codex
+    gather:
+      name: 计划      # 汇总出来的东西叫什么
+  - wait: 方案和要花的时间   # 停下来等你
+    name: 看计划
+  - split             # 拆成需求，要放在最后
+lane:                 # 每组需求各走一遍
+  - prepare
+  - develop
+  - check
+  - merge
+train:                # 全部上车后走一遍
+  - confirm
+  - merge`;
