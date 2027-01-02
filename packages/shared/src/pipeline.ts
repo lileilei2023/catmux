@@ -136,12 +136,6 @@ const READ_AND_SPLIT = (): PlanCell[] => [{ id: 'look', kind: 'wait', on: true, 
 
 export const BUILTIN_PIPELINES: Pipeline[] = [
   { id: 'builtin:train', name: '直接做', description: '不调研，一句话直接拆需求开工', ...SHIPPING() },
-  { id: 'builtin:research', name: '先调研再做', description: '开工前先看一遍代码，写出计划给你看', plan: [CODE(), ...READ_AND_SPLIT()], ...SHIPPING() },
-  {
-    id: 'builtin:research_both', name: '两家同时调研再做', description: 'Claude 和 Codex 同时调研，汇总成计划给你看',
-    plan: [{ id: 'both', kind: 'group' as const, on: true, steps: [CODE(), look('options', 'codex', '可选方案', '调研可选方案和别人的做法，写出各自的代价')], gather: { id: 'sum', name: '计划' } }, ...READ_AND_SPLIT()],
-    ...SHIPPING(),
-  },
   {
     id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
     lane: [b('prepare'), b('develop'), b('check')], train: [],
@@ -177,8 +171,17 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
   },
 ].map((p) => ({ plan: [] as PlanCell[], ...p, project_id: null, created_at: 0, updated_at: 0 }));
 
-/** The ones offered when a new pipeline is made. */
+/**
+ * The shipped ones that are offered. The others above are what older projects and the defaults go by: they run as
+ * before, and are listed only for a project that uses one.
+ */
 export const TEMPLATE_IDS = ['builtin:quick', 'builtin:breakdown', 'builtin:research_split'];
+
+/** Shipped ones that are gone, and what stands in their place. */
+export const REPLACED_PIPELINES: Readonly<Record<string, string | undefined>> = {
+  'builtin:research': 'builtin:research_split',
+  'builtin:research_both': 'builtin:research_split',
+};
 
 export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;

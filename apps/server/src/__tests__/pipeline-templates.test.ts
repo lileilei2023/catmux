@@ -93,3 +93,21 @@ it.each([['builtin:quick', 0], ['builtin:breakdown', 1], ['builtin:research_spli
   expect(order(ran(w.flow.listRuns({ taskId: w.lane('A').id })))).toEqual(kinds.lane.map((x) => x.kind));
   expect(order(ran(w.flow.listRuns({ trainId: w.train().id }).filter((x) => !x.task_id)))).toEqual(kinds.train.map((x) => x.kind));
 }, 120_000);
+
+it('does not offer a lane begun with a replaced pipeline the one in its place as a newer version', async () => {
+  w = await world();
+  const chat = await w.begin([{ title: '甲', accept: ['甲能用'], lane: 'A' }]);
+  const lane = w.lane('A');
+  // As a lane from before holds it: the old id, with the confirmation it had.
+  const { lane: steps, train } = template('builtin:train');
+  w.flow.pinPipeline('tasks', lane.id, { ...template('builtin:train'), id: 'builtin:research', name: '先调研再做', lane: steps, train });
+  await use('builtin:research');
+  expect(w.db.getProject(w.projectId)!.pipeline_id).toBe('builtin:research_split');
+  const newer = async () => JSON.stringify((await w.get('/api/home')).entries).includes('"newer"');
+  expect(await newer()).toBe(false);
+  expect(w.flow.pinnedPipeline('tasks', lane.id)).toMatchObject({ id: 'builtin:research', name: '先调研再做', train });
+  // Another pipeline chosen since is still said.
+  await use('builtin:direct_pr');
+  expect(await newer()).toBe(true);
+  expect(w.chat.to(chat).length).toBeGreaterThan(0);
+});

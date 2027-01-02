@@ -14,6 +14,7 @@ import { moveTo } from '../utils/batch';
 import { cronText, fromCron, toCron } from '../utils/clock';
 import { filterPool } from '../utils/pool';
 import { stepTo } from '../utils/trail';
+import { offeredPipelines, pipelineInUse } from '../utils/pipeline-in-use';
 
 const item = (number: number, extra: Partial<Item> = {}): Item => ({
   id: `i${number}`, number, project_id: 'p', title: `t${number}`, accept: [], session_id: 's', task_id: null, train_id: null, status: 'doing',
@@ -277,6 +278,23 @@ describe('arranging a batch', () => {
     expect(moveTo(groups, 'c', 'later')).toEqual([['a', 'b']]);
     expect(moveTo([['a', 'b']], 'x', 0)).toEqual([['a', 'b', 'x']]);
     expect(moveTo(groups, 'a', 0)).toBe(groups);
+  });
+});
+
+describe('pipelines there are to choose from', () => {
+  const own = { ...BUILTIN_PIPELINES[0], id: 'pip_1', project_id: 'p' };
+  const shared = { ...BUILTIN_PIPELINES[0], id: 'pip_2' };
+  const all = [...BUILTIN_PIPELINES, own, shared];
+  const ids = (inUse: string | undefined) => offeredPipelines(all, inUse).map(p => p.id);
+  it('offers of the shipped ones only the three, beside those users saved', () => {
+    for (const inUse of [undefined, 'pip_1', 'builtin:quick']) expect(ids(inUse)).toEqual([...TEMPLATE_IDS, 'pip_1', 'pip_2']);
+  });
+  it('keeps an older one listed only while the project uses it', () => {
+    for (const template of ['train', 'direct_pr', 'custom'] as const) {
+      const used = pipelineInUse(all, { pipeline_id: null, workflow_template: template })!.id;
+      expect(ids(used)).toEqual([used, ...TEMPLATE_IDS, 'pip_1', 'pip_2']);
+    }
+    expect(ids('builtin:discuss')).toEqual(['builtin:discuss', ...TEMPLATE_IDS, 'pip_1', 'pip_2']);
   });
 });
 
