@@ -1,11 +1,9 @@
 {
   "name": "catmux-promo",
   "private": true,
-  "description": "Catmux promo videos (Douyin 9:16 + README hero), built with Remotion from real demo-mode screenshots.",
+  "description": "Promo videos built with Remotion.",
   "scripts": {
-    "studio": "remotion studio",
-    "render:douyin": "remotion render Douyin out/catmux-douyin.mp4 --codec=h264 --crf=18",
-    "render:readme": "remotion render ReadmeHero out/catmux-hero.gif --codec=gif --every-nth-frame=2 --scale=0.75"
+    "studio": "remotion studio"
   },
   "dependencies": {
     "@remotion/cli": "4.0.541",
