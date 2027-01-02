@@ -160,10 +160,25 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
     lane: [b('prepare'), b('develop'), b('check'), b('open_pr', { labels: ['train'] })],
     train: [b('confirm'), b('release')],
   },
+  // The three offered when a new one is made. None of them asks before it merges and publishes.
+  {
+    id: 'builtin:quick', name: '快速开发', description: '小改动：每条 lane 检查一次就合并发布，中途不停下来',
+    lane: SHIPPING().lane, train: [b('merge'), b('release')],
+  },
+  {
+    id: 'builtin:breakdown', name: '复杂需求拆解', description: '大需求：Claude 先读代码写出怎么拆，你看过才拆成需求',
+    plan: [look('breakdown', 'claude', '拆解方案', '读现有代码，写出要拆成哪些小块、它们的先后依赖，以及每一块怎么算做完'), ...READ_AND_SPLIT()],
+    lane: SHIPPING().lane, train: [b('check'), b('merge'), b('release')],
+  },
+  {
+    id: 'builtin:research_split', name: '先调研再拆解', description: 'Claude 和 Codex 同时调研，汇总成计划，你看过才拆成需求',
+    plan: [{ id: 'both', kind: 'group' as const, on: true, steps: [CODE(), look('options', 'codex', '可选方案', '调研可选方案和别人的做法，写出各自的代价')], gather: { id: 'sum', name: '计划' } }, ...READ_AND_SPLIT()],
+    lane: SHIPPING().lane, train: [b('check'), b('merge'), b('release')],
+  },
 ].map((p) => ({ plan: [] as PlanCell[], ...p, project_id: null, created_at: 0, updated_at: 0 }));
 
 /** The ones offered when a new pipeline is made. */
-export const TEMPLATE_IDS = ['builtin:train', 'builtin:research', 'builtin:research_both', 'builtin:changes_only'];
+export const TEMPLATE_IDS = ['builtin:quick', 'builtin:breakdown', 'builtin:research_split'];
 
 export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;

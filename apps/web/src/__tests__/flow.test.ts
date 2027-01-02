@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BUILTIN_PIPELINES, pipelineCautions, validatePipeline, type Train, type TrainLane, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
+import { BUILTIN_PIPELINES, TEMPLATE_IDS, pipelineCautions, validatePipeline, type Train, type TrainLane, type HomeEntry, type Item, type NeedsYouItem, type Project, type PullRequest, type RemoteHost, type Run, type Session, type SessionEvent } from '@relay/shared';
 import { contextTokens, dueCacheReminders, hasNews, onceStore } from '../utils/attention';
 import { parseDiff } from '../utils/diff';
 import { formatAgo, formatDay, formatWan } from '../utils/format';
@@ -192,6 +192,13 @@ describe('going from a train to a requirement and back', () => {
 describe('what a pipeline does that may surprise', () => {
   const of = (id: string, project = {}) => pipelineCautions(BUILTIN_PIPELINES.find(p => p.id === id)!, { hasChecks: true, releaseCmd: 'ship', branch: 'main', ...project });
   it('has nothing to say about a train that checks, asks and publishes', () => expect(of('builtin:train')).toEqual([]));
+  it.each(TEMPLATE_IDS)('says that %s merges and publishes without asking', id =>
+    expect(of(id).map(c => [c.level, c.text])).toEqual([['warn', '没有「确认」，全部上车后会自动合进 main 并运行发布命令，不会先问你']]));
+  it.each(TEMPLATE_IDS)('has no review, whole test suite or confirmation in %s', id => {
+    const { lane, train } = BUILTIN_PIPELINES.find(p => p.id === id)!;
+    expect([...lane, ...train].filter(b => b.kind === 'review' || b.kind === 'confirm' || b.kind === 'custom' || b.command)).toEqual([]);
+    expect([lane, train].map(list => list.filter(b => b.kind === 'check').length)).toEqual([1, id === 'builtin:quick' ? 0 : 1]);
+  });
   it('warns when nobody is asked before the main branch changes', () => {
     const train = BUILTIN_PIPELINES.find(p => p.id === 'builtin:train')!;
     const silent = { ...train, train: train.train.map(b => (b.kind === 'confirm' ? { ...b, on: false } : b)) };
