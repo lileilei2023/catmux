@@ -92,6 +92,9 @@ D=${shellQuoteRemotePath(o.stateDir)}
 S=${shellQuote(tmuxSessionName(sessionId))}
 T() { tmux -u -L ${shellQuote(o.socket)} -f "$D/tmux.conf" "$@"; }
 attach() {
+  # Taking the terminal over, tmux drops what was not read yet, and on a busy machine that is the mark
+  # below. So tmux says it as well, right after that; the option also reaches a server from before.
+  T set-option -s 'terminal-overrides[90]' '*:smcup=\\E]7717;tmux\\007' 2>/dev/null
   ${mark('tmux')}
   exec tmux -u -L ${shellQuote(o.socket)} -f "$D/tmux.conf" attach-session -t "=$S"
 }
@@ -570,6 +573,7 @@ export class CliLink {
       this.goDirect();
       this.notice('warn', 'cli_not_persistent', '执行机上没有可用的 tmux：断线或 Saidone 重启会中止这个对话。装好 tmux 后，重新打开的对话不再受影响。');
     } else if (value === 'tmux') {
+      if (this.online) return; // It comes twice.
       this.mode = 'tmux';
       this.online = true;
       this.attempt = 0;

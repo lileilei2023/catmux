@@ -11,7 +11,7 @@ import { withOutputNote, type CreateSessionResponse, type NeedsYouItem, type Rol
 import { createRelayApp, type RelayAppHandle } from '../app.js';
 import { HookRoute, loadHookToken } from '../runners/hook-route.js';
 import { createNativeCliObserverRunner } from '../runners/native/index.js';
-import { tmuxSessionName } from '../runners/tmux.js';
+import { attachScript, tmuxSessionName } from '../runners/tmux.js';
 import { transcriptFile } from './helpers/transcript.js';
 
 
@@ -433,6 +433,24 @@ describe.each([['local', false], ['ssh', true]])('%s chat in tmux', (_name, remo
     expect(sessions()).toEqual([]);
   }, 40_000);
 });
+
+it('says that tmux is attached even when nobody read the terminal until then', () => {
+  // On a busy machine the reader comes late, and tmux drops unread output when it takes the terminal over.
+  const o = { socket, stateDir: path.join(home, 'state') };
+  fs.mkdirSync(o.stateDir, { recursive: true });
+  fs.writeFileSync(path.join(o.stateDir, 'tmux.conf'), '');
+  tmux('-f', '/dev/null', 'new-session', '-d', '-s', tmuxSessionName('late'), 'sleep 60');
+  const late = `import os, pty, select, subprocess, sys, time
+pid, fd = pty.fork()
+if pid == 0: os.execv('/bin/sh', ['/bin/sh', '-c', sys.argv[2]])
+while not subprocess.run(['tmux', '-L', sys.argv[1], 'list-clients'], capture_output=True).stdout.strip(): time.sleep(0.05)
+time.sleep(0.3)
+out = b''
+while b'\\x1b[H' not in out and select.select([fd], [], [], 10)[0]: out += os.read(fd, 65536)
+sys.stdout.buffer.write(out)`;
+  const out = execFileSync('python3', ['-c', late, socket, attachScript(o, 'late')], { encoding: 'utf8' });
+  expect(out).toContain('\x1b]7717;tmux\x07');
+}, 40_000);
 
 it('goes on with a lane whose chat kept building while Saidone was away', async () => {
   const git = (...args: string[]) => execFileSync('git', ['-C', work, ...args], { encoding: 'utf8' }).trim();

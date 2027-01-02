@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="apps/web/public/icon-512.png" width="112" alt="Saidone">
+  <img src="docs/media/saidone/brand/icon.svg" width="112" alt="Saidone">
 </p>
 
 <h1 align="center">Saidone</h1>
