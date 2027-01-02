@@ -5,16 +5,18 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   STARTS, asTemplate, blockLabel, cellLabel, fillTemplate, followMerge, newPlanStep, pipelineCautions, researchGroup, startDefinition, turnOnBlock, validateDefinition,
   RESEARCH_ASKS, COMMAND_KEYS,
-  type Definition, type DefinitionDraft, type MyBlock, type PipelineBlock, type PlanCell, type PlanStep,
+  type Definition, type DefinitionDraft, type MyBlock, type PipelineBlock, type PipelineProposal, type PlanCell, type PlanStep,
 } from '@relay/shared';
 import {
-  deleteMyBlock, getProjectDefinition, listDefinitions, listMyBlocks, saveDefinition, saveMyBlock, setProjectDefinition,
+  deleteMyBlock, getPipelineExtras, getProjectDefinition, listDefinitions, listMyBlocks, saveDefinition, saveMyBlock, setProjectDefinition, type PipelineExtras,
 } from '../../api/flowApi';
 import { errorText } from '../../api/request';
 import { useRelay } from '../../store/RelayContext';
 import { formatWhen } from '../../utils/format';
+import { PLAN_YAML_HELP, YAML_HELP } from '../../utils/pipeline-yaml';
 import { Icon } from '../Icon';
-import { BlockColumn } from '../PipelineEditor';
+import { AssistBar, Asking, ProposalCard } from '../PipelineAssist';
+import { BlockColumn, YamlView } from '../PipelineEditor';
 import { Cautions } from '../Stages';
 import { PlanBoard } from './PlanBoard';
 
@@ -41,15 +43,19 @@ const steps = (plan: PlanCell[]) => plan.flatMap(c => (c.kind === 'group' ? c.st
 interface Choice { what: '流水线' | '积木'; name: string; choices: Array<{ id: string; name: string; updated_at: number; text: string }>; pick: (id: string) => void; cancel: () => void }
 
 export function DefinitionEditor() {
-  const { activeProject, showToast, pipelinesVersion, openPromptDialog } = useRelay();
+  const { activeProject, showToast, pipelinesVersion, needsYou, sessions, openPromptDialog } = useRelay();
   const projectId = activeProject?.id;
   const [list, setList] = useState<Definition[] | null>(null);
   const [blocks, setBlocks] = useState<MyBlock[]>([]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [work, setWork] = useState<Work | null>(null);
+  const [mode, setMode] = useState<'blocks' | 'yaml'>('blocks');
+  const [broken, setBroken] = useState<string[]>([]);
+  const [fresh, setFresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [choice, setChoice] = useState<Choice | null>(null);
+  const [extras, setExtras] = useState<PipelineExtras | null>(null);
 
   const load = useCallback(async () => {
     if (!projectId) return null;
@@ -60,7 +66,7 @@ export function DefinitionEditor() {
     } catch (err) { setError(errorText(err)); return null; }
   }, [projectId]);
   useEffect(() => {
-    setList(null); setWork(null);
+    setList(null); setWork(null); setBroken([]);
     void load().then(x => {
       if (!x || !projectId) return;
       const mine = x.definitions.find(d => d.id === x.id);
@@ -68,6 +74,8 @@ export function DefinitionEditor() {
     });
   }, [load, projectId]);
   useEffect(() => { void load(); }, [pipelinesVersion, load]);
+  const moods = sessions.filter(s => s.project_id === projectId).map(s => s.status[0]).join('');
+  useEffect(() => { if (projectId) void getPipelineExtras(projectId).then(setExtras, () => {}); }, [projectId, pipelinesVersion, moods, needsYou.length]);
   useEffect(() => { if (projectId && work) kept.set(projectId, work); }, [projectId, work]);
 
   if (!activeProject) return <div className="empty-state"><h3>先添加一个项目</h3></div>;
@@ -77,15 +85,15 @@ export function DefinitionEditor() {
 
   const { draft, origin, from } = work;
   const template = Boolean(origin && origin.owner === null);
-  const dirty = !origin || contentOf(draft) !== origin.content;
-  const problems = validateDefinition(draft, template);
+  const dirty = !origin || contentOf(draft) !== origin.content || broken.length > 0;
+  const problems = broken.length ? broken : validateDefinition(draft, template);
   const empty = steps(draft.plan).filter(x => x.on && x.kind === 'ask' && !x.prompt?.trim()).length;
   const { lintCmd, typecheckCmd, testCmd, releaseCmd } = activeProject.config;
   const cautions = pipelineCautions(draft, { hasChecks: [lintCmd, typecheckCmd, testCmd].some(x => x?.trim()), releaseCmd, branch: activeProject.default_base_branch || 'main' });
   const inUse = Boolean(origin && chosen === origin.id);
 
   const change = (next: DefinitionDraft) => setWork(w => w && { ...w, draft: followMerge(w.draft, next), past: [...w.past, w.draft].slice(-80) });
-  const show = (next: Work) => setWork(next);
+  const show = (next: Work) => { setWork(next); setBroken([]); setFresh(n => n + 1); };
   async function run(what: () => Promise<unknown>) {
     setBusy(true);
     try { await what(); } catch (err) { showToast(errorText(err)); } finally { setBusy(false); }
@@ -113,7 +121,7 @@ export function DefinitionEditor() {
   /** null after saying what keeps it from being saved. */
   function ready(asTemplateToo: boolean): DefinitionDraft | null {
     const name = draft.name.trim();
-    const no = (!name ? '先给它起个名字' : STARTS.some(x => x.name === name) ? '换个名字，和自带起点重名了' : validateDefinition(draft, asTemplateToo)[0]);
+    const no = broken[0] ?? (!name ? '先给它起个名字' : STARTS.some(x => x.name === name) ? '换个名字，和自带起点重名了' : validateDefinition(draft, asTemplateToo)[0]);
     if (no) { showToast(`还不能保存：${no}`); return null; }
     return { ...draft, name };
   }
@@ -201,7 +209,7 @@ export function DefinitionEditor() {
     change({ ...draft, plan });
   }
   const pickOne = (label: string, value: string, options: Array<[string, string]>, set: (v: string) => void) =>
-    <select aria-label={label} value={value} onChange={e => set(e.target.value)}>{options.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>;
+    <select aria-label={label} value={value} disabled={broken.length > 0} onChange={e => set(e.target.value)}>{options.map(([v, t]) => <option key={v} value={v}>{t}</option>)}</select>;
 
   const own = list.filter(x => x.project_id === activeProject.id);
   const templates = list.filter(x => x.project_id === null);
@@ -210,6 +218,9 @@ export function DefinitionEditor() {
   const saved = (x: Definition) => starting(x.id, x.name,
     list.filter(y => y.name === x.name && y.project_id === x.project_id).length > 1 ? formatWhen(x.updated_at) : x.project_id ? '本项目' : '我的模板', () => show(opened(x)));
 
+  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId
+    && (x.payload.proposal as PipelineProposal).definition);
+  const asking = extras?.asking.find(x => x.base === `definition:${origin?.id ?? ''}`);
   const column = (key: 'lane' | 'train') => <div data-seg={key}><BlockColumn column={key} blocks={draft[key]} exclude={['discuss']}
     onChange={(next: PipelineBlock[]) => change({ ...draft, [key]: next })} ask={() => null} /></div>;
 
@@ -220,7 +231,11 @@ export function DefinitionEditor() {
     </div>
     {error && <div className="notice err">没能刷新：{error}</div>}
     <div className="row wrap pipe-head">
-      <input type="text" value={draft.name} aria-label="流水线名称" maxLength={80} onChange={e => change({ ...draft, name: e.target.value })} />
+      <input type="text" value={draft.name} aria-label="流水线名称" maxLength={80} disabled={broken.length > 0} onChange={e => change({ ...draft, name: e.target.value })} />
+      <div className="segment" role="group" aria-label="怎么编辑">
+        <button type="button" aria-pressed={mode === 'blocks'} onClick={() => { setMode('blocks'); setBroken([]); }}>积木</button>
+        <button type="button" aria-pressed={mode === 'yaml'} onClick={() => { setMode('yaml'); setBroken([]); }}>代码</button>
+      </div>
       <span className="row push wrap">
         <button type="button" className="btn" disabled={!work.past.length} onClick={() => show({ ...work, draft: work.past.at(-1)!, past: work.past.slice(0, -1) })}>撤销</button>
         <button type="button" className="btn" onClick={() => {
@@ -239,13 +254,20 @@ export function DefinitionEditor() {
         v => change({ ...draft, lane: draft.lane.map(b => (b.kind === 'develop' ? { ...b, agent: v as PipelineBlock['agent'] } : b)) }))}来写，
       上线前{pickOne('上线前', gate, [['always', '每次都问我'], ['never', '不问我，直接上线']],
         v => change({ ...draft, train: v === 'always' ? turnOnBlock('train', draft.train, 'confirm') : draft.train.filter(b => b.kind !== 'confirm') }))}。</p>
+    {proposals.map(need => <section key={need.id} className="card pipe-proposal"><b>{need.title}</b>
+      <ProposalCard need={need} onDone={id => { void load().then(x => { const made = x?.definitions.find(d => d.id === id); if (made) show(opened(made, [...work.past, draft])); }); }} /></section>)}
+    {asking ? <Asking sessionId={asking.session_id} />
+      : <AssistBar key={`ask ${from}`} project={activeProject} request={{ definition: { id: origin?.id, draft } }} disabled={broken.length ? '先改好代码里的问题' : null}
+        placeholder="说一句想要什么，例如：开工前让 Claude 和 Codex 同时调研" />}
     <div aria-live="polite">
-      {empty > 0 && <p className="small orange">还有 {empty} 块没写内容，黄边的点开填上。</p>}
-      {problems.length > 0 && <div className="notice err"><b>还不能保存</b>{problems.map(p => <span key={p}>{p}</span>)}</div>}
+      {empty > 0 && !broken.length && <p className="small orange">还有 {empty} 块没写内容，黄边的点开填上。</p>}
+      {problems.length > 0 && <div className="notice err"><b>{broken.length ? '代码里还有问题' : '还不能保存'}</b>{problems.map(p => <span key={p}>{p}</span>)}</div>}
     </div>
     {problems.length === 0 && <Cautions list={cautions} />}
-    <PlanBoard key={from} draft={draft} change={change} myBlocks={blocks} keepBlock={keepBlock} forgetBlock={forget}
-      lanes={<div className="pipe-cols">{column('lane')}{column('train')}</div>} />
+    {mode === 'yaml'
+      ? <YamlView key={`${from} ${fresh}`} shown={draft} onChange={next => change(next as DefinitionDraft)} onProblems={setBroken} help={`${PLAN_YAML_HELP}\n\n# lane 和 train 的其他写法\n${YAML_HELP}`} />
+      : <PlanBoard key={from} draft={draft} change={change} myBlocks={blocks} keepBlock={keepBlock} forgetBlock={forget}
+        lanes={<div className="pipe-cols">{column('lane')}{column('train')}</div>} />}
     {choice && <div className="overlay pb-over" onMouseDown={e => { if (e.target === e.currentTarget) choice.cancel(); }}>
       <div className="modal pb-choose" role="dialog" aria-modal="true" aria-label="更新哪一条" onKeyDown={e => { if (e.key === 'Escape') choice.cancel(); }}>
         <h3>已经有 {choice.choices.length} 个叫「{choice.name}」的{choice.what}</h3>

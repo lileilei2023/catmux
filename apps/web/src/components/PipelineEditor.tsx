@@ -4,7 +4,7 @@ import { createPipeline, deletePipeline, getPipelineExtras, getPipelinePreview, 
 import { errorText } from '../api/request';
 import { useRelay } from '../store/RelayContext';
 import { COLUMN_KINDS, STEP_IDEAS, addBlock, canAdd, followMerge, moveBlock, tidyPipeline, type Column } from '../utils/pipeline';
-import { YAML_HELP, fromYaml, toYaml } from '../utils/pipeline-yaml';
+import { YAML_HELP, fromYaml, toYaml, type TextDraft } from '../utils/pipeline-yaml';
 import { Icon } from './Icon';
 import { DefinitionEditor } from './pipeline/DefinitionEditor';
 import { CodexModelFields, LaneModelFields } from './LaneModel';
@@ -226,7 +226,7 @@ let kept: Record<string, PipelineDraft> = {};
 const MODE_KEY = 'relay_pipeline_mode';
 
 /** The pipeline as text. What does not parse stays as typed and says where it is wrong. */
-function YamlView({ shown, onChange, onProblems }: { shown: PipelineDraft; onChange: (draft: PipelineDraft) => void; onProblems: (list: string[]) => void }) {
+export function YamlView({ shown, onChange, onProblems, help = YAML_HELP }: { shown: TextDraft; onChange: (draft: TextDraft) => void; onProblems: (list: string[]) => void; help?: string }) {
   const { showToast } = useRelay();
   const [text, setText] = useState(() => toYaml(shown));
   const sent = useRef(JSON.stringify(shown));
@@ -253,7 +253,7 @@ function YamlView({ shown, onChange, onProblems }: { shown: PipelineDraft; onCha
         if (draft) { sent.current = JSON.stringify(draft); onChange(draft); }
       }} />
     <div className="row"><button type="button" className="textbtn" onClick={async () => showToast(await copyToClipboard(text) ? '已复制' : '复制失败')}><Icon name="Copy" size={13} />复制</button></div>
-    <details><summary>写法示例</summary><pre className="mono">{YAML_HELP}</pre></details>
+    <details><summary>写法示例</summary><pre className="mono">{help}</pre></details>
   </div>;
 }
 
@@ -434,7 +434,9 @@ function Pipelines({ preview }: { preview: boolean }) {
     onConfirm: () => run(async () => { await deletePipeline(current!.id); keep(current!, null); setBroken([]); setSelectedId(null); await load(); }),
   });
 
-  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId);
+  // Those about a pipeline in three parts are looked at where it is edited.
+  const proposals = needsYou.filter(x => x.status === 'pending' && x.payload.reason === 'pipeline_ready' && x.payload.projectId === projectId
+    && !(x.payload.proposal as PipelineProposal).definition);
   const card = (need: (typeof proposals)[number]) => <section key={need.id} className="card pipe-proposal"><b>{need.title}</b>
     <ProposalCard need={need} onDone={id => { keep(current, null); setBroken([]); setFresh(n => n + 1); void load().then(() => { if (id) setSelectedId(id); }); }} /></section>;
   const newOnes = proposals.filter(x => !(x.payload.proposal as PipelineProposal).base);

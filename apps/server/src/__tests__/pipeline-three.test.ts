@@ -1,7 +1,7 @@
-// Pipelines in three parts, behind the test switch: closed by default, chosen per project.
+// Pipelines in three parts, behind the test switch: closed by default, chosen per project, written by a model.
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { STARTS, newPlanStep, putCell, startDefinition, takeCell, validateDefinition, whyNot, type Definition, type PlanGroup } from '@relay/shared';
+import { STARTS, newPlanStep, putCell, startDefinition, takeCell, validateDefinition, whyNot, type Definition, type PipelineProposal, type PlanGroup } from '@relay/shared';
 import { world, type World } from './flow-world.js';
 
 let w: World;
@@ -13,6 +13,10 @@ const definitions = async (): Promise<Definition[]> => (await w.get(`/api/defini
 const save = (extra: object = {}) => w.post('/api/definitions', { project_id: w.projectId, ...startDefinition('research'), name: '调研', ...extra });
 const choose = (definition_id: string | null) => w.handle.app.inject({ method: 'PUT', url: url('definition'), payload: { definition_id } });
 const chosen = async () => (await w.get(url('definition'))).definition_id;
+const answer = (x: object) => '看完了。\n\n```relay-pipeline\n' + JSON.stringify({ notes: [], pipelines: [x] }) + '\n```';
+const proposal = () => w.cards('pipeline_ready').at(-1)?.payload.proposal as PipelineProposal | undefined;
+const apply = () => w.post(url('pipelines/apply'), { need_id: w.cards('pipeline_ready').at(-1)?.id });
+
 it('shows nothing and saves nothing of it while the switch is off', async () => {
   expect(await w.get('/api/pipeline-preview')).toEqual({ open: false });
   const refused = await save();
@@ -20,6 +24,7 @@ it('shows nothing and saves nothing of it while the switch is off', async () => 
   expect(refused.json().error).toContain('还没有开放');
   expect((await w.post('/api/my-blocks', { name: '查', project_id: null, block: { kind: 'ask', prompt: '查' } })).json().error).toContain('还没有开放');
   expect((await choose('x')).statusCode).toBe(409);
+  expect((await w.post(url('pipelines/assist'), { text: '加调研', definition: { draft: startDefinition('blank') } })).statusCode).toBe(409);
   expect(await definitions()).toEqual([]);
 });
 
@@ -60,3 +65,42 @@ it('keeps a block of the user until it is taken from the box', async () => {
   expect((await w.get('/api/my-blocks')).blocks).toEqual([]);
 });
 
+it('takes a plan with things side by side from a model, and saves it only once agreed to', async () => {
+  on();
+  const draft = startDefinition('blank');
+  const res = await w.post(url('pipelines/assist'), { text: '开工前两家同时调研', definition: { draft } });
+  expect(res.statusCode).toBe(202);
+  const { session_id } = res.json();
+  expect(w.chat.to(session_id)[0]).toMatch(/开工前两家同时调研[\s\S]*"kind":"group"/);
+  const plan = [
+    { kind: 'group', steps: [{ kind: 'ask', name: '现状', agent: 'claude', prompt: '看代码' }, { kind: 'ask', name: '方案', agent: 'codex', prompt: '看做法' }], gather: { name: '计划' } },
+    { kind: 'split' },
+  ];
+  w.chat.say(session_id, answer({ name: '先调研', why: '加了调研', plan, lane: draft.lane, train: draft.train }));
+  await w.wait(proposal);
+  expect(proposal()!.pipelines[0].plan![0]).toMatchObject({ kind: 'group', gather: { name: '计划' }, steps: [{ name: '现状' }, { name: '方案' }] });
+  expect(await definitions()).toEqual([]);
+  const out = await apply();
+  expect(out.statusCode).toBe(200);
+  const [made] = await definitions();
+  expect(made).toMatchObject({ id: out.json().pipeline_id, name: '先调研', project_id: w.projectId, version: 1 });
+
+  // A change to the saved one keeps it one; changed by hand meanwhile, it is not overwritten.
+  const change = async () => {
+    const again = (await w.post(url('pipelines/assist'), { text: '去掉调研', definition: { id: made.id, draft: made } })).json().session_id;
+    w.chat.say(again, answer({ name: '先调研', plan: [{ kind: 'split' }], lane: made.lane, train: made.train }));
+    await w.wait(proposal);
+  };
+  await change();
+  await save({ id: made.id, name: '先调研', plan: [] });
+  expect((await apply()).statusCode).toBe(409);
+  expect((await definitions())[0]).toMatchObject({ version: 2, plan: [] });
+}, 30_000);
+
+it('says what keeps an answer from being used', async () => {
+  on();
+  const draft = startDefinition('blank');
+  const { session_id } = (await w.post(url('pipelines/assist'), { text: '加一步', definition: { draft } })).json();
+  w.chat.say(session_id, answer({ name: 'x', plan: [{ kind: 'wait' }], lane: draft.lane, train: draft.train }));
+  expect(w.cards('pipeline_ready')).toHaveLength(0);
+});

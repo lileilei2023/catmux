@@ -3481,6 +3481,7 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .pb-choose li { gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); }
 .pb-choose li .grow { display: grid; min-width: 0; }
 .pb-choose li .small { overflow-wrap: anywhere; }
+.pb-plan-changes { grid-column: 1 / -1; }
 @media (max-width: 900px) {
   .pb { grid-template-columns: minmax(0, 1fr); }
   .pb.has-pop { padding-bottom: 50vh; }
