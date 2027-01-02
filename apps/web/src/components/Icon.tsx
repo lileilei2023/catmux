@@ -25,13 +25,16 @@ export function Icon({ name, size = 17, className = '', fill = 'none' }: IconPro
   );
 }
 
-/** What was said, and that it is done. */
+/** A folded paper bird that is also a check mark: sent out, and back with it done. Same drawing as public/icon.svg. */
 export function Logo({ size = 30 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="8.5" fill="#d97757" />
-      <path d="M10.5 7.5h11A4.5 4.5 0 0 1 26 12v5.5a4.5 4.5 0 0 1-4.5 4.5h-6.2l-4.6 3.9c-.6.5-1.4.1-1.4-.6V22A4.5 4.5 0 0 1 6 17.5V12a4.5 4.5 0 0 1 4.5-4.5Z" fill="white" />
-      <path d="m11.6 14.9 3.1 3.1 5.9-6.2" fill="none" stroke="#d97757" strokeWidth="2.7" strokeLinecap="round" strokeLinejoin="round" />
+    <svg width={size} height={size} viewBox="0 0 512 512" aria-hidden="true">
+      <rect x="16" y="16" width="480" height="480" rx="112" fill="#ffd34e" />
+      <g strokeWidth="8" strokeLinejoin="round">
+        <path d="M96 218 228 272 210 388Z" fill="#fff" stroke="#fff" />
+        <path d="M228 272 420 120 210 388Z" fill="#16161a" stroke="#16161a" />
+        <path d="M420 120 300 356 210 388Z" fill="#ff5a36" stroke="#ff5a36" />
+      </g>
     </svg>
   );
 }
