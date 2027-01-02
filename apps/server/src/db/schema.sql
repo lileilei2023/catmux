@@ -179,6 +179,17 @@ CREATE TABLE IF NOT EXISTS schedules (
   created_at          INTEGER NOT NULL
 );
 
+-- The steps of a pipeline before requirements are split. A table of its own, so that an older build
+-- can still read and write pipelines.
+CREATE TABLE IF NOT EXISTS pipeline_plans (
+  pipeline_id         TEXT PRIMARY KEY,
+  plan_json           TEXT NOT NULL
+);
+-- Pipelines in three parts were kept apart once; these have been taken over into pipelines.
+CREATE TABLE IF NOT EXISTS adopted_definitions (
+  id                  TEXT PRIMARY KEY
+);
+
 CREATE TABLE IF NOT EXISTS pipelines (
   id                  TEXT PRIMARY KEY,
   project_id          TEXT,

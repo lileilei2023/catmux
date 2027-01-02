@@ -24,17 +24,17 @@ export function registerBatchRoutes(app: FastifyInstance, ctx: RouteContext): vo
 
   app.get<{ Params: { id: string } }>('/api/batches/:id', async (req, reply) => batches().view(req.params.id) ?? missing(reply, '这一批'));
 
-  /** Starts one by hand, with a definition, for a chat. */
-  app.post<{ Body: { sessionId?: unknown; definitionId?: unknown; request?: unknown } }>('/api/batches', async (req, reply) => {
-    const { sessionId, definitionId, request } = req.body ?? {};
+  /** Starts one by hand for a chat, with the project's pipeline or the one named. */
+  app.post<{ Body: { sessionId?: unknown; pipelineId?: unknown; request?: unknown } }>('/api/batches', async (req, reply) => {
+    const { sessionId, pipelineId, request } = req.body ?? {};
     const session = typeof sessionId === 'string' ? ctx.db.getSession(sessionId) : null;
     if (!session) return missing(reply, '对话');
     const project = ctx.db.getProject(session.project_id)!;
-    const definition = typeof definitionId === 'string' ? ctx.db.flow.definitions.get(definitionId) : ctx.db.flow.definitions.chosen(project);
-    if (!definition || (definition.project_id && definition.project_id !== project.id)) return missing(reply, '流水线');
-    if (!definition.plan.some((x) => x.on)) return reply.code(409).send({ error: '这条流水线没有拆需求前的步骤' });
+    const pipeline = typeof pipelineId === 'string' ? ctx.db.flow.getPipeline(pipelineId) : ctx.db.flow.pipelineFor(project);
+    if (!pipeline || (pipeline.project_id && pipeline.project_id !== project.id)) return missing(reply, '流水线');
+    if (!pipeline.plan.some((x) => x.on)) return reply.code(409).send({ error: '这条流水线没有拆需求前的步骤' });
     if (typeof request !== 'string' || !request.trim()) return reply.code(400).send({ error: '要写清楚做什么' });
-    const batch = batches().create(project.id, session.id, definition, { request: request.trim() });
+    const batch = batches().create(project.id, session.id, pipeline, { request: request.trim() });
     return reply.code(201).send(batches().view(batch.id));
   });
 

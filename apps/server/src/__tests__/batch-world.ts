@@ -3,7 +3,7 @@
 
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Definition, PlanCell, PlanStep } from '@relay/shared';
+import type { Pipeline, PlanCell, PlanStep } from '@relay/shared';
 import type { CodexJob, CodexState } from '../runners/codex-exec.js';
 import type { CodexRunner } from '../scheduler/blocks/types.js';
 import { world, type World, type WorldOptions } from './flow-world.js';
@@ -32,11 +32,12 @@ export const both = (a: PlanStep, b: PlanStep, agent: 'codex' | 'same' = 'codex'
 export async function batchWorld(options: WorldOptions = {}) {
   const codex = new Codex();
   const w = await world({ ...options, app: { ...options.app, engine: { codex, typeNoticeMs: 0, ...options.app?.engine } } });
-  const define = (plan: PlanCell[], name = '调研'): Definition => {
-    const made = w.flow.definitions.create(w.projectId, name, '', {
-      plan, lane: [{ kind: 'prepare', on: true }, { kind: 'develop', on: true }, { kind: 'check', on: true }], train: [],
+  /** A pipeline with steps before the split, put to use in the project. */
+  const define = (plan: PlanCell[], name = '调研'): Pipeline => {
+    const made = w.flow.createPipeline(w.projectId, {
+      name, description: '', plan, lane: [{ kind: 'prepare', on: true }, { kind: 'develop', on: true }, { kind: 'check', on: true }], train: [],
     });
-    w.flow.definitions.choose(w.db.getProject(w.projectId)!, made.id);
+    w.db.updateProject(w.projectId, { pipeline_id: made.id });
     return made;
   };
   return { w, codex, define };

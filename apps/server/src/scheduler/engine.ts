@@ -553,10 +553,9 @@ export class FlowEngine {
     if ((session.agent_cli ?? 'claude') !== 'claude' || !this.ctx.getRunnerForSession(session)?.needsCli) return;
     try {
       const project = this.project(session.project_id);
-      const definition = this.store.definitions.chosen(project);
-      const lane = definition?.lane ?? this.store.pipelineFor(project).lane;
+      const { plan, lane } = this.store.pipelineFor(project);
       const exact = laneHelper(lane.find((x) => x.on && x.kind === 'develop'), project.config, session)?.exact;
-      const types = [...(exact ? [{ model: exact }] : []), ...this.batches.typesFor(definition?.plan ?? [], project, session)];
+      const types = [...(exact ? [{ model: exact }] : []), ...this.batches.typesFor(plan, project, session)];
       await prepareAgentTypes(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), types,
         { host: session.remote_host_id ?? '', noticeMs: this.typeNoticeMs, ahead: true });
     } catch (err) {
@@ -1325,8 +1324,13 @@ done`, { timeoutMs: 5_000 });
     const project = this.project(session.project_id);
     const max = Math.max(1, project.config.maxLanes ?? DEFAULT_MAX_LANES);
     // Lanes with a pipeline of their own are not mixed into lanes that walk another one.
-    const current = more.pipeline ? [] : this.developing(session.id);
-    const room = max - current.length;
+    const developing = more.pipeline ? [] : this.developing(session.id);
+    // Nor into those begun with what the project used before: the next requirement goes by what it uses now.
+    const steps = (p: Pick<Pipeline, 'lane' | 'train'>) => JSON.stringify([enabled(p.lane), enabled(p.train)]);
+    const now = steps(this.store.pipelineFor(project));
+    const current = developing.filter((x) => steps(this.pipelineOf(x)) === now);
+    const taken = new Set(developing.filter((x) => !current.includes(x)).map((x) => x.lane_key));
+    const room = max - developing.length;
     const batch = randomUUID().slice(0, 8);
     const tasks: Task[] = [];
     const usual: LaneAgent = (more.pipeline ?? this.store.pipelineFor(project)).lane.some((x) => x.on && x.kind === 'develop' && x.agent === 'codex') ? 'codex' : 'claude';
@@ -1349,7 +1353,10 @@ done`, { timeoutMs: 5_000 });
         this.join(this.db.getTask(joins.id)!, items);
         tasks.push(joins);
       } else {
-        tasks.push(this.createLane(session, { key: lane.key, items, files: lane.files, batch, agent: lane.agent, ...more }));
+        // A name still held by a lane that goes another way is not given out twice.
+        let key = lane.key;
+        for (let i = 2; taken.has(key); i += 1) key = `${lane.key}${i}`;
+        tasks.push(this.createLane(session, { key, items, files: lane.files, batch, agent: lane.agent, ...more }));
       }
     }
     // The chat shows the files of the first lane.

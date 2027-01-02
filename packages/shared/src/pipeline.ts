@@ -52,13 +52,16 @@ export interface Pipeline {
   project_id: string | null;
   name: string;
   description: string;
+  /** The steps before requirements are split; empty: a message is split at once. */
+  plan: PlanCell[];
   lane: PipelineBlock[];
   train: PipelineBlock[];
   created_at: number;
   updated_at: number;
 }
 
-export type PipelineDraft = Pick<Pipeline, 'name' | 'lane' | 'train'> & { description?: string };
+/** plan left out when saving over one: it stays as it is. */
+export type PipelineDraft = Pick<Pipeline, 'name' | 'lane' | 'train'> & { description?: string; plan?: PlanCell[] };
 
 /** What the editor and the timeline show for each block. */
 export const BLOCK_INFO: Record<BlockKind, { label: string; hint: string; tokens: 'no' | 'yes' | 'conflict' }> = {
@@ -150,7 +153,7 @@ export const BUILTIN_PIPELINES: Pipeline[] = [
     id: 'builtin:changes_only', name: '只改不发', description: '改完并检查，留在工作树里等你看',
     lane: [b('prepare'), b('develop'), b('check')], train: [],
   },
-].map((p) => ({ ...p, project_id: null, created_at: 0, updated_at: 0 }));
+].map((p) => ({ plan: [] as PlanCell[], ...p, project_id: null, created_at: 0, updated_at: 0 }));
 
 export function pipelineIdForTemplate(template: WorkflowTemplate): string {
   return template === 'custom' ? 'builtin:changes_only' : `builtin:${template}`;
@@ -266,8 +269,8 @@ export function pipelineCautions(
 }
 
 // ============================================================================
-// Definitions: a pipeline in three parts, before the split, every lane, the
-// whole train. Only the first part can do things side by side, one level deep.
+// The three parts of a pipeline: before the split, every lane, the whole
+// train. Only the first part can do things side by side, one level deep.
 // The rules here are the only copy; the editor and the server both use them.
 // ============================================================================
 
@@ -334,13 +337,8 @@ export function cellLabel(x: { kind?: unknown; name?: unknown }): string {
   return String(x.kind);
 }
 
-/**
- * What users may save today: a block that is not listed, or a setting that is not
- * listed for it, is refused, never dropped. The plan's blocks, groups and their
- * gathering are not open yet.
- */
-export type Opened = Readonly<Record<string, readonly string[] | undefined>>;
-export const OPENED: Opened = {
+/** The settings each block, group and gathering may have. */
+export const BLOCK_SETTINGS: Readonly<Record<string, readonly string[] | undefined>> = {
   discuss: ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'rounds', 'ask', 'prompt', 'onFail', 'fixes'],
   prepare: ['command', 'onFail', 'fixes'],
   develop: ['agent', 'model', 'effort', 'prompt', 'onFail', 'fixes'],
@@ -354,9 +352,8 @@ export const OPENED: Opened = {
 };
 
 const WORKER = ['agent', 'model', 'effort', 'codexModel', 'codexEffort', 'prompt'];
-/** Everything there is, open or not. */
-export const ALL_SETTINGS: Opened = {
-  ...OPENED,
+export const ALL_SETTINGS: Readonly<Record<string, readonly string[] | undefined>> = {
+  ...BLOCK_SETTINGS,
   ask: ['name', ...WORKER], wait: ['name', 'prompt'], split: ['name', 'prompt'],
   group: [], gather: ['name', ...WORKER],
 };
@@ -366,26 +363,26 @@ type Loose = Record<string, unknown>;
 const isObject = (x: unknown): x is Loose => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
 const filled = (x: unknown) => x !== undefined && x !== null && x !== '';
 
-/** Blocks and settings that are not open. Takes anything, as it arrived, so that nothing gets lost unnoticed. */
-export function closedProblems(content: { plan?: unknown; lane?: unknown; train?: unknown }, opened: Opened = OPENED): string[] {
+/** Blocks and settings there are none of. Takes anything, as it arrived, so that nothing gets lost unnoticed. */
+export function closedProblems(content: { plan?: unknown; lane?: unknown; train?: unknown }, opened = ALL_SETTINGS): string[] {
   const problems: string[] = [];
   const one = (x: unknown, kind?: string, depth = 0): void => {
     if (!isObject(x)) return;
     const k = kind ?? String(x.kind);
     const label = cellLabel({ kind: k, name: x.name });
     const settings = Object.hasOwn(opened, k) ? opened[k] : undefined;
-    if (!settings) problems.push(`「${label}」还没有开放`);
+    if (!settings) problems.push(`「${label}」不认识，存不了`);
     else for (const key of Object.keys(x)) {
-      if (!SHAPE.has(key) && filled(x[key]) && !settings.includes(key)) problems.push(`「${label}」的设置「${key}」还没有开放`);
+      if (!SHAPE.has(key) && filled(x[key]) && !settings.includes(key)) problems.push(`「${label}」的设置「${key}」不认识`);
     }
     // Groups do not nest; one level further is enough to say what is in there.
     if (depth > 1) return;
     if (x.steps !== undefined) {
-      if (k !== 'group') problems.push(`「${label}」的设置「steps」还没有开放`);
+      if (k !== 'group') problems.push(`「${label}」的设置「steps」不认识`);
       else if (Array.isArray(x.steps)) x.steps.forEach((s) => one(s, undefined, depth + 1));
     }
     if (x.gather !== undefined) {
-      if (k !== 'group') problems.push(`「${label}」的设置「gather」还没有开放`);
+      if (k !== 'group') problems.push(`「${label}」的设置「gather」不认识`);
       else one(x.gather, 'gather', depth + 1);
     }
   };

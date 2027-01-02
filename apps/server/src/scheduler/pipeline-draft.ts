@@ -2,8 +2,8 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  ALL_SETTINGS, BLOCK_INFO, OPENED, PIPELINE_LIMITS, PLAN_INFO, PLAN_LIMITS, cellLabel, closedProblems, isCodexModel, isLaneEffort, isLaneModel, validateDefinition, withIds,
-  type DefinitionDraft, type Opened, type PipelineBlock, type PipelineDraft, type PlanStep,
+  ALL_SETTINGS, BLOCK_INFO, BLOCK_SETTINGS, PIPELINE_LIMITS, PLAN_INFO, PLAN_LIMITS, cellLabel, closedProblems, isCodexModel, isLaneEffort, isLaneModel, validateDefinition, withIds,
+  type DefinitionDraft, type PipelineBlock, type PipelineDraft, type PlanStep,
 } from '@relay/shared';
 
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every((v) => typeof v === 'string');
@@ -46,14 +46,7 @@ export function draftOf(body: unknown): PipelineDraft | null {
   return { name: b.name.slice(0, 80), description: typeof b.description === 'string' ? b.description.slice(0, 400) : '', lane: b.lane.map(pick), train: b.train.map(pick) };
 }
 
-// ---- Definitions: nothing is dropped. What cannot be stored as sent is refused. ----
-
-/**
- * The test switch for pipelines in three parts. Off, which is the default, nothing of them is shown, and saving what only
- * they have is refused with the reason.
- */
-export const previewOpen = (): boolean => process.env.SAIDONE_PIPELINE_PREVIEW === '1';
-export const openedNow = (): Opened => (previewOpen() ? ALL_SETTINGS : OPENED);
+// ---- The strict reading: nothing is dropped. What cannot be stored as sent is refused. ----
 
 type Loose = Record<string, unknown>;
 export type Parsed<T> = { draft: T; problems?: never } | { draft?: never; problems: string[] };
@@ -109,11 +102,11 @@ function cellOf(x: unknown, problems: string[], inGroup = false): Loose {
   return out;
 }
 
-export function definitionOf(body: unknown, options: { opened?: Opened; template?: boolean } = {}): Parsed<DefinitionDraft> {
+export function definitionOf(body: unknown, options: { template?: boolean } = {}): Parsed<DefinitionDraft> {
   if (!isObject(body) || typeof body.name !== 'string') return { problems: [INCOMPLETE] };
   const raw = { plan: body.plan ?? [], lane: body.lane, train: body.train };
   if (![raw.plan, raw.lane, raw.train].every((l) => Array.isArray(l) && l.length <= PLAN_LIMITS.cells)) return { problems: [INCOMPLETE] };
-  const closed = closedProblems(raw, options.opened ?? OPENED);
+  const closed = closedProblems(raw);
   if (closed.length) return { problems: closed };
   const problems: string[] = [];
   const cells = (l: unknown) => (l as unknown[]).map((x) => cellOf(x, problems));
@@ -128,12 +121,12 @@ export function definitionOf(body: unknown, options: { opened?: Opened; template
 }
 
 /** A step of the user's own, to be saved by its name and placed again. */
-export function myBlockOf(body: unknown, options: { opened?: Opened } = {}): Parsed<{ name: string; block: PipelineBlock | PlanStep }> {
+export function myBlockOf(body: unknown): Parsed<{ name: string; block: PipelineBlock | PlanStep }> {
   const raw = isObject(body) && isObject(body.block) ? body.block : null;
   const name = isObject(body) && typeof body.name === 'string' ? body.name.trim() : '';
   if (!raw) return { problems: ['积木的内容不完整'] };
   if (!name || name.length > 40) return { problems: ['给积木起个 40 字以内的名字'] };
-  const closed = closedProblems({ lane: [{ ...raw, name }] }, options.opened ?? OPENED);
+  const closed = closedProblems({ lane: [{ ...raw, name }] });
   if (closed.length) return { problems: closed };
   if (raw.kind !== 'custom' && raw.kind !== 'ask' && raw.kind !== 'wait') return { problems: [`「${cellLabel(raw)}」不用存成我的积木`] };
   const problems: string[] = [];
@@ -145,13 +138,29 @@ export function myBlockOf(body: unknown, options: { opened?: Opened } = {}): Par
   return problems.length ? { problems } : { draft: { name, block: block as unknown as PipelineBlock | PlanStep } };
 }
 
-/** What the old pipelines cannot hold, and would be lost by saving it there. */
-export function beyondPipelines(body: unknown): string[] {
-  if (!isObject(body)) return [];
+/**
+ * A pipeline as the editor sends it. The lane and the train are cleaned (settings that do not fit their
+ * kind have always been left out, foreign ones are refused), the steps before the split are read strictly.
+ * `plan` is what there is already, kept when none is sent.
+ */
+export function pipelineDraftOf(body: unknown, options: { template?: boolean; plan?: DefinitionDraft['plan'] } = {}): Parsed<PipelineDraft> {
+  if (!isObject(body)) return { problems: [INCOMPLETE] };
+  const draft = draftOf(body);
+  if (!draft) {
+    // A step of the plan among the blocks is said so, rather than called incomplete.
+    const stray = [body.lane, body.train].flatMap((l) => (Array.isArray(l) ? l : [])).find((x) => isObject(x) && (x.kind === 'group' || (typeof x.kind === 'string' && Object.hasOwn(PLAN_INFO, x.kind))));
+    return { problems: [stray ? `「${cellLabel(stray as Loose)}」只能放在拆需求前` : INCOMPLETE] };
+  }
+  const sent = body.plan;
+  if (sent !== undefined && !(Array.isArray(sent) && sent.length <= PLAN_LIMITS.cells)) return { problems: [INCOMPLETE] };
+  const every = [...new Set(Object.values(BLOCK_SETTINGS).flatMap((x) => x ?? []))];
+  const blocks = Object.fromEntries(Object.keys(BLOCK_SETTINGS).map((k) => [k, every]));
+  const closed = [...closedProblems({ plan: sent }), ...closedProblems({ lane: body.lane, train: body.train }, blocks)];
+  if (closed.length) return { problems: closed };
   const problems: string[] = [];
-  if (Array.isArray(body.plan) && body.plan.length) problems.push('拆需求前的步骤还没有开放');
-  // Settings of the old blocks that do not fit their kind have always been left out; only foreign ones count.
-  const every = [...new Set(Object.values(OPENED).flatMap((x) => x ?? []))];
-  const opened = Object.fromEntries(Object.keys(OPENED).map((k) => [k, every]));
-  return [...problems, ...closedProblems({ lane: body.lane, train: body.train }, opened)];
+  const plan = sent === undefined ? options.plan ?? []
+    : withIds({ plan: sent.map((x) => cellOf(x, problems)) as unknown as DefinitionDraft['plan'], lane: [], train: [] }, () => randomUUID().slice(0, 8)).plan;
+  if (problems.length) return { problems: [...new Set(problems)] };
+  const wrong = validateDefinition({ ...draft, plan }, options.template);
+  return wrong.length ? { problems: wrong } : { draft: { ...draft, ...(sent === undefined ? {} : { plan }) } };
 }

@@ -5,7 +5,7 @@
 
 import {
   cellLabel, isCodexModel, laneHelper, splitText, parseFlowBlock,
-  type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
+  type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Pipeline, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
   type Item, type LaneEffort, type NeedsYouItem, type PlannedItem, type Project, type Session, type Task,
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
@@ -34,7 +34,9 @@ const RETRY_MS = 30_000;
 const PLAN_IN_BRIEF = 12_000;
 
 /** The result of a step, as the ones after it are given it. */
-interface Earlier { step: string; attempt: string; text: string }
+interface Earlier { step: string; attempt: string; text: string; /** What the user calls it, when it was gathered. */ name?: string }
+/** What a gathering is called in the progress and on its cards. */
+const gatherLabel = (gather: PlanGather): string => gather.name?.trim() || '汇总';
 /** A message that arrived shows in the chat's record within moments. */
 const CONFIRM_MS = 45_000;
 /**
@@ -73,10 +75,10 @@ export class Batches {
     for (const batch of this.store.listBatches({ sessionId, open: true })) void this.kick(batch.id);
   }
 
-  /** The definition is copied into the batch: a change to it later is for the next one. */
-  create(projectId: string, sessionId: string | null, definition: Definition, task: { request: string; brief?: string | null; event?: number }): Batch {
+  /** The pipeline's steps are copied into the batch: a change to it later is for the next one. */
+  create(projectId: string, sessionId: string | null, pipeline: Pipeline, task: { request: string; brief?: string | null; event?: number }): Batch {
     const batch = this.e.store.atomic(() => {
-      const made = this.store.createBatch(projectId, sessionId, definition);
+      const made = this.store.createBatch(projectId, sessionId, pipeline);
       const { attempt } = this.store.addAttempt({ batch_id: made.id, step_id: 'task', attempt: 1, status: 'passed' });
       this.store.addOutput(attempt.id, 'request', task.request);
       if (task.brief) this.store.addOutput(attempt.id, 'brief', task.brief);
@@ -103,8 +105,8 @@ export class Batches {
     const said = this.said(sessionId);
     const last = said.at(-1);
     if (last?.payload.research !== true) return;
-    const definition = this.store.chosen(this.e.project(session.project_id));
-    if (!definition?.plan.some((x) => x.on)) return;
+    const pipeline = this.e.store.pipelineFor(this.e.project(session.project_id));
+    if (!pipeline.plan.some((x) => x.on)) return;
     const mine = this.store.listBatches({ sessionId });
     if (mine.some((x) => this.output(this.row(x.id, 'task').last, 'event') === String(last.id))) return;
     if (mine.some((x) => !batchOver(x))) {
@@ -113,7 +115,7 @@ export class Batches {
     }
     // A new conversation has nothing to sum up: the words themselves are the task.
     const brief = said.length > 1 ? written || null : null;
-    this.create(session.project_id, sessionId, definition, { request: String(last.payload.text), brief, event: last.id });
+    this.create(session.project_id, sessionId, pipeline, { request: String(last.payload.text), brief, event: last.id });
     this.e.note(sessionId, '开始调研。结果汇总好以后会出一张计划卡片，点头后才拆需求。', 'info', brief ?? undefined);
   }
 
@@ -154,13 +156,12 @@ export class Batches {
     if (!found || !session) return null;
     const { batch, attempt } = found;
     const plan = this.output(attempt, 'plan') ?? '';
-    const project = this.e.project(batch.project_id);
-    const own = this.e.store.pipelineFor(project);
     const { content } = batch;
     const detail = `计划（用户已经点头）：\n${plan.length > PLAN_IN_BRIEF ? `${plan.slice(0, PLAN_IN_BRIEF)}\n（后面省略，全文见 ${this.output(attempt, 'file')}）` : plan}`;
     const done = this.e.store.atomic(() => {
       const made = this.e.register(session, planned, {
-        pipeline: { id: batch.definition_id, name: this.store.get(batch.definition_id)?.name ?? own.name, lane: content.lane.length ? content.lane : own.lane, train: content.train.length ? content.train : own.train },
+        // As the batch began: a pipeline without a train has none, whatever the project used before.
+        pipeline: { id: batch.definition_id, name: this.e.store.getPipeline(batch.definition_id)?.name ?? '流水线', lane: content.lane, train: content.train },
         detail,
       });
       this.store.addReceipt(attempt.id, 'registered', sessionId);
@@ -404,7 +405,7 @@ export class Batches {
         const differences = differencesOf(shown);
         // Written in front by the program when a result was left out.
         const missing = shown.startsWith('> 缺少：') ? shown.slice(2, shown.indexOf('\n')) : null;
-        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认计划」才拆需求`, {
+        this.card(batch, `${cellLabel(cell)}：看一下${earlier?.name ? `「${earlier.name}」` : '计划'}，点「确认计划」才拆需求`, {
           reason: 'batch_approve', stepId: cell.id, attempt: attempt.attempt, version,
           plan: shown, differences, missing, prompt: cell.prompt?.trim() || null,
           detail: [cell.prompt, this.output(attempt, 'plan'), differences ? `分歧：\n${differences}` : '', '忽略这张卡片＝这一批不做了。'].filter(Boolean).join('\n\n'),
@@ -477,16 +478,16 @@ export class Batches {
     if (!readyToGather(rows)) { this.rest(batch, rows); return null; }
     const missing = steps.flatMap((s, i) => (rows[i].state === 'skipped' ? [{ name: labelOf(s), why: this.output(rows[i].last, 'error') ?? '没有结果' }] : []));
     const [row] = await this.advance(batch, [{
-      id: cell.gather.id, label: '汇总', worker: workerOf(cell.gather), step: cell.gather, prefix: missingNote(missing),
+      id: cell.gather.id, label: gatherLabel(cell.gather), worker: workerOf(cell.gather), step: cell.gather, prefix: missingNote(missing),
       text: async () => {
         const exec = this.exec(batch);
         const results = await Promise.all(steps.flatMap((s, i) => (rows[i].state === 'passed'
           ? [writeMaterial(exec, batch.id, `${s.id}-${rows[i].last!.attempt}.md`, this.output(rows[i].last, 'result')!).then((file) => ({ name: labelOf(s), file }))] : [])));
-        return gatherText({ ...this.task(batch), results, missing, prompt: cell.gather.prompt });
+        return gatherText({ ...this.task(batch), name: cell.gather.name, results, missing, prompt: cell.gather.prompt });
       },
     }]);
     if (row.state !== 'passed') { this.rest(batch, [row]); return null; }
-    return { step: cell.gather.id, attempt: row.last!.id, text: this.output(row.last, 'result')! };
+    return { step: cell.gather.id, attempt: row.last!.id, text: this.output(row.last, 'result')!, name: cell.gather.name?.trim() || undefined };
   }
 
   private askWork(batch: Batch, step: PlanStep, earlier: Earlier | null): Work {
@@ -503,7 +504,7 @@ export class Batches {
   private rest(batch: Batch, rows: Row[]): void {
     for (const { last } of rows) {
       const work = last && this.cells(batch).flatMap((c) => (c.kind === 'group' ? [...c.steps, c.gather] : [c])).find((x) => x.id === last.step_id);
-      if (work) this.askAbout(batch, work.id, 'kind' in work ? cellLabel(work) : '汇总');
+      if (work) this.askAbout(batch, work.id, 'kind' in work ? cellLabel(work) : gatherLabel(work));
     }
     const now = this.store.getBatch(batch.id)!;
     if (batchOver(now)) return;
@@ -709,7 +710,7 @@ export class Batches {
       };
     };
     const steps = this.cells(batch).flatMap((c) => (c.kind === 'group'
-      ? [...c.steps.filter((s) => s.on).map((s) => step(s.id, s.kind as BatchStepView['kind'], c.id, labelOf(s))), step(c.gather.id, 'gather', c.id, '汇总')]
+      ? [...c.steps.filter((s) => s.on).map((s) => step(s.id, s.kind as BatchStepView['kind'], c.id, labelOf(s))), step(c.gather.id, 'gather', c.id, gatherLabel(c.gather))]
       : [step(c.id, c.kind, null, cellLabel(c))]));
     const { id, project_id, session_id, status, created_at, updated_at } = batch;
     return { id, project_id, session_id, status, ...this.task(batch), steps, created_at, updated_at };

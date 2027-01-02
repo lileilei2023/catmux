@@ -101,3 +101,39 @@ it('shows the name and words of a wait on its card, and those of the split in wh
   w.db.updateSession(chat, { status: 'interrupted' });
   expect((await w.wait(() => w.cards('batch_step')[0])).title).toContain('分活');
 }, 30_000);
+
+const grouped = (gather: object): PlanCell => ({ id: 'g', kind: 'group', on: true, steps: [ask('甲'), ask('乙')], gather: { id: 'sum', agent: 'codex', ...gather } });
+
+it('uses the name of the gathered result in what is asked for, on the card and in the progress', async () => {
+  const { id } = await run([grouped({ name: '改造方案' }), { id: 'nod', kind: 'wait', on: true }, { id: 'split', kind: 'split', on: true }]);
+  await w.wait(() => codex.jobs.size === 2);
+  codex.finish('请做', '好');
+  await w.wait(() => codex.jobs.size === 3);
+  expect(codex.doing('你在汇总')[0].job.prompt).toContain('叫「改造方案」');
+  codex.finish('你在汇总', '结论');
+  expect((await w.wait(() => w.cards('batch_approve')[0])).title).toContain('看一下「改造方案」');
+  expect((await w.get(`/api/batches/${id}`)).steps.find((x: { id: string }) => x.id === 'sum').label).toBe('改造方案');
+}, 30_000);
+
+it('asks Claude to gather with the model and effort named for it', async () => {
+  const { cc } = await run([grouped({ name: '方案', agent: 'claude', model: 'haiku', effort: 'high' })]);
+  await w.wait(() => codex.jobs.size === 2);
+  codex.finish('请做', '好');
+  const sent = await dispatched(cc);
+  expect(sent.type).toBe('saidone-haiku-readonly');
+  expect(sent.text).toMatch(/description 写 "方案"，effort 写 high/);
+}, 30_000);
+
+it('leaves out a step, and a wait, that is switched off', async () => {
+  await run([
+    { id: 'g', kind: 'group', on: true, steps: [ask('甲'), ask('乙'), ask('丙', { on: false })], gather: { id: 'sum', agent: 'codex' } },
+    { id: 'nod', kind: 'wait', on: false }, { id: 'split', kind: 'split', on: true },
+  ]);
+  await w.wait(() => codex.jobs.size === 2);
+  codex.finish('请做', '好');
+  await w.wait(() => codex.jobs.size === 3);
+  expect(codex.doing('请做丙')).toEqual([]);
+  codex.finish('你在汇总', '结论');
+  await w.wait(() => w.chat.to(w.db.listSessions()[0].id).some((x) => x.includes('计划已经由用户点头')));
+  expect(w.cards('batch_approve')).toEqual([]);
+}, 30_000);

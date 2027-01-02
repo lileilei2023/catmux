@@ -45,7 +45,7 @@ function step(e: FlowEngine, item: Item, task: Task | undefined, train: Train | 
     const carried = task && e.carried.get(task.id);
     if (carried) return `已并进 PR #${carried.number}，等它合并`;
     const newer = task && !train ? newerOf(e, task) : null;
-    if (newer) return `流水线改过了，下一步：${newer.next[0]}`;
+    if (newer && !newer.blocked) return `${newer.other ? '换了流水线' : '流水线改过了'}，下一步：${newer.next[0]}`;
     const pr = r.prs.find((x) => x.task_id === item.task_id && x.kind === 'lane');
     return pr?.remote_number ? `等你合并 PR #${pr.remote_number}` : item.note ?? '改好了，等你看';
   }
