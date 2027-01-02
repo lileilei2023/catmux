@@ -1,4 +1,7 @@
-import { mayContinue, type BlockKind, type Pipeline, type PipelineBlock } from './pipeline.js';
+import {
+  mayContinue,
+  type BlockKind, type DefinitionContent, type PipelineBlock, type Pipeline, type PlanCell, type PlanGroup, type PlanKind, type PlanStep,
+} from './pipeline.js';
 
 export type Column = 'lane' | 'train';
 
@@ -12,13 +15,26 @@ const REPEATS = new Set<BlockKind>(['check', 'review', 'custom']);
 export const canAdd = (column: Column, blocks: PipelineBlock[], kind: BlockKind) =>
   COLUMN_KINDS[column].includes(kind) && (REPEATS.has(kind) || !blocks.some(b => b.kind === kind));
 
+const newCellId = () => Math.random().toString(36).slice(2, 10);
+
+export const newPlanStep = (kind: PlanKind): PlanStep => ({ id: newCellId(), kind, on: true, ...(kind === 'ask' ? { name: '' } : {}) });
+
+export const newPlanGroup = (steps: PlanStep[]): PlanGroup => ({ id: newCellId(), kind: 'group', on: true, steps, gather: { id: newCellId() } });
+
+/** Gives every block and group that has none a number of its own; those that have one keep it. */
+export function withIds<T extends DefinitionContent>(d: T, make: () => string = newCellId): T {
+  const own = <X extends { id?: string }>(x: X): X & { id: string } => ({ ...x, id: x.id || make() });
+  const cell = (x: PlanCell): PlanCell => (x.kind === 'group' ? { ...own(x), steps: x.steps.map(own), gather: own(x.gather) } : own(x));
+  return { ...d, plan: d.plan.map(cell), lane: d.lane.map(own), train: d.train.map(own) };
+}
+
 export function newBlock(kind: BlockKind): PipelineBlock {
   return {
     kind, on: true,
     ...(kind === 'discuss' ? { model: 'opus' as const, effort: 'high' as const } : {}),
     ...(kind === 'develop' ? { agent: 'same' as const } : {}),
     ...(kind === 'review' ? { agent: 'codex' as const } : {}),
-    ...(kind === 'custom' ? { id: Math.random().toString(36).slice(2, 10), name: '', onFail: 'stop' as const } : {}),
+    ...(kind === 'custom' ? { id: newCellId(), name: '', onFail: 'stop' as const } : {}),
     ...(kind === 'check' || kind === 'review' || kind === 'merge' ? { onFail: 'fix_once' as const } : {}),
   };
 }
