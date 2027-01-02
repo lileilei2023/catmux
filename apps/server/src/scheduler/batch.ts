@@ -44,7 +44,9 @@ const CONFIRM_MS = 45_000;
 const GRACE_MS = 2 * 60_000;
 
 export class Batches {
-  constructor(private readonly e: FlowEngine) {}
+  constructor(private readonly e: FlowEngine) {
+    e.store.definitions.changed = (id) => { if (!e.ctx.isClosed) e.ctx.sse.broadcast({ type: 'batch', data: { id } }); };
+  }
 
   private get store(): DefinitionStore { return this.e.store.definitions; }
 

@@ -7,6 +7,7 @@ import { formatDuration } from '../utils/format';
 import { isLive } from '../utils/timeline';
 import { useNow } from '../utils/useNow';
 import { Icon } from './Icon';
+import { BatchProgress, batchesOfChat, useBatches } from './pipeline/BatchProgress';
 import { NewerPipelines } from './NewerPipeline';
 import { LaneModelButton } from './LaneModel';
 import { AssistBar } from './PipelineAssist';
@@ -73,10 +74,11 @@ export function FlowDock({ session }: { session: Session }) {
     return () => { stale = true; };
   }, [session.project_id, wanted, fallback, pipelinesVersion]);
 
+  const batches = batchesOfChat(useBatches({ sessionId: session.id }));
   const entries = entriesOfChat(home, session);
   const open = entries.filter(e => e.group !== 'done');
   const rows = laneRows(open);
-  if (!project || (!pipeline && !open.length)) return null;
+  if (!project || (!pipeline && !open.length && !batches.length)) return null;
   const shown = !inspectorHidden && inspectorTab === 'progress';
   // Only a Claude chat can lead the two sides.
   const talks = (session.agent_cli ?? 'claude') === 'claude';
@@ -98,6 +100,7 @@ export function FlowDock({ session }: { session: Session }) {
         {entries.length} 项需求{entries.length > open.length && `，完成 ${entries.length - open.length}`}</button>}
     </div>
     <NewerPipelines entries={open} />
+    {batches.length > 0 && <div className="batch-list">{batches.map(batch => <BatchProgress key={batch.id} batch={batch} folded={folded} />)}</div>}
     {asking && canAsk && <AssistBar project={project} request={{ pipeline_id: pipeline.id, session_id: session.id }} inChat autoFocus placeholder="例如：以后改接口都要跑刚才那个测试" onSent={() => setAsking(false)} />}
     {rows.slice(0, folded ? 1 : ROWS).map(list => <Lane key={list[0].item.task_id ?? list[0].item.id} entries={list} folded={folded} usual={pipeline?.name} />)}
     {rows.length > (folded ? 1 : ROWS) && <button type="button" className="textbtn flow-more" onClick={() => { setInspectorTab('progress'); setInspectorHidden(false); }}>还有 {rows.length - (folded ? 1 : ROWS)} 组在走</button>}

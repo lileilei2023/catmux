@@ -1,6 +1,8 @@
 // Requirements, lanes, trains, pull requests, runs and pipelines.
 import type {
+  BatchChoice,
   BatchPlan,
+  BatchView,
   CommandSuggestions,
   Definition,
   DefinitionDraft,
@@ -186,3 +188,14 @@ export const saveDefinition = (project_id: string | null, draft: DefinitionDraft
   saveByName<Definition>('/api/definitions', { ...draft, project_id, ...(definitionId ? { id: definitionId } : {}) });
 export const saveMyBlock = (name: string, block: PlanStep, blockId?: string, project_id: string | null = null) =>
   saveByName<MyBlock>('/api/my-blocks', { name, block, project_id, ...(blockId ? { id: blockId } : {}) });
+
+// ---- The steps before requirements are split ----
+
+export const listBatches = (match: { sessionId?: string; open?: boolean }) =>
+  requestJson<{ batches: BatchView[] }>(`/api/batches?${new URLSearchParams({ ...(match.sessionId ? { sessionId: match.sessionId } : {}), ...(match.open ? { open: '1' } : {}) })}`).then(r => r.batches);
+export const getBatch = (batchId: string) => requestJson<BatchView>(`/api/batches/${id(batchId)}`);
+export const cancelBatch = (batchId: string) => send<BatchView>('POST', `/api/batches/${id(batchId)}/cancel`);
+export const retryBatchStep = (batchId: string, stepId: string) => send<BatchView>('POST', `/api/batches/${id(batchId)}/retry`, { stepId });
+/** For the try it was picked for; picking the same again does nothing more. */
+export const chooseBatchStep = (batchId: string, stepId: string, attempt: number, choice: BatchChoice) =>
+  send<BatchView>('POST', `/api/batches/${id(batchId)}/choose`, { stepId, attempt, choice });
