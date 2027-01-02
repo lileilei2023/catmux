@@ -166,6 +166,8 @@ export class SubagentTracker {
   /** Transcripts that belong to no known run, and how often they were seen. */
   private readonly nameless = new Map<string, number>();
   private readonly hosts = new Map<string, Host>();
+  /** A round that is under way when this is set must not touch the database again. */
+  private closed = false;
 
   constructor(private readonly ctx: Pick<RouteContext, 'db' | 'sse' | 'isClosed' | 'isSessionActive' | 'remoteSshOpts' | 'limits'>) {}
 
@@ -215,7 +217,7 @@ export class SubagentTracker {
     const key = session.remote_host_id ?? '';
     const host = this.hosts.get(key) ?? { due: Infinity, busy: false, again: false, failures: 0 };
     this.hosts.set(key, host);
-    while (host.busy && !this.ctx.isClosed) await new Promise((resolve) => setTimeout(resolve, 50));
+    while (host.busy && !this.isClosed) await new Promise((resolve) => setTimeout(resolve, 50));
     host.busy = true;
     try {
       this.full.add(session.id);
@@ -225,6 +227,7 @@ export class SubagentTracker {
     } finally {
       host.busy = false;
     }
+    if (this.isClosed) return;
     for (const run of this.runs(session.id)) {
       if (this.isExec(session, run)) continue; // Goes on by itself, and is followed by its own record.
       if (run.status === 'running') this.stopped(session.id, run);
@@ -234,7 +237,12 @@ export class SubagentTracker {
     this.scheduleHost(key, TICK_MS);
   }
 
+  private get isClosed(): boolean {
+    return this.closed || this.ctx.isClosed;
+  }
+
   close(): void {
+    this.closed = true;
     for (const host of this.hosts.values()) clearTimeout(host.timer);
     this.hosts.clear();
   }
@@ -434,7 +442,7 @@ export class SubagentTracker {
   }
 
   private scheduleHost(key: string, delay: number): void {
-    if (this.ctx.isClosed) return;
+    if (this.isClosed) return;
     const host = this.hosts.get(key) ?? { due: Infinity, busy: false, again: false, failures: 0 };
     this.hosts.set(key, host);
     const due = Date.now() + delay;
@@ -455,6 +463,7 @@ export class SubagentTracker {
       next = await this.poll(key);
       host.failures = 0;
     } catch {
+      if (this.isClosed) return;
       host.failures += 1;
       next = Math.min(TICK_MS * 2 ** host.failures, MAX_BACKOFF_MS);
       // Out of reach and no chat open there: wait for the next sign of life instead.
@@ -469,7 +478,7 @@ export class SubagentTracker {
   /** One round for one executor. Returns when to come back; null when nothing is left to follow. */
   async poll(hostKey = ''): Promise<number | null> {
     const { db } = this.ctx;
-    if (this.ctx.isClosed) return null;
+    if (this.isClosed) return null;
     const wanted = new Set(this.full);
     let rescan = false;
     for (const [id, last] of this.codexScannedAt) {
@@ -526,7 +535,7 @@ export class SubagentTracker {
     const listed = [...sessions.keys()].filter((id) => this.full.has(id));
     const codexLines = execs || [...sessions.values()].some((s) => this.isCodex(s)) ? `\n${linesFunction(CODEX_AGENT_TYPES, MAX_BYTES, 'clines', CODEX_AGENT_ALSO)}` : '';
     const res = await plainExec(remote, this.ctx.remoteSshOpts)(`${limits?.script ?? ''}\n${linesFunction(['assistant'], MAX_BYTES)}${codexLines}\n${execs ? CODEX_OPEN : ''}\n${script.join('\n')}`);
-    if (this.ctx.isClosed) return null;
+    if (this.isClosed) return null;
     if (res.exitCode !== 0) throw new Error(res.stderr);
     for (const id of listed) this.full.delete(id);
 

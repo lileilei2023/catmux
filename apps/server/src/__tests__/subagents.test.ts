@@ -208,6 +208,21 @@ it('catches up after a restart without counting anything twice', async () => {
   expect(handle.db.getSession(session.id)!.total_output_tokens).toBe(37);
 });
 
+it('leaves the database alone when it is closed during a round', async () => {
+  const { session } = chat(true);
+  main(session.id).launch('tu1');
+  tracker.scan(session.id);
+  ctx.markSessionActive(session.id);
+  const internals = tracker as unknown as { hosts: Map<string, object>; tick(k: string, h: object): Promise<void> };
+  const [[key, host]] = internals.hosts;
+  const round = internals.tick(key, host);
+  expect(ssh).toHaveLength(1); // Under way.
+  tracker.close();
+  await handle.close();
+  await expect(round).resolves.toBeUndefined();
+  expect(internals.hosts.size).toBe(0); // And no next one.
+});
+
 it('leaves an unreachable host alone unless a chat is open there', async () => {
   const { session, host } = chat(true);
   main(session.id).launch('tu1');
