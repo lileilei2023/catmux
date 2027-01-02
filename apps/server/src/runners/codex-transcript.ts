@@ -505,6 +505,11 @@ export interface CodexObserverOptions {
   sent?: () => string[];
   /** Only work out the state from what is already written, without repeating it in the chat. */
   catchUp?: boolean;
+  /**
+   * The CLI is only being started now, by the one who makes this observer. A first read may come after it has
+   * already written a turn; what it writes is shown and counts for the state, only what was there before is not.
+   */
+  newCli?: boolean;
   pollIntervalMs?: number;
   codexHome?: string;
 }
@@ -539,6 +544,9 @@ export class CodexSessionObserver {
   private catchingUp: boolean;
   /** An older Relay may have saved the displayed transcript but not its usage. */
   private replayUsageThrough = 0;
+  private readonly createdAt = Date.now();
+  /** When the new CLI was started, by the clock that stamps the record; null while that is not known. */
+  private ownSince: number | null;
   private watcher: fs.FSWatcher | null = null;
 
   constructor(private readonly o: CodexObserverOptions, private readonly cb: CodexObserverCallbacks) {
@@ -546,6 +554,7 @@ export class CodexSessionObserver {
     this.kind = o.kind ?? codexRecords(o.codexHome);
     this.parser = this.kind.parser(cb, cb.transcriptCursor?.through ?? 0);
     this.catchingUp = Boolean(o.catchUp) && this.offset === 0;
+    this.ownSince = o.newCli && o.hostKey === 'local' ? this.createdAt : null;
     this.pollMs = Math.max(50, o.pollIntervalMs ?? 1000);
   }
 
@@ -616,7 +625,10 @@ export class CodexSessionObserver {
       root, id: this.path ? undefined : this.o.knownId, candidates: !this.path,
       withinMinutes: old ? 7 * 24 * 60 : 15,
     });
+    const askedAfter = Date.now() - this.createdAt;
     const found = parseCodexLocate(await this.o.io.locate(script));
+    // The executor's clock, in whole seconds; rounded up, so that nothing from before counts as new.
+    if (this.o.newCli && this.ownSince === null && found.now !== null) this.ownSince = (found.now + 1) * 1000 - askedAfter;
     const sent = this.o.sent?.() ?? [];
     if (this.stopped) return;
     // A CLI from before may have started any time; its messages tell its record then.
@@ -663,6 +675,12 @@ export class CodexSessionObserver {
     }
   }
 
+  private writtenByThisCli(line: string): boolean {
+    if (this.ownSince === null) return false;
+    const at = Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] ?? '');
+    return at >= this.ownSince;
+  }
+
   private async read(): Promise<void> {
     const path = this.path!;
     const chunk = await this.o.io.read(path, this.offset);
@@ -675,7 +693,7 @@ export class CodexSessionObserver {
       for (let nl = all.indexOf(0x0a, start); nl !== -1; nl = all.indexOf(0x0a, start)) {
         const line = all.subarray(start, nl).toString('utf8').trim();
         start = nl + 1;
-        this.parser.quiet = this.catchingUp || chunkStart + start <= this.replayUsageThrough;
+        this.parser.quiet = (this.catchingUp && !this.writtenByThisCli(line)) || chunkStart + start <= this.replayUsageThrough;
         if (line) this.parser.parseLine(line);
       }
       this.parser.quiet = false;

@@ -269,6 +269,39 @@ describe('following the record', () => {
   });
 });
 
+describe('following a record with a CLI that was just started', () => {
+  // The first read can come late on a busy machine, when the new CLI has already answered. That
+  // answer must not pass for something from before: the chat would stay "running" for good.
+  it.each([['here', 'local'], ['on an executor', 'far']])('%s: shows what it wrote before the first read, and only that', async (_name, hostKey) => {
+    const home = tempDir('relay-codex-home-');
+    const id = 'ffffffff-0000-4000-8000-000000000006';
+    const file = path.join(home, 'sessions/2026/12/30', `rollout-2026-12-30T00-00-00-${id}.jsonl`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const turn = (text: string, at: string) => [
+      line('event_msg', { type: 'task_started' }, at),
+      line('response_item', { type: 'message', id: text, role: 'assistant', content: [{ type: 'output_text', text }] }, at),
+      line('event_msg', { type: 'task_complete' }, at),
+    ].join('\n');
+    fs.writeFileSync(file, `${line('session_meta', { id, cwd: '/w' })}\n${turn('before', new Date(Date.now() - 60_000).toISOString())}\n`);
+    const seen: string[] = [];
+    const observer = new CodexSessionObserver({
+      sessionId: `new-${hostKey}`, cwd: '/w', hostKey, pollIntervalMs: 50, codexHome: home, catchUp: true, newCli: true, knownId: id,
+      io: { locate: async (script) => (await shellExec(null)(script)).stdout, read: localCodexRead() },
+      root: () => null,
+    }, {
+      onEvent: (e) => seen.push(`${e.kind}:${e.payload.text}`),
+      onTurnStart: () => seen.push('start'),
+      onTurnEnd: (end) => seen.push(`end:${end.kind}`),
+    });
+    // Written after the CLI was started and before anything was read. Seconds ahead: an executor's clock is whole seconds.
+    fs.appendFileSync(file, `${turn('after', new Date(Date.now() + 3000).toISOString())}\n`);
+    observer.start();
+    await waitFor(() => seen.includes('end:complete'));
+    observer.stop();
+    expect(seen).toEqual(['start', 'assistant:after', 'end:complete']);
+  });
+});
+
 describe('the native runner with Codex', () => {
   const runners: NativeCliObserverRunner[] = [];
   afterEach(async () => {
