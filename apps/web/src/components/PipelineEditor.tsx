@@ -395,6 +395,7 @@ export function PipelineEditor() {
   const make = extras?.asking.find(x => x.base === null);
   const changing = extras?.asking.find(x => x.base === current.id);
   const news = extras?.news[current.id];
+  const inUse = list.find(p => p.id === usedId);
   const keepBlock = (name: string, block: PlanStep) => run(async () => {
     const result = await saveMyBlock(name, block);
     if (!result.saved) { showToast(`有几个积木都叫「${name}」，换个名字再存`); return; }
@@ -438,10 +439,12 @@ export function PipelineEditor() {
         <button type="button" className="btn" disabled={busy || dirty} title={dirty ? '先保存或还原修改' : undefined} onClick={() => void copy()}>复制</button>
         {dirty && <button type="button" className="btn" disabled={busy} onClick={() => { keep(current, null); setBroken([]); setFresh(n => n + 1); }}>还原</button>}
         {!template && <button type="button" className="btn" disabled={busy || dirty} title={dirty ? '先保存或还原修改' : '让其他项目也能用'} onClick={share}>存为公共模板</button>}
-        {usedId !== current.id && <button type="button" className="btn" disabled={busy} onClick={() => void use()}>{dirty ? '保存并用在本项目' : '用在本项目'}</button>}
         <button type="button" className="btn primary" disabled={busy || !dirty} onClick={() => void save()}>{busy ? '保存中…' : '保存'}</button>
       </span>
     </div>
+    {usedId !== current.id && <div className="notice row wrap pipe-unused">
+      <span className="grow">这条还没有用在本项目，本项目现在用的是「{inUse?.name}」。{template && '用的时候会复制一份并填上本项目的命令。'}</span>
+      <button type="button" className="btn tiny primary" disabled={busy} onClick={() => void use()}>{dirty ? '保存并用在本项目' : '用在本项目'}</button></div>}
     {template && <p className="small">公共模板，所有项目都能用。用的时候会复制一份并填上那个项目的命令；在这里改，不影响已经在用的。</p>}
     {shipped && <p className="small">{current.description}。这是自带的，改了会另存成你自己的一份，原来的不变。</p>}
     {proposals.filter(x => (x.payload.proposal as PipelineProposal).base === current.id).map(card)}

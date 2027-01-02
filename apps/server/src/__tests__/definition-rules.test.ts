@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import {
-  BUILTIN_PIPELINES, PLAN_INFO, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
+  BUILTIN_PIPELINES, PLAN_INFO, definitionProblems, moveBlock, newPlanGroup, newPlanStep, validateDefinition, withIds,
   type DefinitionDraft, type PipelineBlock, type PlanCell, type PlanStep,
 } from '@relay/shared';
 import { definitionOf } from '../scheduler/pipeline-draft.js';
@@ -99,5 +99,17 @@ describe('what can be saved', () => {
     expect(more.statusCode).toBe(200);
     expect(more.json().lane.every((x: PipelineBlock) => x.rounds === undefined)).toBe(true);
     await w.close();
+  });
+});
+
+describe('where it says why', () => {
+  it('points at the step a reason is about, also inside a group', () => {
+    const group = newPlanGroup([{ ...ask('甲'), prompt: '' }, ask('乙')]);
+    const lane = [...train.lane.slice(0, 2), { kind: 'custom', on: true, name: '构建' } as PipelineBlock, ...train.lane.slice(2)];
+    const found = definitionProblems({ name: 'x', plan: [group, newPlanStep('split')], lane, train: train.train });
+    expect(found).toContainEqual({ text: '「甲」还没有写要它做什么', part: 'plan', index: 0, id: group.steps[0].id });
+    expect(found).toContainEqual({ text: '「构建」还没有写命令', part: 'lane', index: 2 });
+    expect(definitionProblems({ name: 'x', plan: [], lane: [], train: [] })).toContainEqual({ text: '每条 lane 要有且只有一个「开发」', part: 'lane' });
+    expect(definitionProblems({ name: ' ', plan: [], lane: train.lane, train: train.train })).toEqual([{ text: '给流水线起个名字' }]);
   });
 });
