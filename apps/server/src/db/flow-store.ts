@@ -25,7 +25,7 @@ type Row = Record<string, unknown>;
 type New<T, Required extends keyof T> = Pick<T, Required> & Partial<T>;
 
 /** brief: the lane's own requirements (only `items` when given). text: a ready message. */
-export type OutboxEntry = { kind: 'brief'; items?: number[] } | { kind: 'text'; text: string; /** For the chat's own model, after a weaker one could not do it. */ strong?: boolean };
+export type OutboxEntry = { kind: 'brief'; items?: number[] } | { kind: 'text'; text: string; /** For the chat's own model, after a weaker one could not do it. */ strong?: boolean; /** Goes to the chat as it is, not on to a subagent. */ raw?: boolean };
 
 const newId = (prefix: string) => `${prefix}_${randomUUID().slice(0, 8)}`;
 

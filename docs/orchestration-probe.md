@@ -103,7 +103,7 @@ npx tsx scripts/orchestration-probe.ts --agent-types            # SSH 同样加�
 - 类型清单在**消息到达时**更新：记录里这条 `user` 旁边多一条 `attachment`，`type: agent_listing_delta`，`addedTypes` 是新认出的名字。一轮中途写的文件，这一轮里用不上。
 - 报错原文是 `Agent type '<名字>' not found. Available agents: …`。
 - 实现：写完新文件后等 8 秒再把消息送进对话（`scheduler/lane-agents.ts`）。只读类型名是 `saidone-readonly` 或 `saidone-<型号>-readonly`。
-- **没有测**：用户级 `~/.claude/agents/` 在对话启动时还不存在（本机已经有这个目录，没有挪走它）；文件里不写 `model` 的只读类型（实测用的定义写了 `model`）；第二台机器和 Linux。
+- **没有测**：用户级 `~/.claude/agents/` 在对话启动时还不存在（见第 7 节，后来真的失败过）；文件里不写 `model` 的只读类型（实测用的定义写了 `model`）；第二台机器和 Linux。
 
 ## 6. 经 Saidone 跑一次 Claude 加 Codex
 
@@ -121,6 +121,19 @@ npx tsx scripts/orchestration-probe.ts --agent-types            # SSH 同样加�
 
 - 说明只在对话第一次附带时，模型有一次直接动手改了代码；改成每条消息都附。
 - 消息送进去时上一轮正在收尾，对话会读作空闲，过早判成「没有给出需求清单」；改成还要看对话多久没有新内容（2 分钟），迟到的清单仍然收下。
+
+## 7. agents 目录原本不存在
+
+**真实失败过一次**（2027-01-02，本机，另一个对话，UTC）：`~/.claude/agents` 目录和类型文件都是 10:48:39 新建的，消息 10:48:43.8 进对话记录，10:48:51.9 派发报 `Agent type 'saidone-claude-opus-5-5' not found`；记录里直到 10:52:29.7 才出现认出它的 `agent_listing_delta`。第 5 节测的「约 2 秒后能用」是目录早已存在的情况，不能用在这里，等 8 秒不够。
+
+**在隔离环境里复现：没测成。** 换一个 `CLAUDE_CONFIG_DIR` 的 Claude 是未登录状态（`claude auth status` 为 `loggedIn: false`），不搬登录凭据就跑不起来；用户真实的 `~/.claude/agents` 有别的对话在用，没有挪动。所以开着的对话要多久、什么时机才认得新建的目录，仍然不知道。
+
+实现不依赖这个时间：
+
+- Claude 对话启动前先建好目录和项目要用的类型。
+- 认出 `Agent type 'saidone-…' not found`（这时子代理肯定没启动），重写类型文件，同一个类型原样再派一次，只一次；还不行就停下说明原因。批次步骤和普通 lane 都这样。
+
+重派这条路用真实 Claude 走过（类型文件写好后不等就派发，让第一次必然找不到）：批次的只读步骤和一条普通 lane 都是第一次报 `not found`、自动再派后成功。这次目录早已存在，复现的是「找不到类型」，不是「目录不存在」。
 
 ## 探针自己踩到的两点
 

@@ -6,12 +6,12 @@
 import {
   cellLabel, splitText, parseFlowBlock,
   type Attempt, type Batch, type BatchChoice, type BatchStepView, type BatchView, type Definition, type PlanCell, type PlanGather, type PlanGroup, type PlanStep,
-  type Item, type NeedsYouItem, type PlannedItem, type Task,
+  type Item, type NeedsYouItem, type PlannedItem, type Project, type Session, type Task,
 } from '@relay/shared';
 import type { DefinitionStore } from '../db/definition-store.js';
 import type { HostExec } from '../runners/detached.js';
 import { arrived, dispatchText, runMark, sendMark, subagentOf, type Launch } from './chat-steps.js';
-import { agentTypeName, prepareAgentTypes, type AgentType } from './lane-agents.js';
+import { agentTypeName, prepareAgentTypes, TYPE_NOT_FOUND, type AgentType } from './lane-agents.js';
 import { errorText, HostOfflineError, type FlowEngine } from './engine.js';
 import { clip, differencesOf, missingNote, writeMaterial } from './outputs.js';
 import { batchOver, readyToGather, settleRow, type Row } from './settle-row.js';
@@ -551,6 +551,12 @@ export class Batches {
     return { readOnly: true, ...(step.model && step.model !== 'same' ? { model: step.model } : {}) };
   }
 
+  /** The read-only types a plan's Claude steps will ask for, to have them there ahead. */
+  typesFor(plan: PlanCell[], _project: Project, _session: Session): AgentType[] {
+    return plan.filter((c) => c.on).flatMap((c) => (c.kind === 'group' ? [...c.steps.filter((s) => s.on), c.gather] : c.kind === 'ask' ? [c] : []))
+      .filter((s) => workerOf(s) === 'claude').map((s) => this.typeOf(s));
+  }
+
   /** One message for everything that is to start, so that it starts together. */
   private async send(batch: Batch, list: Array<{ work: Work; attempt: Attempt }>): Promise<void> {
     const chat = batch.session_id ? this.e.db.getSession(batch.session_id) : null;
@@ -560,7 +566,8 @@ export class Batches {
     const project = this.e.project(batch.project_id);
     const exec = this.exec(batch);
     try {
-      await prepareAgentTypes(exec, list.map((x) => this.typeOf(x.work.step)), { host: project.remote_host_id ?? '', noticeMs: this.e.typeNoticeMs });
+      const rewrite = list.some((x) => this.store.listReceipts(x.attempt.id).some((r) => r.handoff === 'auto_retry'));
+      await prepareAgentTypes(exec, list.map((x) => this.typeOf(x.work.step)), { host: project.remote_host_id ?? '', noticeMs: this.e.typeNoticeMs, rewrite });
     } catch (err) {
       if (err instanceof HostOfflineError) throw err;
       for (const x of list) this.fail(batch, x.attempt, errorText(err));
@@ -604,6 +611,7 @@ export class Batches {
       }
     }
     if (found.state === 'passed') return this.pass(batch, work, attempt, found.result);
+    if (found.state === 'failed' && TYPE_NOT_FOUND.test(found.why) && !receipts.some((x) => x.handoff === 'auto_retry')) return this.askAgain(batch, attempt, found.why);
     if (found.state === 'failed') return this.fail(batch, attempt, found.why);
     // Subagents live inside the chat's process.
     if (chat.archived || ['interrupted', 'error', 'done'].includes(chat.status)) {
@@ -612,6 +620,16 @@ export class Batches {
     if (found.state === 'none' && delivered && chat.status === 'idle' && this.quietSince(chat.id, delivered.created_at)) {
       return this.fail(batch, attempt, '对话这一轮结束了也没有开子代理');
     }
+    this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
+  }
+
+  /** The chat did not know the type, so nothing was started: one more try, by itself, and only one. */
+  private askAgain(batch: Batch, attempt: Attempt, why: string): void {
+    this.e.store.atomic(() => {
+      this.fail(batch, attempt, why);
+      const next = this.store.addAttempt({ batch_id: batch.id, step_id: attempt.step_id, attempt: attempt.attempt + 1, agent: attempt.agent, status: 'waiting' });
+      this.store.addReceipt(next.attempt.id, 'auto_retry', batch.session_id);
+    });
     this.e.later(this.e.pollJobsMs, () => this.kick(batch.id));
   }
 

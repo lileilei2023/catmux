@@ -64,7 +64,7 @@ import { splitKnown } from './known.js';
 import { finishTrain, pollPullRequests } from './finish.js';
 import { notMeant } from './blocks/paths.js';
 import { laneBase } from './blocks/prepare.js';
-import { prepareLaneAgents } from './lane-agents.js';
+import { prepareAgentTypes, prepareLaneAgents } from './lane-agents.js';
 import { pollCarriers } from './newer-pipeline.js';
 import { History, noticeMerged, onMain } from './reconcile.js';
 import { kickAfterQuota, quotaHold, waiveQuota } from './quota.js';
@@ -541,8 +541,28 @@ export class FlowEngine {
   }
 
   /** Exact model versions need a file on the executor first. Throws with the reason when there is none to be had. */
-  async prepareModels(session: Session, exact: string[]): Promise<void> {
-    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact, undefined, session.remote_host_id ?? '');
+  async prepareModels(session: Session, exact: string[], rewrite = false): Promise<void> {
+    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact, this.typeNoticeMs, session.remote_host_id ?? '', rewrite);
+  }
+
+  /**
+   * Before a Claude CLI starts: its agents folder and the types its project is likely to ask for. A chat that
+   * began without the folder does not find a type that is written into it later, not right away.
+   */
+  async prepareTypes(session: Session): Promise<void> {
+    if ((session.agent_cli ?? 'claude') !== 'claude' || !this.ctx.getRunnerForSession(session)?.needsCli) return;
+    try {
+      const project = this.project(session.project_id);
+      const definition = this.store.definitions.chosen(project);
+      const lane = definition?.lane ?? this.store.pipelineFor(project).lane;
+      const exact = laneHelper(lane.find((x) => x.on && x.kind === 'develop'), project.config, session)?.exact;
+      const types = [...(exact ? [{ model: exact }] : []), ...this.batches.typesFor(definition?.plan ?? [], project, session)];
+      await prepareAgentTypes(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), types,
+        { host: session.remote_host_id ?? '', noticeMs: this.typeNoticeMs, ahead: true });
+    } catch (err) {
+      // Not needed yet: whoever needs one writes it then, and says why when that fails.
+      console.warn('[relay-server] subagent types:', errorText(err));
+    }
   }
 
   trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }
@@ -976,7 +996,8 @@ export class FlowEngine {
   async markRepair(lanes: Task[]): Promise<void> {
     for (const { id } of lanes) {
       const task = this.db.getTask(id);
-      if (!task?.worktree_path || this.store.outbox(id)?.kind !== 'text' || this.blockOf(task)?.kind !== 'develop') continue;
+      const box = this.store.outbox(id);
+      if (!task?.worktree_path || box?.kind !== 'text' || box.raw || this.blockOf(task)?.kind !== 'develop') continue;
       const project = this.project(task.project_id);
       const head = await revParse(task.worktree_path, 'HEAD', this.git(project)).catch(() => null);
       if (head) this.setTask(id, { context: { ...(task.context ?? { remoteHostId: project.remote_host_id ?? null, cwd: project.cwd, agent: 'claude' }), repairFrom: head } });
@@ -1157,6 +1178,8 @@ done`, { timeoutMs: 5_000 });
   /** Back to the chat it came from; the fix is reported and checked like the first time. */
   sendBack(task: Task, text: string, strong = false): void {
     for (const x of this.laneItems(task)) if (x.verify) this.setItem(x.id, { verify: null });
+    // A new dispatch gets its own second try.
+    if (task.context?.typeRetry) this.setTask(task.id, { context: { ...task.context, typeRetry: undefined } });
     this.store.setOutbox(task.id, { kind: 'text', text, ...(strong ? { strong } : {}) });
     this.setTask(task.id, {
       status: 'repairing', retry_count: task.retry_count + 1,
@@ -1192,6 +1215,7 @@ done`, { timeoutMs: 5_000 });
     }
     if (this.cards({ taskId }).some((x) => x.payload.quota)) waiveQuota(this, this.project(task.project_id));
     this.settleCards({ taskId });
+    if (task.context?.typeRetry) this.setTask(taskId, { context: { ...task.context, typeRetry: undefined } });
     const items = this.laneItems(task).filter((x) => x.status !== 'done' && x.status !== 'ready');
     if (block.kind === 'develop') {
       const run = this.store.listRuns({ taskId, status: 'running' }).find((x) => x.block === 'develop');
@@ -1250,7 +1274,7 @@ done`, { timeoutMs: 5_000 });
     return session && !session.archived ? session : null;
   }
 
-  private developing(sessionId: string, paused = false): Task[] {
+  developing(sessionId: string, paused = false): Task[] {
     const session = this.db.getSession(sessionId);
     return session ? this.db.listTasks({ projectId: session.project_id }).filter((x) => x.session_id === sessionId &&
       (LIVE.has(x.status) || (paused && (x.status === 'interrupted' || x.status === 'frozen'))) && this.blockOf(x)?.kind === 'develop') : [];
@@ -1392,6 +1416,7 @@ done`, { timeoutMs: 5_000 });
     });
     return [...boxes.flatMap((x) => {
       if (x.box.kind !== 'text') return [];
+      if (x.box.raw) return [x.box.text];
       const helper = this.blockOf(x.task)?.kind === 'develop' ? this.helperOf(x.task) : null;
       return [helper ? viaHelper({ key: x.task.lane_key ?? 'A' }, helper, x.box.strong === true, x.box.text) : x.box.text];
     }), ...(briefs.length ? [buildLanesPrompt(briefs)] : [])].join('\n\n');
@@ -1441,7 +1466,8 @@ done`, { timeoutMs: 5_000 });
       const still = () => lanes.filter((x) => { const now = this.db.getTask(x.id); return now?.session_id === sessionId && LIVE.has(now.status); });
       try {
         const exact = lanes.flatMap((x) => this.helperOf(x)?.exact ?? []);
-        await this.prepareModels(session, exact);
+        const again = lanes.some((x) => { const box = this.store.outbox(x.id); return box?.kind === 'text' && box.raw; });
+        await this.prepareModels(session, exact, again);
         await this.markRepair(lanes);
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {

@@ -34,7 +34,7 @@ export function dispatchText(launches: Launch[]): string {
   return [
     `Saidone 的调研步骤（固定格式，不是用户写的）。现在用 Agent 工具开下面的后台子代理${launches.length > 1 ? '，在同一条回复里一起开' : ''}。`,
     'prompt 原样照抄，不要改写。你自己不要读任务、不要做这件事、不要替它写结果。开完只回一句「已派出」，结果回来也不用复述。',
-    '提示没有这个类型时，不要换别的类型，也不要自己做：停下，原样告诉用户报错。',
+    '提示没有这个类型时，不要换别的类型，也不要自己做：说一句后结束本轮，Saidone 会再派一次。',
     ...launches.map((x, i) => `${i + 1}. subagent_type 写 "${x.type}"，description 写 "${x.label}"${x.effort ? `，effort 写 ${x.effort}` : ''}，run_in_background 写 true，不要写 model。prompt：读 ${x.file} ，按里面的要求做。${runMark(x.attemptId)}`),
     sendMark(launches[0].attemptId),
   ].join('\n');

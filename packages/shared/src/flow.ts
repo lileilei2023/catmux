@@ -97,7 +97,7 @@ export function discussNote(d: DiscussBrief): string {
     '你只主持和转达，不先给自己的方案，也不替任何一方说话。步骤：',
     '1. 读必要的代码，关键信息不足先提问。建目录 <讨论目录>＝$RELAY_OUT/讨论/<短名>（下面都写成绝对路径），把 任务.md 写进去：用户原话、目标、限制、相关文件，不写你倾向的做法。',
     `2. 第一轮，两边同时做，互相看不到对方，都要自己读代码，只出方案、不改项目文件：
-   - Claude：新开一个后台子代理，描述写「讨论计划：Claude」，${d.helper ? helperArgs(d.helper) : '不要写 model 和 effort 参数'}。让它读 任务.md，把方案写进 <讨论目录>/claude-1.md，只回复一句话。
+   - Claude：新开一个后台子代理，描述写「讨论计划：Claude」，${d.helper ? helperArgs(d.helper, false) : '不要写 model 和 effort 参数'}。让它读 任务.md，把方案写进 <讨论目录>/claude-1.md，只回复一句话。
    - Codex：在后台运行 codex exec --json -s read-only${codex} -C <项目目录> -o <讨论目录>/codex-1.md - < <讨论目录>/任务.md，输出存到临时文件，从里面的 thread.started 取 thread_id。`,
     `3. 之后每一轮，把对方上一轮文件的路径交给原来那两位，让他们读过以后逐条写同意或不同意，理由要有代码或事实依据，不要为了凑一致而让步，再给出改好的方案，最后单独一行写「还有分歧：无」或列出分歧。结果写进 claude-2.md、codex-2.md，以此类推。
    - Claude：用 SendMessage 发给同一个子代理。
@@ -316,9 +316,10 @@ function laneSection(lane: LaneBrief): string {
   ].join('\n');
 }
 
-function helperArgs(x: LaneHelper): string {
+/** lane: what builds requirements; Saidone then asks again by itself. */
+function helperArgs(x: LaneHelper, lane = true): string {
   if (!x.exact) return `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
-  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数（提示没有这个类型时，不要换别的类型或型号，也不要自己做：停下，把报错原样告诉用户；是在做需求，就把对应的项回报为 blocked，verify 写这条报错）`;
+  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数（提示没有这个类型时，不要换别的类型或型号，也不要自己做：${lane ? '也不要回报对应的项，说一句后结束本轮，Saidone 会再派一次' : '停下，把报错原样告诉用户'}）`;
 }
 
 /** Why a person cannot talk to this subagent; null when it works. */

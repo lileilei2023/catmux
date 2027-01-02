@@ -739,6 +739,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
     }
 
     await discussModels(session, out.discuss?.helper?.exact);
+    await ctx.engine.prepareTypes(session);
     const callbacks = ctx.createRunnerCallbacks(session);
     let claudeSessionId: string;
     try {
