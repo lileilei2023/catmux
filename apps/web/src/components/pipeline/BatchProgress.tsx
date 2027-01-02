@@ -4,7 +4,7 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { AgentCli, BatchStepView, BatchView, RunStatus } from '@relay/shared';
-import { cancelBatch, getBatch, listBatches } from '../../api/flowApi';
+import { cancelBatch, getBatch, listBatches, retryBatchStep } from '../../api/flowApi';
 import { errorText } from '../../api/request';
 import { useRelay } from '../../store/RelayContext';
 import { formatDuration } from '../../utils/format';
@@ -102,6 +102,9 @@ export function useAct() {
 }
 
 function Step({ step, batch, onRead }: { step: BatchStepView; batch: BatchView; onRead: (title: string, text: string) => void }) {
+  const { busy, act } = useAct();
+  // Only until the chat has been asked to split: what came after was made from the old result.
+  const redo = step.kind === 'gather' && step.state === 'passed' && batchOpen(batch) && !batch.steps.some(s => s.kind === 'split' && s.attempts.length);
   const last = step.attempts.at(-1);
   const over = !batchOpen(batch);
   const counting = Boolean(last && !last.ended_at && !over && step.state !== 'todo');
@@ -122,6 +125,7 @@ function Step({ step, batch, onRead }: { step: BatchStepView; batch: BatchView; 
     {results.map(a => <button key={a.id} type="button" className="textbtn" onClick={() => onRead(`${step.label} · ${agentName(a.agent) ?? ''}的原文`, a.result!)}>
       {results.length > 1 ? `第 ${a.attempt} 次原文` : '看原文'}</button>)}
     {differs && <button type="button" className="textbtn" onClick={() => onRead('分歧', differs)}>看分歧</button>}
+    {redo && <button type="button" className="textbtn" disabled={busy} title="重新汇总一次，原来的计划卡片随之作废" onClick={() => void act(() => retryBatchStep(batch.id, step.id), '正在重新汇总')}>重做汇总</button>}
     {error && <p className="batch-error">{error}</p>}
   </li>;
 }

@@ -399,9 +399,13 @@ export class Batches {
     if (batch.session_id && this.e.db.getSession(batch.session_id)) {
       this.e.store.atomic(() => {
         if (!this.store.addReceipt(attempt.id, 'asked').created) return;
-        const differences = differencesOf(this.output(attempt, 'plan')!);
-        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认」才拆需求`, {
+        const shown = this.output(attempt, 'plan')!;
+        const differences = differencesOf(shown);
+        // Written in front by the program when a result was left out.
+        const missing = shown.startsWith('> 缺少：') ? shown.slice(2, shown.indexOf('\n')) : null;
+        this.card(batch, `${cellLabel(cell)}：看一下计划，点「确认计划」才拆需求`, {
           reason: 'batch_approve', stepId: cell.id, attempt: attempt.attempt, version,
+          plan: shown, differences, missing, prompt: cell.prompt?.trim() || null,
           detail: [cell.prompt, this.output(attempt, 'plan'), differences ? `分歧：\n${differences}` : '', '忽略这张卡片＝这一批不做了。'].filter(Boolean).join('\n\n'),
         }, 'review');
       });

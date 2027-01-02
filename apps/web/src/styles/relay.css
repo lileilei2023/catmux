@@ -3513,3 +3513,5 @@ input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .batch-reader h2 { margin: 0; font-size: 16px; }
 .batch-reader .batch-text { min-height: 0; overflow: auto; overflow-wrap: anywhere; }
 @media (max-width: 760px) { .batch-list { max-height: 30vh; } .batch-reader { padding: 14px; } .overlay.batch-over { padding: 10px; } }
+.plan-text { max-height: 46vh; overflow: auto; padding: 8px 12px; border: 1px solid var(--line-2); border-radius: var(--r-m); background: var(--bg); overflow-wrap: anywhere; }
+.plan-differs { padding: 8px 12px; border-radius: var(--r-m); background: var(--amber-soft); overflow-wrap: anywhere; }
