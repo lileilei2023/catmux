@@ -20,6 +20,8 @@ export const develop: LaneBlock = async (e, step) => {
     if (task.session_id) void e.flush(task.session_id);
     return { do: 'wait' };
   }
+  // The subagent that repairs it may still be at work, whatever the chat has said.
+  if (!manual && task.context?.repairFrom && e.helperBusy(task)) { e.held.add(task.id); return { do: 'wait' }; }
   const partial = e.partial.delete(task.id);
   if (!e.accounted(task) && !partial && !manual) return { do: 'wait' };
   return settleLane(e, step, manual);

@@ -161,6 +161,8 @@ export class FlowEngine {
   private afterChange: Array<() => void> = [];
   /** Lanes whose turn ended with only part of their requirements reported. */
   public readonly partial = new Set<string>();
+  /** Repairs that were reported while their subagent was still at work. */
+  public readonly held = new Set<string>();
   /** Set while a person asked to check a lane by hand. */
   public readonly manual = new Set<string>();
   public readonly noRepair = new Set<string>();
@@ -883,6 +885,12 @@ export class FlowEngine {
    * so they count as its report; the lane is still checked like any other. Without commits a person is asked.
    */
   async noticeQuiet(): Promise<void> {
+    for (const id of this.held) {
+      const task = this.db.getTask(id);
+      if (task && this.helperBusy(task)) continue;
+      this.held.delete(id);
+      if (task) void this.kickLane(id);
+    }
     const waiting = this.db.listTasks().filter((x) => {
       const chat = this.chatOf(x);
       return chat && x.block_index != null && LIVE.has(x.status) && this.blockOf(x)?.kind === 'develop' && !this.usesCodex(x)
@@ -904,6 +912,7 @@ export class FlowEngine {
   private async settleQuiet(task: Task, state: { since: number; head?: string; told?: boolean }): Promise<void> {
     const project = this.project(task.project_id); const o = this.git(project); const dir = task.worktree_path;
     const silent = this.laneItems(task).filter((x) => x.status !== 'blocked' && !x.verify);
+    const from = task.context?.repairFrom;
     if (dir) {
       const head = await revParse(dir, 'HEAD', o);
       const dirty = Boolean((await execGitOrThrow(dir, ['status', '--porcelain'], o)).trim());
@@ -912,7 +921,9 @@ export class FlowEngine {
         const history = await History.read(dir, [`${await laneBase(this, project, task)}..${head}`], o);
         const found = silent.map((item) => ({ item, commit: history.of(item.number).commit }));
         state.head = now;
-        if (!dirty && found.length && found.every((x) => x.commit)) {
+        // After a repair the commits from before prove nothing: something has to have come since.
+        const added = !from || Number((await execGit(dir, ['rev-list', '--count', `${from}..${head}`], o)).stdout.trim()) > 0;
+        if (!dirty && added && found.length && found.every((x) => x.commit)) {
           // Already in the main branch: the regular look at it closes them.
           if ((await onMain(this, project, head)).there) return;
           const chat = this.chatOf(this.db.getTask(task.id) ?? task);
@@ -935,6 +946,22 @@ export class FlowEngine {
       detail: `对话空闲了 ${Math.round(QUIET_ASK_MS / 60_000)} 分钟以上，这些需求没有回报：${silent.map((x) => `#${x.number}`).join('、')}。点「重试」让它接着做，或在需求详情里标记完成、放回需求池。`,
       worktreePath: task.worktree_path, branchName: task.branch_name,
     });
+  }
+
+  /** A subagent of this lane is at work, also one that was sent a message and took up its work again. */
+  helperBusy(task: Task): boolean {
+    return this.store.listRuns({ taskId: task.id, status: 'running' }).some((x) => x.kind === 'subagent');
+  }
+
+  /** A repair is on its way to the chat: remember what the worktree had before it. */
+  async markRepair(lanes: Task[]): Promise<void> {
+    for (const { id } of lanes) {
+      const task = this.db.getTask(id);
+      if (!task?.worktree_path || this.store.outbox(id)?.kind !== 'text' || this.blockOf(task)?.kind !== 'develop') continue;
+      const project = this.project(task.project_id);
+      const head = await revParse(task.worktree_path, 'HEAD', this.git(project)).catch(() => null);
+      if (head) this.setTask(id, { context: { ...(task.context ?? { remoteHostId: project.remote_host_id ?? null, cwd: project.cwd, agent: 'claude' }), repairFrom: head } });
+    }
   }
 
   /** What a train is waiting for the network with, if it is. */
@@ -1374,6 +1401,7 @@ done`, { timeoutMs: 5_000 });
       try {
         const exact = lanes.flatMap((x) => this.helperOf(x)?.exact ?? []);
         await this.prepareModels(session, exact);
+        await this.markRepair(lanes);
         await this.ctx.deliver(session, this.compose(lanes), { lanes: lanes.map((x) => x.id), ...(lanes.some((x) => x.status === 'repairing') ? { repair: true } : {}) });
       } catch (err) {
         this.justSent.delete(sessionId);
