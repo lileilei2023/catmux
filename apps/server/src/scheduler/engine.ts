@@ -521,9 +521,9 @@ export class FlowEngine {
     return train.express || asksAgain(this, train) ? withConfirm(own) : own;
   }
 
-  /** Exact model versions need a file on the executor first; the message says what to do without. */
+  /** Exact model versions need a file on the executor first. Throws with the reason when there is none to be had. */
   async prepareModels(session: Session, exact: string[]): Promise<void> {
-    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact).catch(() => {});
+    if (exact.length) await prepareLaneAgents(this.hostExecFor(session.remote_host_id ? this.db.getRemoteHost(session.remote_host_id) : null), exact, undefined, session.remote_host_id ?? '');
   }
 
   trainBlocks(train: Train): PipelineBlock[] { return enabled(this.trainPipeline(train).train); }

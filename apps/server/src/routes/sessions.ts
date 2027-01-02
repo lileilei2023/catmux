@@ -500,6 +500,10 @@ function flowMode(value: unknown): FlowMode | undefined {
 }
 
 export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): void {
+  /** The person's message still goes; the chat is told not to make do with another type. */
+  const discussModels = (session: Session, exact: string | undefined) => ctx.engine.prepareModels(session, exact ? [exact] : [])
+    .catch((err) => ctx.engine.note(session.id, err instanceof Error ? err.message : String(err), 'warn'));
+
   app.get<{ Params: { id: string; name: string } }>('/api/sessions/:id/transcript-media/:name', async (req, reply) => {
     const { id, name } = req.params;
     const media = ctx.db.getSession(id) && imageFile(ctx.db.dbPath, id, name);
@@ -734,7 +738,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
       ctx.observeMediaPaths(session, userEvent.payload);
     }
 
-    await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
+    await discussModels(session, out.discuss?.helper?.exact);
     const callbacks = ctx.createRunnerCallbacks(session);
     let claudeSessionId: string;
     try {
@@ -1430,7 +1434,7 @@ export function registerSessionRoutes(app: FastifyInstance, ctx: RouteContext): 
 
       await ctx.beginTurnFiles(session);
       ctx.observeMediaPaths(session, userEvent.payload);
-      await ctx.engine.prepareModels(session, out.discuss?.helper?.exact ? [out.discuss.helper.exact] : []);
+      await discussModels(session, out.discuss?.helper?.exact);
       await runner.sendMessage(session.id, out.text);
       ctx.commandWatch.sent(session.id, text);
       return reply.code(200).send({ ok: true, event: userEvent });

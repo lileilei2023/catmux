@@ -9,7 +9,7 @@
 // notes are constant so they do not disturb the prompt cache.
 // ============================================================================
 
-import { LANE_MODELS, laneAgentName, laneHelper, type LaneEffort, type LaneHelper } from './lane-model.js';
+import { laneAgentName, laneHelper, type LaneEffort, type LaneHelper } from './lane-model.js';
 import { DEFAULT_ROUNDS, isCodexModel, type PipelineBlock } from './pipeline.js';
 import type { Run } from './flow-types.js';
 import type { AgentCli, FlowItem, Session } from './types.js';
@@ -292,8 +292,7 @@ function laneSection(lane: LaneBrief): string {
 
 function helperArgs(x: LaneHelper): string {
   if (!x.exact) return `调用时 model 参数写 ${x.model}，effort 参数写 ${x.effort}`;
-  const family = LANE_MODELS.find((m) => x.exact!.includes(m));
-  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数${family ? `（提示没有这个类型时，才改成不写 subagent_type、model 参数写 ${family}）` : ''}`;
+  return `调用时 subagent_type 参数写 ${laneAgentName(x.exact)}，effort 参数写 ${x.effort}，不要写 model 参数（提示没有这个类型时，不要换别的类型或型号，也不要自己做：停下，把报错原样告诉用户；是在做需求，就把对应的项回报为 blocked，verify 写这条报错）`;
 }
 
 /** Why a person cannot talk to this subagent; null when it works. */

@@ -47,7 +47,7 @@ npx tsx scripts/orchestration-probe.ts --out /tmp/probe-ssh \
 
 - 这种只读靠的是工具列表，即使主对话跳过权限确认也有效。内置类型不要当只读用，要自己定义类型。
 - 收结果时核对子代理记录旁 `.meta.json` 里的 `agentType`，确认用的是只读类型。
-- `--agents` 是启动参数。**没有测**：不带它启动的旧对话里指名这个类型会发生什么，以及恢复对话时的表现。
+- `--agents` 是启动参数，不带它启动的旧对话用不了这样定义的类型；改用类型文件，见第 5 节。**没有测**：恢复对话时的表现。
 
 ## 3. 结果从对话记录里收，不让子代理写文件
 
@@ -82,6 +82,28 @@ npx tsx scripts/orchestration-probe.ts --out /tmp/probe-ssh \
 - 忙时发消息有副作用：Claude Code 会把正在前台跑的 Bash 命令挪到后台，好让消息插进来。命令不会中断，但这一轮的走向会变。派发消息最好等对话空闲。
 
 **没有测**：长文本里回车被吞掉的真实故障（这里是故意不按回车来模拟）、排队中按 Esc 打断、对话压缩期间发消息。
+
+## 5. 对话开着以后才写的类型文件
+
+2027-01-02 补测，版本和模型同上。对话启动时**不带** `--agents`，之后往用户的 `~/.claude/agents/` 写 `saidone-probe-*.md`（跑完删掉），再让对话按名字派发。
+
+```sh
+npx tsx scripts/orchestration-probe.ts --agent-types            # SSH 同样加两个 --hop
+```
+
+| 情况 | 本机 | SSH |
+|---|---|---|
+| 一轮进行中写好，同一轮派发（约 31 秒后） | 找不到类型 | 找不到类型 |
+| 同一个类型，下一条消息派发 | 能 | 能 |
+| 空闲时写好，文件写完 0.8 秒后消息进记录 | 找不到类型 | 没取到这么短的间隔 |
+| 空闲时写好，1.8 / 3.7 / 5.8 秒后 | 能 | 能（实际间隔 4.1～7.8 秒） |
+| 文件里写 `tools: Read, Grep, Glob` 的只读类型去写文件 | `Write`、`Edit`、`Bash` 都被拒绝，文件没变 | 同左 |
+| 开着时才建的类型目录（只试了项目级 `.claude/agents`） | 能 | 能 |
+
+- 类型清单在**消息到达时**更新：记录里这条 `user` 旁边多一条 `attachment`，`type: agent_listing_delta`，`addedTypes` 是新认出的名字。一轮中途写的文件，这一轮里用不上。
+- 报错原文是 `Agent type '<名字>' not found. Available agents: …`。
+- 实现：写完新文件后等 8 秒再把消息送进对话（`scheduler/lane-agents.ts`）。只读类型名是 `saidone-readonly` 或 `saidone-<型号>-readonly`。
+- **没有测**：用户级 `~/.claude/agents/` 在对话启动时还不存在（本机已经有这个目录，没有挪走它）；文件里不写 `model` 的只读类型（实测用的定义写了 `model`）；第二台机器和 Linux。
 
 ## 探针自己踩到的两点
 

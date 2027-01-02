@@ -396,6 +396,8 @@ export class TaskOrchestrator {
     if (opts.poolPrompt === undefined) engine.markSent([running]);
     try {
       await engine.ctx.beginTurnFiles(session);
+      // A new chat reads the types as it starts, so they are there before it does.
+      await engine.prepareModels(session, engine.helperOf(running)?.exact ? [engine.helperOf(running)!.exact!] : []);
       const { claudeSessionId } = await runner.start({
         sessionId: session.id,
         relayOut: await engine.ctx.outputFiles.root(session, true),
