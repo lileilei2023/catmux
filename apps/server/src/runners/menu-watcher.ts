@@ -165,14 +165,17 @@ export class MenuWatcher {
     const { ctx } = this;
     const id = item.session_id;
     const read = async () => parseMenu(await ctx.terminalScreen(id).rows());
-    // Right after a (re)connect the screen is still empty; that does not mean the menu is gone.
+    // Right after a (re)connect the screen is still empty, or shows lines from before, an old input
+    // line among them; that does not mean the menu is gone. Only an input line that stays does.
     let menu = await read();
     let over = false;
+    let since = 0;
     if (!menu) {
       await this.wait(async () => {
         const rows = await ctx.terminalScreen(id).rows();
         menu = parseMenu(rows);
-        over = hasInputLine(rows);
+        since = hasInputLine(rows) ? since || Date.now() : 0;
+        over = since > 0 && Date.now() - since >= STEADY_MS;
         return Boolean(menu) || over;
       });
     }
